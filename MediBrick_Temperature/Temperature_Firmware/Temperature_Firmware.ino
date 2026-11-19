@@ -32,7 +32,7 @@
 #define LOG_LEVEL LOG_LEVEL_INFO
 #include <Linereader.h>
 #include <Wire.h>
-#include <Adafruit_MAX1704X.h>
+#include <SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include "driver/rtc_io.h"
@@ -203,24 +203,32 @@ struct SystemInfo {
 #define DEFAULT_I2C         true               // I2C bus in use
 #define DEFAULT_BIN_SIZE    168                // ADC samples averaged per output sample
 #define DEFAULT_OUT_RATE    50                 // output samples per thermistor per second
-#define DEFAULT_ATTEN       3                  // index into ATTEN_TABLE: 0..3.9V
+// Body temperature, thermistor 4.5k to 7k: thermistor arm node = 3.32V * Rt/(Rt+20k) = 0.61V to 0.86V,
+// reference node = 3.32V * 10k/(10k+20k) = 1.11V. All of it fits the accurate range of 1 (100..1250mV).
+#define DEFAULT_ATTEN       1                  // index into ATTEN_TABLE: 0..1.5V
 #define DEFAULT_DATA_OUT    DATA_OUT_USB       // data goes to USB only
 #define DEFAULT_LOG_LEVEL   LOG_LEVEL_INFO     // log level
 
-// These are the values measured on the board before it got assembled
-// If you did not measure them, you can use R=10k and measure V_IN
-// You still should measure TP2-TP3 resistance for R3
+// Nominal values, measure V_IN and the bridge resistors on your board and enter them with the v and r commands
 #define DEFAULT_V_IN        3320               // bridge supply voltage in mV
 
-// Bridge resistors per thermistor {R1, R2, R3}
+// Bridge resistors per thermistor {R1, R2, R3} in command order, see README section "Bridge resistors":
+// R1 = PCB R2/R6/R9 (20k), R2 = PCB R1/R5/R8 (10k), R3 = PCB R3/R4/R7 (20k, in series with the thermistor)
+// Version 1 of the board with all 10k resistors (values measured before it was assembled):
+//static const int32_t DEFAULT_R[3][3] = {       // in Ohm
+//  {  9960, 9970,  9960 },   // Thermistor 1  (R3 alternative 9940)
+//  {  9950, 9990,  9970 },   // Thermistor 2  (R3 alternative 9900)
+//  { 10000, 9980, 10030 },   // Thermistor 3  (R3 alternative 10000)
+//};
+// Current version with 20k and 10k resistors (nominal values):
 static const int32_t DEFAULT_R[3][3] = {       // in Ohm
-  {  9960, 9970,  9960 },   // Thermistor 1  (R3 alternative 9940)
-  {  9950, 9990,  9970 },   // Thermistor 2  (R3 alternative 9900)
-  { 10000, 9980, 10030 },   // Thermistor 3  (R3 alternative 10000)
+  { 20000, 10000, 20000 },  // Thermistor 1
+  { 20000, 10000, 20000 },  // Thermistor 2
+  { 20000, 10000, 20000 },  // Thermistor 3
 };
 
 // From thermistor manufacturer datasheet
-// See python program calculating the coefficients from manufacturer provide temperature, resistance curve
+// See  [Steinhart-Hart inverse fit.ods](https://github.com/MediBrick/Thermistor_Brick/tree/main)
 #define DEFAULT_A_COEFF 0.001111285538f        // Steinhart-Hart coefficient A
 #define DEFAULT_B_COEFF 0.0002371215953f       // Steinhart-Hart coefficient B
 #define DEFAULT_C_COEFF 0.00000007520676806f   // Steinhart-Hart coefficient C
@@ -276,7 +284,7 @@ bool     adc_running = false;               // ADC driver is started
 bool     data_reporting = true;             // data lines are sent to the enabled links, otherwise the ADC data is discarded
 
 // Battery, display and button
-Adafruit_MAX17048 lipo;                     // battery gauge
+SFE_MAX1704X lipo(MAX1704X_MAX17048);       // battery gauge
 Adafruit_SSD1306  display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 bool     i2c_started = false;               // Wire is running (I2C on)
 bool     battery_available = false;
@@ -1166,9 +1174,9 @@ void startI2c() {
 
   battery_available = lipo.begin();
   if (battery_available) {
-    cell_percent = lipo.cellPercent();
-    cell_voltage = lipo.cellVoltage();
-    charge_rate_percent_per_hour = lipo.chargeRate();
+    cell_percent = lipo.getSOC();
+    cell_voltage = lipo.getVoltage();
+    charge_rate_percent_per_hour = lipo.getChangeRate();
     LOGI("MAX17048 initialized");
   } else {
     LOGI("MAX17048 not detected, battery monitoring disabled");
@@ -1285,7 +1293,7 @@ void enterDeepSleep(const char* reason) {
     delay(800);
     display.ssd1306_command(SSD1306_DISPLAYOFF);
   }
-  if (battery_available) { lipo.enableSleep(true); lipo.sleep(true); }
+  if (battery_available) { lipo.sleep(); }
   Serial.flush();
   bleStop();
 #ifdef NEOPIXEL_POWER
@@ -1330,9 +1338,9 @@ void serviceButton(uint32_t now) {
 void serviceBatteryAndDisplay(uint32_t now) {
   if (battery_available && (now - last_battery_us) >= BATTERY_UPDATE_INTERVAL_US) {
     last_battery_us = now;
-    const float rate = lipo.chargeRate();
-    const float pct  = lipo.cellPercent();
-    const float volt = lipo.cellVoltage();
+    const float rate = lipo.getChangeRate();
+    const float pct  = lipo.getSOC();
+    const float volt = lipo.getVoltage();
     if (isfinite(rate)) charge_rate_percent_per_hour = rate;
     if (isfinite(pct))  cell_percent = pct;
     if (isfinite(volt)) cell_voltage = volt;

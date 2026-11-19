@@ -12,7 +12,7 @@ The libraries can be installed with the scripts in the top folder of this reposi
 - [UUtzinger MAX30001G](https://github.com/uutzinger/Arduino_MAX30001G) (the chip driver)
 - [UUtzinger BLESerial](https://github.com/uutzinger/Arduino_BLESerial), [RingBuffer](https://github.com/uutzinger/Arduino_RingBuffer) and [logger](https://github.com/uutzinger/logger)
 - [NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino)
-- [Adafruit BusIO](https://github.com/adafruit/Adafruit_BusIO), [GFX Library](https://github.com/adafruit/Adafruit-GFX-Library), [SSD1306](https://github.com/adafruit/Adafruit_SSD1306) and [MAX1704X](https://github.com/adafruit/Adafruit_MAX1704X)
+- [Adafruit BusIO](https://github.com/adafruit/Adafruit_BusIO), [GFX Library](https://github.com/adafruit/Adafruit-GFX-Library), [SSD1306](https://github.com/adafruit/Adafruit_SSD1306) and [SparkFun MAX1704x](https://github.com/sparkfun/SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library)
 
 Board: Adafruit Feather ESP32-S3 (`esp32:esp32:adafruit_feather_esp32s3`). The pins are defined at the top of the sketch: chip select 6, interrupts INT1B 12 and INT2B 13, button 9.
 Recommended board options: "USB Mode: Hardware CDC and JTAG" and "USB CDC On Boot: Enabled". With this setting the firmware can tell whether a USB host is plugged in, which the low battery shutdown uses.

@@ -43,7 +43,7 @@
 #include <Linereader.h>
 #include <StreamString.h>
 
-#include <Adafruit_MAX1704X.h>
+#include <SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 
@@ -425,7 +425,7 @@ LineReader<128>         serial_lr;
 
 // Battery Indicator
 //////////////////////////////////////////////////////////////////////////////////////////////
-Adafruit_MAX17048 lipo;
+SFE_MAX1704X lipo(MAX1704X_MAX17048);
 bool battery_available = false;
 volatile float charge_rate_percent_per_hour = NAN;
 volatile float cell_percent = NAN;
@@ -3309,9 +3309,9 @@ void i2cTask(void*) {
     const uint32_t now = micros();
     if (battery_available && (now - last_battery_us) >= BATTERY_UPDATE_INTERVAL_US) {
       last_battery_us = now;
-      const float rate = lipo.chargeRate();
-      const float pct  = lipo.cellPercent();
-      const float volt = lipo.cellVoltage();
+      const float rate = lipo.getChangeRate();
+      const float pct  = lipo.getSOC();
+      const float volt = lipo.getVoltage();
       if (isfinite(rate)) charge_rate_percent_per_hour = rate;
       if (isfinite(pct))  cell_percent = pct;
       if (isfinite(volt)) cell_voltage = volt;
@@ -3383,8 +3383,7 @@ void enterDeepSleep(const char* reason) {
   }
 
   if (battery_available) {
-    lipo.enableSleep(true);
-    lipo.sleep(true);
+    lipo.sleep();
   }
 
   Serial.flush();
@@ -3516,9 +3515,9 @@ void setup() {
   // -------------
   battery_available = lipo.begin();
   if (battery_available) {
-    cell_percent = lipo.cellPercent();
-    cell_voltage = lipo.cellVoltage();
-    charge_rate_percent_per_hour = lipo.chargeRate();
+    cell_percent = lipo.getSOC();
+    cell_voltage = lipo.getVoltage();
+    charge_rate_percent_per_hour = lipo.getChangeRate();
     LOGI("MAX17048 initialized");
   } else {
     LOGW("MAX17048 not detected; battery monitoring disabled");

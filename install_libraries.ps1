@@ -78,7 +78,7 @@ $Repos = @(
     "https://github.com/adafruit/Adafruit_SSD1306",
     "https://github.com/adafruit/Adafruit-GFX-Library|Adafruit_GFX_Library",
     "https://github.com/adafruit/Adafruit_BusIO",
-    "https://github.com/adafruit/Adafruit_MAX1704X",
+    "https://github.com/sparkfun/SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library",
     "https://github.com/adafruit/Adafruit_LC709203F",
     "https://github.com/uutzinger/Arduino_MAX30001G|UUtzinger_MAX30001G",
     "https://github.com/Sensirion/arduino-i2c-sfm3505",
@@ -86,8 +86,7 @@ $Repos = @(
     "https://github.com/uutzinger/Arduino_AFE44XX|UUtzinger_AFE44XX",
     "https://github.com/pschatzmann/arduino-audio-tools",
     "https://github.com/pschatzmann/arduino-audio-driver",
-    "https://github.com/adafruit/Adafruit_MPRLS",
-    "https://github.com/sparkfun/SparkFun_MicroPressure_Arduino_Library",
+    "https://github.com/uutzinger/Arduino_MPR|UUtzinger_MPR",
     "https://github.com/sparkfun/SparkFun_ICM-20948_ArduinoLibrary",
     "https://github.com/sparkfun/SparkFun_BMP581_Arduino_Library",
     "https://github.com/7semi-solutions/7Semi-BMI323",
@@ -112,6 +111,7 @@ $Legacy = @(
     "Arduino_BLESerial:UUtzinger_BLESerial",
     "Arduino_DRV8704:UUtzinger_DRV8704",
     "Arduino_MAX30001G:UUtzinger_MAX30001G",
+    "Arduino_MPR:UUtzinger_MPR",
     "Arduino_RingBuffer:UUtzinger_RingBuffer",
     "SavitzkyGolayFilter:UUtzinger_SavitzkyGolayFilter",
     "logger:UUtzinger_logger",
@@ -237,6 +237,4 @@ foreach ($pair in $Legacy) {
 Write-Host ""
 Write-Host "Installed/missing: $new  Current: $ok  Updated/outdated: $upd  Skipped: $skip  Failed: $fail"
 Write-Host ""
-Write-Host "Not installable automatically:"
-Write-Host "IMU Fusion (see https://github.com/xioTechnologies/Fusion), Amphenol ELVH pressure sensor (custom driver)."
 if ($fail -gt 0) { exit 1 }

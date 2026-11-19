@@ -12,7 +12,7 @@ The libraries can be installed with the scripts in the top folder of this reposi
 - [UUtzinger AFE44XX](https://github.com/uutzinger/Arduino_AFE44XX) (the chip driver)
 - [UUtzinger BLESerial](https://github.com/uutzinger/Arduino_BLESerial), [RingBuffer](https://github.com/uutzinger/Arduino_RingBuffer) and [logger](https://github.com/uutzinger/logger)
 - [NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino)
-- [Adafruit BusIO](https://github.com/adafruit/Adafruit_BusIO), [GFX Library](https://github.com/adafruit/Adafruit-GFX-Library), [SSD1306](https://github.com/adafruit/Adafruit_SSD1306) and [MAX1704X](https://github.com/adafruit/Adafruit_MAX1704X)
+- [Adafruit BusIO](https://github.com/adafruit/Adafruit_BusIO), [GFX Library](https://github.com/adafruit/Adafruit-GFX-Library), [SSD1306](https://github.com/adafruit/Adafruit_SSD1306) and [SparkFun MAX1704x](https://github.com/sparkfun/SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library)
 
 The pins are defined at the top of the sketch: reset 14, data ready (DRDY) 12, chip select 15, photodiode alarm 32, LED alarm 26, diagnostics end 27, power down 25, button 4. Check that they match your wiring.
 Recommended board options: "USB Mode: Hardware CDC and JTAG" and "USB CDC On Boot: Enabled". With this setting the firmware can tell whether a USB host is plugged in, which the low battery shutdown uses.

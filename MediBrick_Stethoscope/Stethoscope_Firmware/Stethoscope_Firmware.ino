@@ -22,19 +22,19 @@ Anthropic Claude assisted development
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include <Adafruit_MPRLS.h>
-#include "driver/rtc_io.h"
-#include "driver/i2s_std.h"
-#include "AudioBoard.h"
-#include <Adafruit_MAX1704X.h>
+#include <MPR.h>                                // UUtzinger_MPR, github.com/uutzinger/Arduino_MPR
+#include <driver/rtc_io.h>
+#include <driver/i2s_std.h>
+#include <AudioBoard.h>
+#include <SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library.h>
 #include <Preferences.h>
 #include <math.h>
 #include <BLESerial.h>
-#include "logger.h"
+#include <logger.h>
 #include <Linereader.h>
 #include <RingBuffer.h>
 
-#define APP_VERSION 1.3
+#define APP_VERSION 1.4
 #define BAUDRATE 500000                        // baud rate of the USB serial port (ignored by native USB)
 #define BLE_NAME "MediBrickStethoscope"        // default BLE device name
 #define BLE_NAME_MAX 24                        // longest BLE device name the Ln command accepts
@@ -136,26 +136,37 @@ static const int MY_ES8388ADDR =        0x10; // Address of ES8388 I2C port
 Adafruit_SSD1306 display(OLED_SCREEN_WIDTH, OLED_SCREEN_HEIGHT, &Wire, OLED_RESET, MY_I2CSPEED, MY_I2CSPEED);   // clock during and after a display transfer
 
 // ===================== PRESSURE SENSOR DECLARATIONS =====================
+// The MPR driver converts in the background (EOC interrupt, or status polling if EOC is not wired), drops bad readings,
+// and recovers by itself (retry, RST pulse, restart of the I2C bus). The main loop calls mpr.update() and takes the
+// good readings, with the time they were taken, from the driver's buffer.
 // 1000 to 6.25 ms
-#define MPRLS_INTERVAL_MS     100
+#define MPRLS_INTERVAL_MS      50
+#define PRESSURE_CHECK_MS    1000        // how often the error counters of the driver are looked at
+#define PRESSURE_REPORT_MS   5000        // an error that lasts is reported again after this time
+#define PZERO_SAMPLES          25        // readings averaged for the zero
+#define PZERO_INTERVAL_US   20000UL      // time between those readings (50 per second): the zero takes half a second
+#define PZERO_STD_MAX_MMHG     2.0f      // zero rejected if the readings scatter more than this (cuff moving or pressurized)
+#define PZERO_BAND_DIV         50        // zero rejected if farther than 1/50 of the span (about 6 mmHg) from the nominal zero
 
-Adafruit_MPRLS mpr(
-  MY_MPRLS_RST, // RESET PIN
-  MY_MPRLS_EOC, // EOC PIN
-  0.0f,         // PSI_min
-  300.0f,       // PSI_max
-  2.5f,         // OUTPUT_min
-  22.5f,        // OUTPUT_max
-  1.0f          // PSI_to_HPA
-);
+// MPRLS0300YG: 0 to 300 mmHg gauge, transfer function B (2.5 % to 22.5 % of 2^24 counts). The driver returns mmHg:
+// mmHg = (counts - zero) * 300 / (maxCounts - minCounts) * (1 / p_cal), the calibration factor is given to the driver.
+MPRBuffer<32> mpr(MprRange::R_0300YG, MprTransfer::B, MprUnit::MMHG, MPR_I2C_ADDRESS, MY_MPRLS_EOC, MY_MPRLS_RST);
 
 volatile bool  newPressure         =   false;
-float         pressureZero         =    0.0f;   // sensor reading with the cuff open to air, taken at the start and by Qz
-float         pressureRaw          =    0.0f;   // last sensor reading in mmHg before zero and calibration
+uint32_t      pressureCounts       =       0;   // last sensor reading in counts
+uint32_t      pressurePrevUs       =       0;   // time of the previous reading (driver time stamp), for the low-pass
 float         pressureFiltered     =    0.0f;   // state of the pressure low-pass
 bool          pressureFilterValid  =   false;   // the low-pass state holds a reading (it is started with the first reading)
 uint16_t      pressureDecimCount   =       0;   // readings since the last pressure output value
 bool          pressureInitialized  =   false;
+bool          pressureRunning      =   false;   // the driver is converting (measuring, and the mode includes pressure)
+bool          pressureZeroOk       =   false;   // a zero was measured and passed the checks (otherwise the nominal zero is used)
+// Error reporting, same idea as the ES8388: events are logged, the counters are shown by the i command
+MprStats      pressureStatsPrev    = {};        // driver counters at the last check
+uint32_t      pressureCheckMs      =       0;
+uint32_t      pressureReportMs     =       0;
+uint32_t      pressureEpisodeBad   =       0;   // bad readings since the error appeared
+bool          pressureErrActive    =   false;   // errors or warnings were counted in the last check
 unsigned long awakeStartMs         =       0;
 
 
@@ -215,8 +226,8 @@ unsigned long awakeStartMs         =       0;
 #define NOISE_LEFT_SCALE_DEFAULT           1.0f
 #define NC_BIAS_MAX                    32767.0f   // subtraction bias range in counts
 #define P_LP_FC_MIN                        0.1f   // pressure low-pass cutoff range in Hz (readings come at 1000 / MPRLS_INTERVAL_MS per second)
-#define P_LP_FC_MAX                        4.0f
-#define P_LP_FC_DEFAULT                    2.0f
+#define P_LP_FC_MAX                        8.0f
+#define P_LP_FC_DEFAULT                    4.0f
 #define P_CAL_MIN                          0.5f   // pressure calibration factor: mmHg = (reading - zero) / factor
 #define P_CAL_MAX                          2.0f
 #define P_CAL_DEFAULT                      0.9762f
@@ -290,13 +301,12 @@ struct ChannelFilterState {
 ChannelFilterState leftFilterState  = {0.0f, 0.0f, 0.0f, 0.0f};
 ChannelFilterState rightFilterState = {0.0f, 0.0f, 0.0f, 0.0f};
 
-Adafruit_MAX17048 maxlipo;
+SFE_MAX1704X maxlipo(MAX1704X_MAX17048);
 bool batteryGaugeInitialized =           false;
 
 audio_driver::DriverPins codecPins;
 AudioBoard               audioBoard(AudioDriverES8388, codecPins);
 // ===================== TIMING =====================
-unsigned long lastPressureMs =               0;
 unsigned long lastOledMs     =               0;
 unsigned long lastBatteryMs  =               0;
 
@@ -611,6 +621,7 @@ bool clearSettings() {
 // Push the current settings to the DSP and the codec
 void applySettings() {
   updateFilterCoefficients();
+  if (pressureInitialized) mpr.setCal(1.0f / settings.p_cal);   // mmHg = (reading - zero) / p_cal, the driver multiplies
   if (audioInitialized && settings.fs_khz != i2s_fs_khz) {
     // New sample rate: stop the audio (muted, the I2S channels are disabled by the audio task), set the I2S clock of
     // both channels (MCLK = 256 * fs, BCLK and WS follow), restart if it was running. The codec follows the clocks.
@@ -935,6 +946,7 @@ void drawStatusScreen() {
   else if (appMode == APP_MODE_PRESSURE) snprintf(f.line1, sizeof(f.line1), "Low-pass %s", settings.p_lp_en ? "on" : "off");
   else if (appMode == APP_MODE_OFF)      snprintf(f.line1, sizeof(f.line1), "Audio, pressure off");
   else                                   snprintf(f.line1, sizeof(f.line1), "Check sensors");
+  if (pressureRunning && pressureErrActive && pressureEpisodeBad > 0) snprintf(f.line1, sizeof(f.line1), "Pressure sensor error");   // bad readings, details in the log and the i command
 
   if (measurement_running && pressureInitialized && (appMode == APP_MODE_PRESSURE || appMode == APP_MODE_BOTH)) {
     snprintf(f.big, sizeof(f.big), "%.1f mmHg", pressure_mmHg);
@@ -1418,7 +1430,7 @@ void audioTask(void *) {
     // line ends with a single \n (the receiving program accepts any line end). Each signal keeps its column within a
     // mode, lines with fewer numbers are allowed. The line is put in the output buffer of each selected link; the
     // main loop sends it, the audio never waits for the link. The lines of a block are collected in blk
-    // and queued together after the loops over the block.
+    // and queued together at the end of this section.
     // ==================================================================================================================
     if (report) {
       const int decim = cfg.audio_decim;
@@ -1457,6 +1469,7 @@ void audioTask(void *) {
       }
       decimCounter = (decimCounter + frames) % decim;     // frames since the last line, for the next block
     }
+    if (blkLen > 0) queueLine(blk, blkLen);       // all data lines of this block in one step
 
     // ==================================================================================================================
     // SECTION 5: CLIP AND PLAY BACK
@@ -1482,7 +1495,6 @@ void audioTask(void *) {
         buf[2 * f + 1] = (int16_t)outR;
       }
     }
-    if (blkLen > 0) queueLine(blk, blkLen);       // all data lines of this block in one step
     if (peakL > audio_peak_l) audio_peak_l = peakL;
     if (peakR > audio_peak_r) audio_peak_r = peakR;
     audio_clip_in = audio_clip_in + clippedFrames;
@@ -1645,43 +1657,103 @@ void shutdownAudio() {
 
 // ===================== PRESSURE SENSOR ROUTINES =====================
 
-bool initPressure() {
-  if (!mpr.begin()) {
-    LOGE("MPRLS init failed");
+// Measures the zero (cuff open to air, sensor still) and hands it to the driver. Blocks for about half a second,
+// the audio task keeps running. PZERO_SAMPLES good readings are averaged and must be stable (scatter below
+// PZERO_STD_MAX_MMHG) and close to the nominal zero (PZERO_BAND_DIV). Otherwise the previous zero is kept (the
+// nominal zero if there was none) and false is returned. Called at the start of the pressure sensor and by Qz.
+// The mean and the standard deviation are computed relative to the first reading to keep float precision.
+bool measurePressureZero() {
+  mpr.stop();
+  mpr.clear();
+  mpr.start(PZERO_INTERVAL_US);
+
+  float    s1 = 0.0f, s2 = 0.0f;
+  uint32_t x0 = 0;
+  uint16_t got = 0;
+  const uint32_t t0 = millis();
+  while (got < PZERO_SAMPLES && (millis() - t0) < 2000UL) {
+    mpr.update();
+    MprSample s;
+    while (got < PZERO_SAMPLES && mpr.pop(s)) {
+      if (got == 0) x0 = s.counts;
+      const float d = (float)((int32_t)s.counts - (int32_t)x0);
+      s1 += d;
+      s2 += d * d;
+      got++;
+    }
+    delay(1);
+  }
+
+  // The driver goes back to what it was doing: stopped, or measuring at the normal rate with a fresh low-pass
+  mpr.stop();
+  mpr.clear();
+  if (pressureRunning) mpr.start(MPRLS_INTERVAL_MS * 1000UL);
+  pressureFilterValid = false;
+
+  if (got < (PZERO_SAMPLES * 4) / 5) {
+    LOGW("Pressure zero not changed: only %u of %u readings good (status 0x%02X)", (unsigned)got, (unsigned)PZERO_SAMPLES, (unsigned)mpr.status());
     return false;
   }
-  return true;
-}
-
-float measurePressureZero(int samples = 25) {
-  float sum = 0.0f;
-  int count = 0;
-
-  for (int i = 0; i < samples; i++) {
-    float p = mpr.readPressure();
-    if (!isnan(p)) {
-      sum += p;
-      count++;
-    }
-    delay(20);
+  const float mean = (float)x0 + s1 / (float)got;
+  const float var  = (got > 1) ? (s2 - s1 * s1 / (float)got) / (float)(got - 1) : 0.0f;
+  const float mmhgPerCount = mpr.toPressure(mpr.minCounts() + 1) - mpr.toPressure(mpr.minCounts());
+  const float stdMmHg      = ((var > 0.0f) ? sqrtf(var) : 0.0f) * mmhgPerCount;
+  const float offset       = mean - (float)mpr.minCounts();
+  if (stdMmHg > PZERO_STD_MAX_MMHG) {
+    LOGW("Pressure zero not changed: readings scatter %.2f mmHg (limit %.1f), cuff moving or pressurized?", stdMmHg, PZERO_STD_MAX_MMHG);
+    return false;
   }
-
-  if (count == 0) return 0.0f;
-  return sum / count;
+  if (fabsf(offset) > (float)(mpr.maxCounts() - mpr.minCounts()) / PZERO_BAND_DIV) {
+    LOGW("Pressure zero not changed: mean %.0f counts is %+.0f from the nominal zero (%+.1f mmHg), cuff open to air?", mean, offset, offset * mmhgPerCount);
+    return false;
+  }
+  mpr.setZero(mean);
+  pressureZeroOk = true;
+  LOGI("Pressure zero = %.0f counts (%+.2f mmHg from nominal), scatter %.2f mmHg", mean, offset * mmhgPerCount, stdMmHg);
+  return true;
 }
 
 bool ensurePressureReady() {
   if (pressureInitialized) return true;
 
   oledMessage("Pressure mode", "Initializing...");
-  if (!initPressure()) {
+
+  // The driver retries, resets the sensor (RST pin) and counts everything itself. It asks us for the things it can not
+  // do: restart the I2C bus (shared with the codec, display and battery gauge; only the main loop uses it, so there is
+  // no bus lock) and tell the user when it gave up (it keeps trying every second).
+  static const MprCallbacks recovery = {
+    [](void *) { LOGW("MPR: resetting the sensor"); },
+    [](void *, bool ok) { if (!ok) LOGW("MPR: sensor did not come back after the reset"); },
+    [](void *) -> bool {
+      Wire.end();
+      delay(10);
+      Wire.begin(MY_I2C_SDA, MY_I2C_SCL);
+      Wire.setClock(MY_I2CSPEED);
+      Wire.setTimeOut(MY_I2CCLOCKSTRETCH);
+      LOGW("MPR: I2C bus restarted");
+      return true;
+    },
+    [](void *) { LOGE("MPR: sensor does not answer, trying again every second"); oledMessage("Pressure error", "No sensor answer"); },
+    nullptr
+  };
+  mpr.setRecoveryCallbacks(recovery);
+
+  if (!mpr.begin(Wire)) {
+    char msg[96];
+    MPR::statusString(mpr.status(), msg, sizeof(msg));
+    LOGE("MPR init failed: %s, I2C: %s", msg, MPR::i2cResultString(mpr.lastI2CResult()));
     oledMessage("Pressure init", "FAILED");
     return false;
   }
+  mpr.setCal(1.0f / settings.p_cal);               // mmHg = (reading - zero) / p_cal, the driver multiplies
 
   oledMessage("Zeroing...", "Open cuff to air");
   delay(500);
-  pressureZero = measurePressureZero();
+  pressureZeroOk = false;
+  if (!measurePressureZero()) {                    // measurements still work, with the nominal zero
+    oledMessage("Zero not verified", "Open cuff, send Qz");
+    delay(1500);
+  }
   pressureInitialized = true;
 
   LOGI("Pressure subsystem ready");
@@ -1820,16 +1892,39 @@ void printSystemInfo() {
   LOGln("Stethoscope & BP Brick v%s, %s, uptime %lu s, free heap %lu bytes",
         STR(APP_VERSION), ESP.getChipModel(), millis() / 1000UL, (unsigned long)ESP.getFreeHeap());
   const float fsNow = settings.fs_khz * 1000.0f;
-  LOGln("Audio clock       : sample rate setting %u kHz, I2S clock running at %u kHz", settings.fs_khz, i2s_fs_khz);
-  LOGln("Audio task        : %s, %lu blocks, read/write errors %lu/%lu",
+
+  LOGln("Audio");
+  LOGln(" Audio clock       : sample rate setting %u kHz, I2S clock running at %u kHz", settings.fs_khz, i2s_fs_khz);
+  LOGln(" Audio task        : %s, %lu blocks, read/write errors %lu/%lu",
         audio_running ? "running" : "idle", (unsigned long)audio_blocks, (unsigned long)audio_read_errors, (unsigned long)audio_write_errors);
-  LOGln("                    block time: processing max %lu us, max gap between blocks %lu us (DMA holds %d us)",
+  LOGln("                     block time: processing max %lu us, max gap between blocks %lu us (DMA holds %d us)",
         (unsigned long)audio_proc_us_max, (unsigned long)audio_gap_us_max,
         (int)AUDIO_DMA_DEPTH_US(fsNow));
-  LOGln("Input level       : left peak %ld (%.0f %% of full scale), right peak %ld (%.0f %%), %lu frames at full scale since the last i",
+  LOGln(" Input level       : left peak %ld (%.0f %% of full scale), right peak %ld (%.0f %%), %lu frames at full scale since the last i",
         (long)audio_peak_l, 100.0f * audio_peak_l / 32768.0f, (long)audio_peak_r, 100.0f * audio_peak_r / 32768.0f, (unsigned long)audio_clip_in);
-  LOGln("Output clipping   : %lu samples limited to 16 bit since the last i", (unsigned long)audio_clip_out);
-  LOGln("Data output       : %s, %.0f lines/s per link (La %u)", data_reporting ? "ON" : "OFF", fsNow / settings.audio_decim, settings.audio_decim);
+  LOGln(" Output clipping   : %lu samples limited to 16 bit since the last i", (unsigned long)audio_clip_out);
+
+  if (pressureInitialized) {
+    // The driver counts everything since boot (good and bad readings, recoveries, EOC problems, conversion time)
+    const MprStats st = mpr.stats();
+    LOGln("Pressure          : %.1f mmHg, zero %.0f counts (%s), last reading %lu counts, low-pass %s", pressure_mmHg, mpr.zero(),
+          pressureZeroOk ? "measured" : "NOT VERIFIED, nominal zero, send Qz", (unsigned long)pressureCounts, settings.p_lp_en ? "ON" : "OFF");
+    LOGln("  MPR sensor      : %s, %lu good and %lu bad readings, %lu sensor resets, %lu I2C restarts, %lu dropped from the driver buffer",
+          mpr.mode() == MprMode::EOC_INTERRUPT ? "EOC interrupt" : mpr.mode() == MprMode::STATUS_POLL ? "status polling" : "stopped",
+          (unsigned long)st.good, (unsigned long)st.bad, (unsigned long)st.resets, (unsigned long)st.bus_restarts, (unsigned long)mpr.overruns());
+    if (st.good) LOGln("                    conversion %lu..%lu us (mean %.0f us), EOC time-outs %lu, EOC low while ready %lu, early EOC %lu",
+          (unsigned long)st.conv_min_us, (unsigned long)st.conv_max_us, st.conv_mean_us, (unsigned long)st.eoc_timeouts, (unsigned long)st.eoc_low_seen, (unsigned long)st.eoc_early);
+    for (uint8_t b = 0; b < MPR::ERROR_BITS; b++) {
+      if (st.err_hist[b]) LOGln("                    %lu x %s (%s)", (unsigned long)st.err_hist[b], MPR::errorName(b), MPR::errorHint(b));
+    }
+  }
+
+  if (batteryGaugeInitialized) LOGln("Battery           : %.0f %%, %.2f V, %+.1f %%/hr", batteryPercent, batteryVoltage, batteryChargeRate);
+  LOGln(" Sensors          : MPRLS %s, ES8388/I2S %s, battery gauge %s, OLED yes",
+        pressureInitialized ? "ready" : "not started", audioInitialized ? "ready" : "not started",
+        batteryGaugeInitialized ? "yes" : "no");
+
+        LOGln("Data output       : %s, %.0f lines/s per link (La %u)", data_reporting ? "ON" : "OFF", fsNow / settings.audio_decim, settings.audio_decim);
   // Link rates and dropped lines since the previous i command (the totals since boot are in brackets)
   static uint32_t prevMs = 0, prevUsbBytes = 0, prevBleBytes = 0, prevUsbDrop = 0, prevBleDrop = 0;
   const uint32_t nowMs = millis();
@@ -1850,31 +1945,27 @@ void printSystemInfo() {
   prevUsbDrop = usb_lines_dropped;
   prevBleDrop = ble_lines_dropped;
   LOGln("I2C               : clock %lu Hz, failed ES8388 write tries since boot %lu", (unsigned long)Wire.getClock(), (unsigned long)codec_i2c_errors);
-  if (pressureInitialized) LOGln("Pressure          : %.1f mmHg, zero %.2f, last sensor reading %.2f, low-pass %s", pressure_mmHg, pressureZero, pressureRaw, settings.p_lp_en ? "ON" : "OFF");
-  if (batteryGaugeInitialized) LOGln("Battery           : %.0f %%, %.2f V, %+.1f %%/hr", batteryPercent, batteryVoltage, batteryChargeRate);
-  LOGln("Sensors           : MPRLS %s, ES8388/I2S %s, battery gauge %s, OLED yes",
-        pressureInitialized ? "ready" : "not started", audioInitialized ? "ready" : "not started",
-        batteryGaugeInitialized ? "yes" : "no");
   LOGln("================================================================================");
   LOGln("System Limits:");
   LOGln("================================================================================");
-  LOGln("Audio sample rate : %.0f Hz, 16 bit, stereo (R8, R16, R32, R48 kHz), blocks of %d frames = %.1f ms", fsNow, AUDIO_BLOCK_FRAMES, 1000.0f * AUDIO_BLOCK_FRAMES / fsNow);
-  LOGln("Input source      : a1 Line 1, a2 Line 2, a3 simulated tones, a4 simulated tones + white noise");
-  LOGln("HW input gain     : Gi<0-8>, 3 dB per step:");
-  LOGln("                    idx 0..8 = 0, 3, 6, 9, 12, 15, 18, 21, 24 dB = x1 .. x256");
-  LOGln("Output line       : o1 Line 1 (LOUT1/ROUT1), o2 Line 2 (LOUT2/ROUT2, headphone)");
-  LOGln("HW output gain    : Go<0-100>, setting/3 = reg 0..33, 1.5 dB per step:");
-  LOGln("                    -45.0 dB (reg 0) .. +4.5 dB (reg 33), Go+/Go- step %d", AUDIO_OUTPUT_VOLUME_STEP);
-  LOGln("Software gain     : Gs<%.1f-%.1f>, Gs+/Gs- step 3 dB", SW_GAIN_MIN, SW_GAIN_MAX);
-  LOGln("High-pass cutoff  : Fh<%.0f-%.0f Hz> at %.0f Hz sample rate", HP_CUTOFF_MIN_HZ, HP_CUTOFF_MAX_HZ(fsNow), fsNow);
-  LOGln("Low-pass cutoff   : Fl<%.0f-%.0f Hz>, high-pass must be below low-pass when both are on", LP_CUTOFF_MIN_HZ(fsNow), LP_CUTOFF_MAX_HZ(fsNow));
-  LOGln("                    Fh+/Fh-/Fl+/Fl- change the cutoff by a factor %.2f", FILTER_STEP_FACTOR);
-  LOGln("Subtraction gain  : Ng<%.1f-%.1f>", NOISE_LEFT_SCALE_MIN, NOISE_LEFT_SCALE_MAX);
-  LOGln("Audio decimation  : La<1-%d>, output rate = sample rate / La", AUDIO_DECIMATION_MAX);
-  LOGln("Simulation        : Tl/Tr<%.0f-%.0f Hz>[,<amp>], Tn<amp>, amplitudes 0..%d peak counts", SIM_TONE_HZ_MIN, SIM_TONE_HZ_MAX(fsNow), SIM_AMP_MAX);
-  LOGln("Battery           : low warning below %.0f %%, shutdown at %.0f %% or %.1f V after %lu s without USB host and without charging",
+  LOGln("Audio");  
+  LOGln(" Audio sample rate : %.0f Hz, 16 bit, stereo (R8, R16, R32, R48 kHz), blocks of %d frames = %.1f ms", fsNow, AUDIO_BLOCK_FRAMES, 1000.0f * AUDIO_BLOCK_FRAMES / fsNow);
+  LOGln(" Input source      : a1 Line 1, a2 Line 2, a3 simulated tones, a4 simulated tones + white noise");
+  LOGln(" HW input gain     : Gi<0-8>, 3 dB per step:");
+  LOGln("                     idx 0..8 = 0, 3, 6, 9, 12, 15, 18, 21, 24 dB = x1 .. x256");
+  LOGln(" Output line       : o1 Line 1 (LOUT1/ROUT1), o2 Line 2 (LOUT2/ROUT2, headphone)");
+  LOGln(" HW output gain    : Go<0-100>, setting/3 = reg 0..33, 1.5 dB per step:");
+  LOGln("                     -45.0 dB (reg 0) .. +4.5 dB (reg 33), Go+/Go- step %d", AUDIO_OUTPUT_VOLUME_STEP);
+  LOGln(" Software gain     : Gs<%.1f-%.1f>, Gs+/Gs- step 3 dB", SW_GAIN_MIN, SW_GAIN_MAX);
+  LOGln(" High-pass cutoff  : Fh<%.0f-%.0f Hz> at %.0f Hz sample rate", HP_CUTOFF_MIN_HZ, HP_CUTOFF_MAX_HZ(fsNow), fsNow);
+  LOGln(" Low-pass cutoff   : Fl<%.0f-%.0f Hz>, high-pass must be below low-pass when both are on", LP_CUTOFF_MIN_HZ(fsNow), LP_CUTOFF_MAX_HZ(fsNow));
+  LOGln("                     Fh+/Fh-/Fl+/Fl- change the cutoff by a factor %.2f", FILTER_STEP_FACTOR);
+  LOGln(" Subtraction gain  : Ng<%.1f-%.1f>", NOISE_LEFT_SCALE_MIN, NOISE_LEFT_SCALE_MAX);
+  LOGln(" Audio decimation  : La<1-%d>, output rate = sample rate / La", AUDIO_DECIMATION_MAX);
+  LOGln(" Simulation        : Tl/Tr<%.0f-%.0f Hz>[,<amp>], Tn<amp>, amplitudes 0..%d peak counts", SIM_TONE_HZ_MIN, SIM_TONE_HZ_MAX(fsNow), SIM_AMP_MAX);
+  LOGln("Battery            : low warning below %.0f %%, shutdown at %.0f %% or %.1f V after %lu s without USB host and without charging",
         BATTERY_LOW_PERCENT, BATTERY_SHUTDOWN_PERCENT, BATTERY_SHUTDOWN_VOLT, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
-  LOGln("Pressure          : %d ms between readings (%.1f per second), Qf<%.1f-%.1f Hz>, Qc<%.1f-%.1f>, Lp<1-%d>", MPRLS_INTERVAL_MS,
+  LOGln("Pressure           : %d ms between readings (%.1f per second), Qf<%.1f-%.1f Hz>, Qc<%.1f-%.1f>, Lp<1-%d>", MPRLS_INTERVAL_MS,
         1000.0f / MPRLS_INTERVAL_MS, P_LP_FC_MIN, P_LP_FC_MAX, P_CAL_MIN, P_CAL_MAX, P_DECIM_MAX);
   audio_clip_out = 0;
   audio_peak_l = 0;                                // a new measurement interval starts with every i
@@ -2006,7 +2097,6 @@ void setAppMode(int newMode) {
   newPressure = false;
   applyRunState();
   lastOledMs = 0;
-  lastPressureMs = 0;
   lastBatteryMs = 0;
   updateOLED = true;
 
@@ -2021,12 +2111,25 @@ void setAppMode(int newMode) {
 void applyRunState() {
   const bool audioMode = (appMode == APP_MODE_STETHOSCOPE || appMode == APP_MODE_BOTH);
   audioSetRunning(measurement_running && audioMode);
+
+  // The pressure sensor converts only while measuring and while the mode includes it. Every change starts it fresh:
+  // empty reading buffer, low-pass started with the first reading, error counters compared from now on.
+  mpr.stop();
+  pressureRunning = measurement_running && pressureInitialized && (appMode == APP_MODE_PRESSURE || appMode == APP_MODE_BOTH);
+  pressureFilterValid = false;
+  pressureErrActive = false;
+  pressureEpisodeBad = 0;
+  if (pressureRunning) {
+    mpr.clear();
+    mpr.start(MPRLS_INTERVAL_MS * 1000UL);
+    pressureStatsPrev = mpr.stats();
+    pressureCheckMs = millis();
+  }
 }
 
 bool startMeasurement() {
   if (appMode == APP_MODE_OFF || appMode == APP_MODE_UNAVAILABLE) return false;
   measurement_running = true;
-  lastPressureMs = 0;
   applyRunState();
   updateOLED = true;
   return true;
@@ -2239,9 +2342,7 @@ void handlePressureCommand(const char *cmd) {
   if (cmd[1] == 'z' && cmd[2] == '\0') {
     if (!pressureInitialized) { LOGln("Pressure sensor not started, use m1 or m3"); return; }
     LOGln("Zeroing, keep the cuff open to air");
-    pressureZero = measurePressureZero();          // takes half a second
-    pressureFilterValid = false;                   // the low-pass starts again with the next reading
-    LOGln("Pressure zero = %.2f", pressureZero);
+    measurePressureZero();                         // takes half a second, reports the result, restarts the low-pass
     return;
   } else if (cmd[1] == 'F' || cmd[1] == 'f') {
     if (cmd[2] == '\0') {
@@ -2461,8 +2562,6 @@ void setup() {
   Wire.setClock(MY_I2CSPEED);
   Wire.setTimeOut(MY_I2CCLOCKSTRETCH);
 
-  if (MY_MPRLS_EOC >= 0) { pinMode(MY_MPRLS_EOC, INPUT); }
-  
   if (!initOLED()) {
     while (true) delay(100);
   }
@@ -2510,51 +2609,77 @@ void loop() {
   } // end plot pressure
 
   // ------------------------------------
-  // Read pressure data
-  if (
-      measurement_running &&
-      (appMode == APP_MODE_PRESSURE || appMode == APP_MODE_BOTH) &&
-      pressureInitialized &&
-      currentTime - lastPressureMs >= MPRLS_INTERVAL_MS
-     )
-  {
+  // Read pressure data. update() returns at once when nothing is due. The driver drops bad readings and queues the good
+  // ones with the time they were taken. Pressure is converted with the zero and calibration the driver holds.
+  if (pressureRunning) {
+    mpr.update();
+    MprSample s;
+    while (mpr.pop(s)) {
+      pressureCounts = s.counts;
+      // The time between two readings comes from the driver's time stamps: the loop does not run at exactly the reading
+      // interval and dropped bad readings make gaps. The first reading after a start only starts the low-pass.
+      const float dt = (float)(uint32_t)(s.t_us - pressurePrevUs) * 1.0e-6f;
+      pressurePrevUs = s.t_us;
 
-    // The time since the last reading is used for the low-pass, the loop does not run at exactly the reading interval.
-    // lastPressureMs is 0 after a start or a mode change: the low-pass starts again with the first reading.
-    const float dt = (lastPressureMs != 0) ? (currentTime - lastPressureMs) * 0.001f : MPRLS_INTERVAL_MS * 0.001f;
-    if (lastPressureMs == 0) pressureFilterValid = false;
-    lastPressureMs = currentTime;
+      // mmHg = (counts - zero) * scale / p_cal, then the low-pass (first order: y += alpha * (x - y),
+      // alpha = 1 - exp(-2 * pi * fc * dt)), then values below 0 are shown as 0
+      float p = mpr.toPressure(s);
+      if (settings.p_lp_en) {
+        if (!pressureFilterValid) { pressureFiltered = p; pressureFilterValid = true; }
+        else                      pressureFiltered += (1.0f - expf(-2.0f * PI * settings.p_lp_fc * dt)) * (p - pressureFiltered);
+        p = pressureFiltered;
+      } else {
+        pressureFilterValid = false;
+      }
+      pressure_mmHg = (p < 0.0f) ? 0.0f : p;
 
-    pressureRaw = mpr.readPressure();                 // mmHg for this sensor (see the constructor settings)
-    if (isnan(pressureRaw)) {
-      oledMessage("Pressure error", "Read failed");
-      return;
+      if (++pressureDecimCount >= settings.p_decim) {   // every p_decim-th reading is output
+        pressureDecimCount = 0;
+        newPressure = true;
+      }
+      updateOLED = true;
     }
 
-    // mmHg = (reading - zero) / calibration factor, then the low-pass (first order: y += alpha * (x - y),
-    // alpha = 1 - exp(-2 * pi * fc * dt)), then values below 0 are shown as 0
-    float p = (pressureRaw - pressureZero) / settings.p_cal;
-    if (settings.p_lp_en) {
-      if (!pressureFilterValid) { pressureFiltered = p; pressureFilterValid = true; }
-      else                      pressureFiltered += (1.0f - expf(-2.0f * PI * settings.p_lp_fc * dt)) * (p - pressureFiltered);
-      p = pressureFiltered;
-    } else {
-      pressureFilterValid = false;
-    }
-    pressure_mmHg = (p < 0.0f) ? 0.0f : p;
+    // Errors, reported like the ES8388 ones: logged when they appear, again every PRESSURE_REPORT_MS while they last, and
+    // when they are gone. The i command shows the totals. The driver counts per kind of error, the bits that changed
+    // since the last check say what happened. Bad readings (errors) are marked on the display, warnings are only logged.
+    if (currentTime - pressureCheckMs >= PRESSURE_CHECK_MS) {
+      pressureCheckMs = currentTime;
+      const MprStats st = mpr.stats();
+      const uint32_t badNow = st.bad - pressureStatsPrev.bad;
+      uint16_t mask = 0;
+      for (uint8_t b = 0; b < MPR::ERROR_BITS; b++) {
+        if (st.err_hist[b] != pressureStatsPrev.err_hist[b]) mask |= (uint16_t)(1U << b);
+      }
+      pressureStatsPrev = st;
 
-    if (++pressureDecimCount >= settings.p_decim) {   // every p_decim-th reading is output
-      pressureDecimCount = 0;
-      newPressure = true;
+      if (mask) {
+        pressureEpisodeBad += badNow;
+        if (!pressureErrActive || (currentTime - pressureReportMs) >= PRESSURE_REPORT_MS) {
+          char msg[128];
+          MPR::errorString(mask, msg, sizeof(msg));
+          if (badNow) LOGE("MPR: %s | %lu bad readings, status 0x%02X, I2C: %s, sensor resets %lu, I2C restarts %lu", msg, (unsigned long)pressureEpisodeBad,
+                           (unsigned)mpr.status(), MPR::i2cResultString(mpr.lastI2CResult()), (unsigned long)st.resets, (unsigned long)st.bus_restarts);
+          else        LOGW("MPR: %s | last reading %lu counts (nominal %lu..%lu)", msg, (unsigned long)pressureCounts,
+                           (unsigned long)mpr.minCounts(), (unsigned long)mpr.maxCounts());
+          pressureReportMs = currentTime;
+        }
+        if (!pressureErrActive) updateOLED = true;
+        pressureErrActive = true;
+      } else if (pressureErrActive) {
+        LOGI("MPR: recovered after %lu bad readings", (unsigned long)pressureEpisodeBad);
+        pressureErrActive = false;
+        pressureEpisodeBad = 0;
+        updateOLED = true;
+      }
     }
-    updateOLED = true;
   } // end pressure reading
 
   // ------------------------------------
   // Read battery level
   if (batteryGaugeInitialized && currentTime - lastBatteryMs >= BATTERY_INTERVAL_MS) {
     lastBatteryMs = currentTime;
-    const float pct = maxlipo.cellPercent(), volt = maxlipo.cellVoltage(), rate = maxlipo.chargeRate();
+    const float pct = maxlipo.getSOC(), volt = maxlipo.getVoltage(), rate = maxlipo.getChangeRate();
     if (!isnan(pct))     batteryPercent = clampf(pct, 0.0f, 100.0f);
     if (isfinite(volt))  batteryVoltage = volt;
     if (isfinite(rate))  batteryChargeRate = rate;

@@ -4,22 +4,23 @@
 
 MediBrick Firmware is optimized for ESP32 micro controllers.
 
-- [♾️ Arduino IDE](https://www.arduino.cc/en/software/)
-    - In the IDE under Files -> Preferences -> Additional Board Managers URL add ",https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json" at the end of the field
+- [♾️ Arduino IDE](https://www.arduino.cc/en/software/) is used to program the firmware into the MediBrick.
+    - In the IDE under Files -> Preferences -> Additional Board Managers URL add `,https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json` at the end of the field
     - Ctrl-Shift-B opens Board Manager: Select `esp32 by Espressif Systems`
-    - If you use Adafruit ESP32 S3: select USB Mode: `Hardware CDC and JTAG`, Upload Mode: `UART / Hardware CDC`, Partition Scheme: `Default 3MB APP` and USB CDC on Boot: `Enabled`.
-- [💻 SerialUI](https://github.com/uutzinger/SerialUI/releases/latest) is the terminal program connecting to the microcontroller both over USB and Bluetooth Low Energy Serial. You need to close the Arduino IDE Serial Monitor or Plotter tab in order to open it with SerialUI.
+        - Select the latest version but do *not* select release candidates (RC), alpha (a) and beta (b) versions.
+    - If you use Adafruit ESP32 S3: under Tools menu select USB Mode: `Hardware CDC and JTAG`, Upload Mode: `UART / Hardware CDC`, Partition Scheme: `Default 3MB APP` and USB CDC on Boot: `Enabled` 
+    - If you use Sparkfun ESP32 Thing Plus C use default board settings.
+- [💻 SerialUI](https://github.com/uutzinger/SerialUI/releases/latest) is used to communicate with the MediBrick over USB or Bluetooth Low Energy Serial. When both Arduino IDE and SerialUI are running, you need to close the Arduino IDE Serial Monitor or Plotter tab in order to connect to MediBrick over USB with SerialUI. If you want to upload the Firmware with ArduinoIDE you need to close SerialUI USB connection.
 
 - 🧰 Arduino Libraries are imported and needed to create the Firmware for the MediBricks. You can install them with these automated scripts:
     - [🐚 Unix Install Script](/install_libraries.sh)
     - [🪟 Windows Install Script](/install_libraries.ps1)
 
-    and then execute:
-
+    and then execute on unix:
     ```sh
-    ./install_libraries.sh           # install missing, update outdated
+    ./install_libraries.sh
     ```
-    or on Windows
+    or on Windows:
     ```powershell
     powershell -ExecutionPolicy Bypass -File install_libraries.ps1
     ```
@@ -28,42 +29,43 @@ MediBrick Firmware is optimized for ESP32 micro controllers.
 
 ## 🔌 **Firmware** & 📋 **Test Software**
 
-- ESP32
-    - [📋 ESP32 Hardware Test](/ESP32/Adafruit_FeatherS3_test/Adafruit_FeatherS3_test.ino)
-    - [📋 I2C Scan](/ESP32/MediBrick_I2C_Scan/MediBrick_I2C_Scan.ino)
-    - [📋 Display, Battery & Deep Sleep Test](/ESP32/MediBrick_Display_DeepSleep_Test/MediBrick_Display_DeepSleep_Test.ino)
-    - [📋 BlueTooth Low Energy Serial Test](/ESP32/BLESerial_comprehensive/BLESerial_comprehensive.ino)
+- ESP32 (basic hardware tests)
+    - [📋 ESP32 Hardware Test](/ESP32/Adafruit_FeatherS3_test/Adafruit_FeatherS3_test.ino) Will report if PSRAM is available, LED, Battery, BLE works.
+    - [📋 I2C Scan](/ESP32/MediBrick_I2C_Scan/MediBrick_I2C_Scan.ino) Will check for all devices typically connected to MediBricks.
+    - [📋 Display, Battery & Deep Sleep Test](/ESP32/MediBrick_Display_DeepSleep_Test/MediBrick_Display_DeepSleep_Test.ino) Will test deep sleep and wake.
+    - [📋 BlueTooth Low Energy Serial Test](/ESP32/BLESerial_comprehensive/BLESerial_comprehensive.ino) Will test maximum throughput.
 - ECG & BIOZ
     - [🔌 Current Firmware with BLESerial, Display & Sleep](/MediBrick_ECG_BIOZ/MAX30001G_Firmware/MAX30001G_Firmware.ino)
-        - [📖 Instructions for ECG & BIOZ Firmware](/MediBrick_ECG_BIOZ/MAX30001G_Firmware/MAX30001G_Firmware.md)
+    - [📖 Instructions for ECG & BIOZ Firmware](/MediBrick_ECG_BIOZ/MAX30001G_Firmware/MAX30001G_Firmware.md)
 - Spirometer
-    - Need to write
+    - Not available yet
 - Pulse Oximeter
     - [🔌 Current Firmware with BLESerial, Display & Sleep](/MediBrick_SpO2/AFE44XX_Firmware/AFE44XX_Firmware.ino)
-        - [📖 Instructions for Pulse Oximeter Firmware](/MediBrick_SpO2/AFE44XX_Firmware/AFE44XX_Firmware.md)
+    - [📖 Instructions for Pulse Oximeter Firmware](/MediBrick_SpO2/AFE44XX_Firmware/AFE44XX_Firmware.md)
 - Stethoscope
     -  [🔌 Current Firmware with BLESerial, Display & Sleep](/MediBrick_Stethoscope/Stethoscope_Firmware/Stethoscope_Firmware.ino)
-        - [📖 Instructions for Stethoscope Firmware](/MediBrick_Stethoscope/Stethoscope_Firmware/Stethoscope_Firmware.md)
+    - [📖 Instructions for Stethoscope Firmware](/MediBrick_Stethoscope/Stethoscope_Firmware/Stethoscope_Firmware.md)
     - MediBrick_Stethoscope_ES8388_to_CSV: Prints the two-channel audio signal to the serial port for visualization with SerialUI application.
     - MediBrick_Stethoscope_ES8388_TestSound: Creates test tone in left and right channels for headphones.
     - MediBrick_Stethoscope_ES8388_to_Headphone: Plays the recorded sound to the headphone.
     - MediBrick_Stethoscope_PressureTest: Test the arm cuff pressure sensor.
 - Activity (legacy)
-    - 📋 individual test programs in [folder](/MediBrick_Activity/v1/)
+    - 📋 Individual test programs for each sensor are in [folder](/MediBrick_Activity/v1/)
 - Activity
-    - Need to write
+    - Not available yet
 - Temperature
     - [🔌 Current Firmware with BLESerial, Display & Sleep](/MediBrick_Temperature/Temperature_Firmware/Temperature_Firmware.ino)
-        - [📖 Instructions for Temperature Firmware](/MediBrick_Temperature/Temperature_Firmware/README.md)
+    - [📖 Instructions for Temperature Firmware](/MediBrick_Temperature/Temperature_Firmware/README.md)
 - Environment
-    - 📋 individual test programs
-    - Need to write
+    - 📋 Individual test programs are available in [folder](/MediBrick_Environment/)
+    - Need to write Firmware
 - DC PowerBrick
     - [🔌 Current Firmware](/MediBrick_Power/DRV8704_Firmware/DRV8704_Firmware.ino)
 
 ## 🧰 Libraries
 
-You can find the libraries original repository here:
+You can find the libraries original repository listed below. Items listed in bold are libraries created by the author.
+
 
 - General for all MediBrick Modules
     - [↗Git 📂 BlueTooth Driver](https://github.com/h2zero/NimBLE-Arduino)
@@ -74,7 +76,7 @@ You can find the libraries original repository here:
     - [↗Git 📂 Display SSD1306](https://github.com/adafruit/Adafruit_SSD1306)
     - [↗Git 📂 Display GFX](https://github.com/adafruit/Adafruit-GFX-Library)
     - [↗Git 📂 Adafruit BusIO](https://github.com/adafruit/Adafruit_BusIO)
-    - [↗Git 📂 Battery MAX1704X](https://github.com/adafruit/Adafruit_MAX1704X)
+    - [↗Git 📂 Battery MAX1704X](https://github.com/sparkfun/SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library)    
     - [↗Git 📂 Battery LC709203F](https://github.com/adafruit/Adafruit_LC709203F)
 - ECG & BIOZ
     - [↗Git 📂 **MAX30001G**](https://github.com/uutzinger/Arduino_MAX30001G)
@@ -86,9 +88,8 @@ You can find the libraries original repository here:
     - [↗Git 📂 **AFE44XX**](https://github.com/uutzinger/Arduino_AFE44XX)
 - Stethoscope
     - [↗Git 📂 Audio Driver (ES8388)](https://github.com/pschatzmann/arduino-audio-driver)
-    - [↗Git 📂 Pressure Honeywell MPRLS](https://github.com/adafruit/Adafruit_MPRLS)
+    - [↗Git 📂 **MPR**](https://github.com/uutzinger/Arduino_MPR)
     - [↗Git 📂 AudioTools (test sketches)](https://github.com/pschatzmann/arduino-audio-tools)
-    - [↗Git 📂 Pressure Honeywell MPR (test sketches)](https://github.com/sparkfun/SparkFun_MicroPressure_Arduino_Library)
 - Activity v1
     - [↗Git 📂 IMU ICM 20948](https://github.com/sparkfun/SparkFun_ICM-20948_ArduinoLibrary)
     - [↗Git 📂 Barometric Pressure BMP581](https://github.com/sparkfun/SparkFun_BMP581_Arduino_Library)
@@ -114,5 +115,4 @@ You can find the libraries original repository here:
 - DC PowerBrick
     - [↗Git 📂 **DRV8704**](https://github.com/uutzinger/Arduino_DRV8704)
 
-Items listed in bold are libraries created by the author.
 

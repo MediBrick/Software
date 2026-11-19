@@ -28,6 +28,23 @@ On the ESP32-S3 the third thermistor uses GPIO4, which is the I2C clock line (SC
 Each thermistor needs two ADC channels, the A and B side of its Wheatstone bridge. The firmware reports the voltage difference B-A.
 ADC channel numbers are not pin numbers, the pin assignment is described in [Thermistor_Brick/assembly.md](https://github.com/MediBrick/Thermistor_Brick/blob/main/assembly.md).
 
+**Why so few channels.** The continuous (DMA) ADC mode can only sample channels of one ADC unit, so all bridge outputs must be on ADC1.
+The Adafruit Feather ESP32-S3 has only 5 free ADC1 pins, two of the ADC1 pins (GPIO3, GPIO4) are used by I2C (STEMMA QT). The ESP32-S3 also samples at most 83.3 kHz in total, the ESP32 on the Thing Plus up to 2 MHz.
+
+Pad of the J1 header on the thermistor board and the ADC channel it is connected to:
+
+| Pad | Function | Thing Plus C | Feather ESP32-S3 |
+|---|---|---|---|
+| A5 | thermistor 1, A | A5, ADC1-CH7 | D9, ADC1-CH8 |
+| A4 | thermistor 1, B | A4, ADC1-CH0 | D10, ADC1-CH9 |
+| A3 | thermistor 2, A | A3, ADC1-CH3 | D11, ADC1-CH4 |
+| A2 | thermistor 2, B | A2, ADC1-CH6 | D12, ADC1-CH5 |
+| A1 | thermistor 3, A | GPIO6/32, ADC1-CH4 | not exposed |
+| A0 | thermistor 3, B | GPIO10/33, ADC1-CH5 | not exposed |
+
+On the Feather the third thermistor has to be wired by hand to A5 (GPIO8, ADC1-CH7) and the I2C clock pin SCL (GPIO4, ADC1-CH3), see above.
+
+
 ### Output
 
 One line per output sample, values of the thermistors separated by commas. Data goes to USB serial and/or BLE serial (see `z`).
@@ -94,24 +111,43 @@ If you did not measure it, the nominal 3.3 V (`v3300`) can be used. An error her
 
 ### 2. Bridge resistors
 
-The bridge resistors are nominally 10 kOhm. For an accurate temperature measure the three resistors of each thermistor with a multimeter at the test points on the PCB (the default values were measured on the board before it was assembled):
+Each thermistor sits in a Wheatstone bridge with three resistors: two of nominally 20 kOhm and one of 10 kOhm.
+For an accurate temperature, measure them with a multimeter at the test points on the PCB, without power.
 
-| Resistor | Test points |
-|---|---|
-| R1 | TP1 - TP3 |
-| R2 | TP1 - TP2 |
-| R3 | TP2 - TP3 |
+| PCB resistor | Test points | Nominal |
+|---|---|---|
+| **Thermistor 1** | Jack J2 | |
+| R1 | TP3 - TP4 | 10 kOhm |
+| R2 | TP1 - TP3 | 20 kOhm |
+| R3 | TP1 - TP2 | 20 kOhm |
+| **Thermistor 2** | Jack J3 | |
+| R4 | TP5 - TP6 | 20 kOhm |
+| R5 | TP7 - TP8 | 10 kOhm |
+| R6 | TP5 - TP7 | 20 kOhm |
+| **Thermistor 3** | Jack J5 | |
+| R7 | TP9 - TP10 | 20 kOhm |
+| R8 | TP11 - TP12 | 10 kOhm |
+| R9 | TP9 - TP11 | 20 kOhm |
 
-R3 is the one that matters most for the result, measure it carefully (see [assembly.md](https://github.com/MediBrick/Thermistor_Brick/blob/main/assembly.md)).
-Enter the values in Ohm, one command for each thermistor (1 to 3):
+R3, R4 and R7 (the resistors in series with the thermistors) matter most for the result, measure them carefully (see [assembly.md](https://github.com/MediBrick/Thermistor_Brick/blob/main/assembly.md)).
+Enter the values in Ohm, one command for each thermistor (1 to 3). The example shows the nominal values, replace them with what you measured. The three values of the command `r<th>,<R1>,<R2>,<R3>` are the PCB resistors in this order (the command names are not the PCB names):
 
 ```
-r1,9960,9970,9960
-r2,9950,9990,9970
-r3,10000,9980,10030
+r1,R2,R1,R3
+r2,R6,R5,R4
+r3,R9,R8,R7
 ```
 
-The format is `r<thermistor>,<R1>,<R2>,<R3>`. If you did not measure them, use 10000 for all three.
+For example:
+
+```
+r1,20000,10000,20000
+r2,20000,10000,20000
+r3,20000,10000,20000
+```
+
+The first value is the 20k resistor from supply to the reference output, the second is the 10k resistor from the reference output to ground and the third is the 20k resistor in series with the thermistor.
+If you did not measure them, use 20000, 10000, 20000.
 
 ### 3. Steinhart-Hart coefficients
 
@@ -136,16 +172,22 @@ The same coefficients are used for all thermistors, all of them must be the same
 
 ### 4. ADC attenuation
 
-The attenuation sets the input range of the ADC. Both sides of the bridge are measured against ground, so the range must cover the voltage at the bridge nodes, which is about half the supply (about 1.65 V) when the bridge is balanced.
+The attenuation sets the input range of the ADC. Both sides of the bridge are measured against ground, so the range must cover the voltage at both bridge nodes.
 
 | Command | Range | Accurate range of the ADC |
 |---|---|---|
 | `g0` | 0 to 1.1 V | 100 to 950 mV |
-| `g1` | 0 to 1.5 V | 100 to 1250 mV |
+| `g1` (default) | 0 to 1.5 V | 100 to 1250 mV |
 | `g2` | 0 to 2.2 V | 150 to 1750 mV |
-| `g3` (default) | 0 to 3.9 V | 150 to 2450 mV |
+| `g3` | 0 to 3.9 V | 150 to 2450 mV |
 
-Use `g3` unless you have a reason not to. `g0` and `g1` are too small for a 3.3 V bridge. `g2` can work but the bridge nodes are close to the end of its accurate range.
+The default `g1` is chosen for body temperature measurement with a thermistor of 4.5 kOhm to 7 kOhm, a 3.3 V supply and the 20k / 10k / 20k bridge:
+
+* thermistor node (output A) = 3.3 V x Rt / (Rt + 20 kOhm) = 0.61 V (4.5 kOhm) to 0.86 V (7 kOhm)
+* reference node (output B) = 3.3 V x 10 kOhm / (10 kOhm + 20 kOhm) = 1.1 V
+
+Both are inside the accurate range of `g1` (0.1 to 1.25 V), which also gives a finer resolution than `g3`. `g0` is not suitable, the reference node is above its accurate range.
+With these resistors `g1` is accurate for thermistor resistances up to about 12 kOhm (1.25 V at the thermistor node). For colder objects (higher resistance) or other bridge resistors, check that the nodes stay inside the accurate range and use `g2` or `g3` if they do not.
 
 ### 5. Number of channels and I2C
 
@@ -166,7 +208,7 @@ f50
 n100
 ```
 
-The total ADC rate `channels x output rate x bin size` must be inside the range of the chip. The program tells you if it is not and shows the valid ranges, for example:
+The total ADC rate `channels x output rate x bin size` must be inside the range of the chip. The program tells you if it is not and shows the valid ranges, For example:
 
 ```
 Not changed: bin size is too large for this output rate and channel count
@@ -239,9 +281,9 @@ The stored settings are loaded when the board starts. Without `Ps` all changes a
 | I2C | on |
 | Output rate | 50 Hz |
 | Bin size | 168 |
-| Attenuation | 3 (0 to 3.9 V) |
+| Attenuation | 1 (0 to 1.5 V) |
 | Bridge supply | 3320 mV |
-| Bridge resistors | values measured on the prototype board, see `DEFAULT_R` in the sketch |
+| Bridge resistors | nominal 20k, 10k, 20k, see `DEFAULT_R` in the sketch |
 | Steinhart-Hart | A = 0.001111285538, B = 0.0002371215953, C = 7.520676806e-8 |
 | Data output | USB only |
 | USB limit | 200000 bytes/s (ESP32-S3), 40000 bytes/s (ESP32) |

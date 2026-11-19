@@ -41,7 +41,7 @@
 #include <BLESerial.h>
 #include <Linereader.h>
 #include <Wire.h>
-#include <Adafruit_MAX1704X.h>
+#include <SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include "driver/rtc_io.h"
@@ -214,9 +214,9 @@ bool        afe44xx_snapshot_valid = false;
 
 // Battery, display and button
 //////////////////////////////////////////////////////////////////////////////////////////////
-// The display is refreshed by its own task (a refresh takes about 12 ms of I2C time, the AFE sample rate is 125 S/s or more),
-// the main loop only reads the button.
-Adafruit_MAX17048 lipo;                       // battery gauge
+// The display is refreshed by its own task (a refresh takes about 12 ms of I2C time, 
+// the AFE sample rate is 125 S/s or more), the main loop only reads the button.
+SFE_MAX1704X lipo(MAX1704X_MAX17048);         // battery gauge
 Adafruit_SSD1306  display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 bool          battery_available = false;
 bool          display_available = false;
@@ -411,9 +411,9 @@ void i2cTask(void*) {
     const uint32_t now = millis();
     if (battery_available && (now - last_battery_ms) >= BATTERY_UPDATE_INTERVAL_MS) {
       last_battery_ms = now;
-      const float rate = lipo.chargeRate();
-      const float pct  = lipo.cellPercent();
-      const float volt = lipo.cellVoltage();
+      const float rate = lipo.getChangeRate();
+      const float pct  = lipo.getSOC();
+      const float volt = lipo.getVoltage();
       if (isfinite(rate)) charge_rate_percent_per_hour = rate;
       if (isfinite(pct))  cell_percent = pct;
       if (isfinite(volt)) cell_voltage = volt;
@@ -437,9 +437,9 @@ void startI2c() {
 
   battery_available = lipo.begin();
   if (battery_available) {
-    cell_percent = lipo.cellPercent();
-    cell_voltage = lipo.cellVoltage();
-    charge_rate_percent_per_hour = lipo.chargeRate();
+    cell_percent = lipo.getSOC();
+    cell_voltage = lipo.getVoltage();
+    charge_rate_percent_per_hour = lipo.getChangeRate();
     LOGI("MAX17048 initialized");
   } else {
     LOGI("MAX17048 not detected, battery monitoring disabled");
@@ -493,7 +493,7 @@ void enterDeepSleep(const char* reason) {
     display.display();
     display.ssd1306_command(SSD1306_DISPLAYOFF);
   }
-  if (battery_available) { lipo.enableSleep(true); lipo.sleep(true); }
+  if (battery_available) { lipo.sleep(); }
   Serial.flush();
   bleStop();
   // keep the AFE powered down during sleep

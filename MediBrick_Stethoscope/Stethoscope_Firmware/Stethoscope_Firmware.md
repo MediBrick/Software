@@ -11,11 +11,10 @@ The libraries can be installed with the scripts in the top folder of this reposi
 
 - [Adafruit BusIO](https://github.com/adafruit/Adafruit_BusIO)
 - [Adafruit GFX Library](https://github.com/adafruit/Adafruit-GFX-Library)
-- [Adafruit MAX1704X](https://github.com/adafruit/Adafruit_MAX1704X)
-- [Adafruit MPRLS Library](https://github.com/adafruit/Adafruit_MPRLS)
+- [SparkFun MAX1704x](https://github.com/sparkfun/SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library)
 - [Adafruit SSD1306](https://github.com/adafruit/Adafruit_SSD1306)
 - [arduino-audio-driver](https://github.com/pschatzmann/arduino-audio-driver) (pschatzmann, ES8388 codec driver)
-- [UUtzinger BLESerial](https://github.com/uutzinger/Arduino_BLESerial), [RingBuffer](https://github.com/uutzinger/Arduino_RingBuffer) and [logger](https://github.com/uutzinger/logger)
+- [UUtzinger BLESerial](https://github.com/uutzinger/Arduino_BLESerial), [MPR](https://github.com/uutzinger/Arduino_MPR) (pressure sensor driver), [RingBuffer](https://github.com/uutzinger/Arduino_RingBuffer) and [logger](https://github.com/uutzinger/logger)
 
 The audio is handled with the ESP-IDF `i2s_std` driver, `arduino-audio-tools` is not needed.
 

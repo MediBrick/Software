@@ -14,6 +14,9 @@
 #   --check  only report status, change nothing
 
 set -u
+export GIT_TERMINAL_PROMPT=0          # never wait for credentials
+FETCH_TIMEOUT="${FETCH_TIMEOUT:-300}" # seconds allowed per fetch (override via environment)
+command -v timeout >/dev/null 2>&1 || timeout() { shift; "$@"; }
 
 LIBDIR="${ARDUINO_LIBS:-$HOME/Arduino/libraries}"
 FORCE=0
@@ -42,7 +45,7 @@ REPOS=(
     https://github.com/adafruit/Adafruit_SSD1306
     "https://github.com/adafruit/Adafruit-GFX-Library|Adafruit_GFX_Library"
     https://github.com/adafruit/Adafruit_BusIO
-    https://github.com/adafruit/Adafruit_MAX1704X
+    https://github.com/sparkfun/SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library
     https://github.com/adafruit/Adafruit_LC709203F
     "https://github.com/uutzinger/Arduino_MAX30001G|UUtzinger_MAX30001G"
     https://github.com/Sensirion/arduino-i2c-sfm3505
@@ -50,8 +53,7 @@ REPOS=(
     "https://github.com/uutzinger/Arduino_AFE44XX|UUtzinger_AFE44XX"
     https://github.com/pschatzmann/arduino-audio-tools
     https://github.com/pschatzmann/arduino-audio-driver
-    https://github.com/adafruit/Adafruit_MPRLS
-    https://github.com/sparkfun/SparkFun_MicroPressure_Arduino_Library
+    "https://github.com/uutzinger/Arduino_MPR|UUtzinger_MPR"
     https://github.com/sparkfun/SparkFun_ICM-20948_ArduinoLibrary
     https://github.com/sparkfun/SparkFun_BMP581_Arduino_Library
     https://github.com/7semi-solutions/7Semi-BMI323
@@ -76,6 +78,7 @@ LEGACY=(
     Arduino_BLESerial:UUtzinger_BLESerial
     Arduino_DRV8704:UUtzinger_DRV8704
     Arduino_MAX30001G:UUtzinger_MAX30001G
+    Arduino_MPR:UUtzinger_MPR
     Arduino_RingBuffer:UUtzinger_RingBuffer
     SavitzkyGolayFilter:UUtzinger_SavitzkyGolayFilter
     logger:UUtzinger_logger
@@ -144,8 +147,17 @@ for entry in "${REPOS[@]}"; do
     fi
 
     # Existing git checkout: compare with the remote's default branch.
-    if ! git -C "$dir" fetch --quiet origin 2>/dev/null; then
-        echo "[FAIL]     $name could not fetch from origin"; n_fail=$((n_fail+1)); continue
+    # Quick check first: ls-remote is cheap, a fetch of a large history can take minutes.
+    remote_head="$(timeout 30 git -C "$dir" ls-remote origin HEAD 2>/dev/null | cut -f1)"
+    if [ -n "$remote_head" ] && [ "$remote_head" = "$(git -C "$dir" rev-parse HEAD 2>/dev/null)" ]; then
+        echo "[OK]       $name is current"; n_ok=$((n_ok+1)); continue
+    fi
+    if [ "$CHECK" -eq 1 ] && [ -n "$remote_head" ] && ! git -C "$dir" cat-file -e "$remote_head" 2>/dev/null; then
+        echo "[OUTDATED] $name"; n_upd=$((n_upd+1)); continue
+    fi
+    echo "[FETCH]    $name (may take a while for large repositories, timeout ${FETCH_TIMEOUT}s)"
+    if ! timeout "$FETCH_TIMEOUT" git -C "$dir" fetch --quiet origin 2>/dev/null; then
+        echo "[FAIL]     $name could not fetch from origin (timeout or network); try: git -C \"$dir\" fetch"; n_fail=$((n_fail+1)); continue
     fi
     git -C "$dir" remote set-head origin --auto >/dev/null 2>&1
     upstream="$(git -C "$dir" rev-parse --verify --quiet '@{u}' 2>/dev/null || git -C "$dir" rev-parse --verify --quiet origin/HEAD 2>/dev/null)"
@@ -182,6 +194,4 @@ done
 echo
 echo "Installed/missing: $n_new  Current: $n_ok  Updated/outdated: $n_upd  Skipped: $n_skip  Failed: $n_fail"
 echo
-echo "Not installable automatically:"
-echo "IMU Fusion (see https://github.com/xioTechnologies/Fusion), Amphenol ELVH pressure sensor (custom driver)."
 [ "$n_fail" -eq 0 ]
