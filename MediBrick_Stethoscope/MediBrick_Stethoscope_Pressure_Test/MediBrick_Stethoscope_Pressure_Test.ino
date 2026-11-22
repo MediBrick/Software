@@ -13,7 +13,20 @@
 //
 // mmHg = (counts - zero) * (P_MAX / (MAX_COUNTS - MIN_COUNTS)) / P_CAL, the calibration the Stethoscope firmware uses.
 //
-// Serial commands:  z = zero again (cuff open to air)   d = run diagnostics again   h = help
+// Serial commands:
+//   .  start / stop the pressure stream (errors and statistics are still reported)
+//   z  zero again (cuff open to air)
+//   d  run diagnostics again (includes the RST test)
+//   c  reset the sensor chip (RST pulse), reports the result
+//   t  test the sensor RST pin only
+//   r  reset the microcontroller (software restart, the sketch starts again from the beginning)
+//   h  help
+//
+// RST pin test (part of the diagnostics, or command t):
+//  1. RST is held low and the sensor address is probed: a sensor in reset should not answer.
+//     If it still answers, the test fails: RST is probably not connected (the sensor pulls it high internally).
+//  2. RST is released and the driver reset is run (pulse, wait for a valid status byte).
+//  3. Readings must resume afterwards.
 //
 // Runtime error handling:
 //  - the driver drops bad readings and recovers by itself, this sketch only reports what the driver counted
@@ -104,6 +117,7 @@ float    mmhg_per_count  = 0.0f;         // set in setup() once the driver is co
 bool     zero_ok         = false;        // zero was measured and passed the stability checks
 float    filtered        = 0.0f;         // low-passed pressure, mmHg
 bool     filter_valid    = false;
+bool     streaming       = false;        // pressure lines are printed, off at start, toggled with .
 uint32_t last_counts     = 0U;           // newest raw reading
 uint32_t last_out_ms     = 0U;
 uint32_t last_check_ms   = 0U;
@@ -144,6 +158,46 @@ uint16_t collect(uint16_t n, float &mean, float &sd, uint32_t &cmin, uint32_t &c
   float var = (got > 1U) ? (s2 - s1 * s1 / (float)got) / (float)(got - 1U) : 0.0f;
   sd   = (var > 0.0f) ? sqrtf(var) : 0.0f;
   return got;
+}
+
+// Tests the sensor RST pin. Returns 0 = PASS, 2 = FAIL (SKIP counts as PASS). Prints each result.
+// Called from the diagnostics and from the t command.
+uint8_t testReset() {
+
+  if (RST_PIN < 0) { LOGln("[SKIP] RST pin not configured (RST_PIN = -1)"); return 0U; }
+
+  uint8_t result = 0U;
+  mpr.stop();                                    // no conversion running while RST is low
+  MprStats r0 = mpr.stats();
+
+  // 1. Held low the sensor should not answer on the bus
+  pinMode(RST_PIN, OUTPUT);
+  digitalWrite(RST_PIN, LOW);
+  delay(MPR_RST_LOW_MS);
+  myWire.beginTransmission(MPR_I2C_ADDRESS);
+  uint8_t rc_low = myWire.endTransmission();
+  digitalWrite(RST_PIN, HIGH);
+  delay(MPR_RST_WAIT_MS);
+  if (rc_low != 0U) { LOGln("[PASS] RST pin %d low: sensor stopped answering (%s)", (int)RST_PIN, MPR::i2cResultString(rc_low)); }
+  else { LOGln("[FAIL] RST pin %d low: sensor still answers, so RST does not reset it. RST wire may be open or on the wrong pin.", (int)RST_PIN); result = 2U; }
+
+  // 2. Driver reset: pulse, then a valid status byte must come back
+  bool ok = mpr.reset();
+  MprStats r1 = mpr.stats();
+  char msg[96];
+  MPR::statusString(mpr.status(), msg, sizeof(msg));
+  if (ok && (r1.resets == r0.resets + 1U)) { LOGln("[PASS] RST pulse: sensor answers again, status: %s", msg); }
+  else { LOGln("[FAIL] RST pulse: no valid status afterwards (status: %s, I2C: %s). Check the RST wire and power.", msg, MPR::i2cResultString(mpr.lastI2CResult())); result = 2U; }
+
+  // 3. Readings resume
+  mpr.start(READ_INTERVAL_US);
+  float    mean, sd;
+  uint32_t cmin, cmax;
+  uint16_t got = collect(20U, mean, sd, cmin, cmax);
+  if (got == 20U) { LOGln("[PASS] Readings resume after reset: %u of 20 good", (unsigned)got); }
+  else { LOGln("[FAIL] Readings after reset: only %u of 20 good", (unsigned)got); result = 2U; }
+
+  return result;
 }
 
 // Checks the sensor and prints PASS / WARN / FAIL for each check. Sensor must be open to air and still.
@@ -214,6 +268,10 @@ void runDiagnostics() {
     LOGln("[SKIP] EOC pin not configured (EOC_PIN = -1)");
   }
 
+  // 8. RST pin
+  uint8_t rst = testReset();
+  if (rst == 2U) { fails++; }
+
   if      (fails > 0U) { LOGln("=== Result: FAIL (%u failed, %u warnings) ===", (unsigned)fails, (unsigned)warns); }
   else if (warns > 0U) { LOGln("=== Result: PASS with %u warnings ===", (unsigned)warns); }
   else                 { LOGln("=== Result: PASS ==="); }
@@ -256,6 +314,24 @@ void zeroSensor() {
   LOGE("Zero NOT verified after %u attempts, using %.1f counts%s. Fix the cause and send z.", (unsigned)ZERO_RETRIES, mpr.zero(), zero_ok ? " (previous zero kept)" : "");
 }
 
+// Prints the help screen. Called at start-up and by the ? and h commands.
+void helpMenu() {
+  LOGln("================================================================================");
+  LOGln("| MediBrick Stethoscope MPRLS Pressure Test                                    |");
+  LOGln("================================================================================");
+  LOGln("| GENERAL                                | STREAM AND ZERO                     |");
+  LOGln("|----------------------------------------|-------------------------------------|");
+  LOGln("| ?, h: help screen                      | .: toggle pressure stream on/off    |");
+  LOGln("| d: run diagnostics (incl. RST test)    | z: zero (cuff open to air, still)   |");
+  LOGln("|                                        | Output: pressure_mmHg,counts        |");
+  LOGln("|========================================|=====================================|");
+  LOGln("| RESET                                  | TEST                                |");
+  LOGln("|----------------------------------------|-------------------------------------|");
+  LOGln("| c: reset sensor chip (RST pulse)       | t: test the RST pin only            |");
+  LOGln("| r: reset microcontroller               |    (also part of d)                 |");
+  LOGln("================================================================================");
+}
+
 void setup() {
 
   Serial.begin(BAUD_RATE);
@@ -264,6 +340,7 @@ void setup() {
   // Give the user time to open the serial terminal and the cuff, any character skips the wait
   uint32_t startTime = millis();
   Serial.println(); Serial.println("Open the cuff to air and keep the sensor still. Starting in 5 seconds, skip by sending enter");
+  helpMenu();
   while ( !Serial.available() && ((millis() - startTime) < 5000UL) ) { delay(500); }
   while (Serial.available()) { Serial.read(); }   // clear the serial input buffer
 
@@ -301,7 +378,7 @@ void setup() {
 
   runDiagnostics();
   zeroSensor();
-  LOGln("Running. Commands: z = zero, d = diagnostics, h = help");
+  LOGln("Running. Send . to start the pressure stream, ? for help.");
 
   prev_stats     = mpr.stats();
   good_stats     = prev_stats.good;
@@ -316,7 +393,20 @@ void loop() {
     char c = Serial.read();
     if      (c == 'z') { zeroSensor(); }
     else if (c == 'd') { runDiagnostics(); }
-    else if (c == 'h') { LOGln("Commands: z = zero (cuff open to air), d = diagnostics, h = help. Output: pressure_mmHg, counts"); }
+    else if (c == 'c') {
+      char msg[96];
+      mpr.stop();
+      bool ok = mpr.reset();
+      MPR::statusString(mpr.status(), msg, sizeof(msg));
+      if (ok) { LOGln("Sensor chip reset OK, status: %s", msg); }
+      else    { LOGE("Sensor chip reset failed, status: %s, I2C: %s%s", msg, MPR::i2cResultString(mpr.lastI2CResult()), (RST_PIN < 0) ? " (RST_PIN not configured)" : ""); }
+      mpr.start(READ_INTERVAL_US);
+      filter_valid = false;
+    }
+    else if (c == 't') { testReset(); }
+    else if (c == 'r') { LOGln("Restarting microcontroller..."); Serial.flush(); delay(100); ESP.restart(); }
+    else if (c == '.') { streaming = !streaming; LOGln("Stream %s", streaming ? "started" : "stopped"); }
+    else if ((c == 'h') || (c == '?')) { helpMenu(); }
     else               { continue; }
     prev_stats    = mpr.stats();     // diagnostics and zeroing are not part of the running statistics
     good_stats    = prev_stats.good;
@@ -338,7 +428,7 @@ void loop() {
     last_counts = s.counts;
   }
 
-  if (filter_valid && ((now - last_out_ms) >= OUTPUT_INTERVAL_MS)) {
+  if (streaming && filter_valid && ((now - last_out_ms) >= OUTPUT_INTERVAL_MS)) {
     last_out_ms = now;
     LOGln("pressure_mmHg:%.2f,counts:%lu", filtered, (unsigned long)last_counts);
   }
