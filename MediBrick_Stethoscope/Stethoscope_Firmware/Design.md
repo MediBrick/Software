@@ -373,3 +373,112 @@ Possible later, after item 1: with the idle task running, a lower CPU clock (`se
 ### Data line format (decided 2026-11-08)
 
 Link budget (BLE) is small, so the line depends on the subtraction mode: `N0` and `N2` send `left,right` (with `N2` left = filtered background, right = result), `N1` sends only the result (clipped to 16 bit, what both ears hear), which halves the data rate. A new pressure reading is appended to the next audio line as the last number (`left,right,pressure` or `result,pressure`); pressure only (`m1`) sends `pressure`. Each signal keeps its column within a mode and lines may have different numbers of values (the SerialUI parser starts a channel at each comma and accepts that). The line end is a single `\n` (the parser accepts any line end), this saves a byte per line. Implemented in the audio task section 4 (loop over 1 or 2 values, no function), pressure only line in `loop()`. Replaces the format in decision 6 above and in T16: tests with the plot program need the `N1` single column and the appended pressure column checked.
+
+
+## UPDATES For MediBrick Lab Nov 23 2026
+
+Purpose: the Stethoscope brick is the instrument for BME 330 lab M1 (sampling, aliasing, resolution, noise, bandwidth). Students must see and hear what a lower sampling rate and fewer bits do. Status: **items 1 to 6 implemented (lab manual M1 not in this repository).** Reviewed with the user 2026-11-23.
+
+### Background (why the design looks like this)
+
+- The ES8388 ADC is delta-sigma with a digital decimation filter at about 0.45 fs that follows the selected fs. Changing `R` therefore changes bandwidth, but a real signal above fs/2 is filtered, not aliased. The board's microphone amplifier is a 16 kHz low-pass (matters only for R32 and R48).
+- Real aliasing needs **software decimation without anti-alias filter**, or a simulated tone above fs/2 (the tone generator is an ideal sampler).
+- The library `arduino-audio-driver` has no sample-rate function; fs follows MCLK/ratio (ADCCONTROL5/DACCONTROL2 = 256). The codec minimum is about 8 kHz *(datasheet to confirm)*, so R1, R2, R4 are made in software on top of 8 kHz.
+- `setBitsPerSample()` in the library only sets the I2S word length (16/18/20/24/32); it does not change converter resolution.
+- I2S: TX and RX are one duplex port with shared bit clock and word clock, so both always run at the codec rate `hw`. Nothing in this update changes the I2S setup.
+- Correction to "Decisions I will assume", item 5: "the data stream is exactly what is heard" holds only for `La1` today, because `La` thins only the text data line.
+
+### Final implementation list
+
+**1. Tone limit (Step 15).** *(DONE 2026-11-23: compiles, not tested on hardware. `SIM_TONE_HZ_MAX` = 100 kHz, clamps removed in validation, load and `R`; warning in `s`, `Tl`/`Tr` and `R` replies; the text mentions `AA`, which exists only after item 2.)* Accept `Tl`/`Tr` from 1 Hz to 100 kHz (the rotation generator is periodic in f with period fs, so any frequency gives the correct aliased samples). Remove the 0.45 fs clamp in command validation, in the load of saved settings and in the `R` command. Warn in `s` and in the command reply when a tone is above 0.45 x the effective fs: "will alias (Aa) or be removed (AA)". Test: `R8`, `Tl7000` shows 1000 Hz.
+
+**2. Sample rates R1, R2, R4 with input decimation (Step 11).** *(DONE 2026-11-23 except `Bq` (item 3): compiles, not tested on hardware. `AA`/`Aa` key `aaFilt`; coefficient check on a PC: -3.0 dB at 0.4 fs, -20 dB at 0.7 fs, -33 dB at fs (R1). An alias filter attenuation of about 20 dB at 700 Hz (R1) means a loud 700 Hz tone is reduced, not fully gone.)*
+- Effective rate `fs` = `fs_khz` x 1000 (1, 2, 4, 8, 16, 32, 48 kHz). Codec/I2S rate `hw` = max(8, fs_khz) kHz. Decimation factor `D` = hw/fs_khz = 8, 4, 2 for R1, R2, R4, else 1. `D` divides the 256 frame block, so a block yields 256/D frames and no phase is carried over.
+- Block order: `[1 simulation at hw] -> [1b anti-alias filter] -> [1c keep every D-th frame] -> [1d quantizer Bq] -> [2 filters, gain] -> [3 subtraction] -> [4 data line] -> [5 clip] -> [5b hold] -> DAC`. Sections 2 to 4 run at the effective rate: filter coefficients, valid `Fh`/`Fl` range (high-pass 1 Hz to fs/8, low-pass fs/160 to 0.45 fs), data rate and CPU load all follow `fs`. The level meter and clip counters stay at `hw`.
+- Playback: the DAC runs at `hw`; each processed frame is written D times (zero-order hold). The image tones are audible and illustrate reconstruction (L23).
+- `AA` / `Aa` (new, upper case on, lower case off, as for `FH/Fh`): `AA` (alias filter on) = 4th order Butterworth low-pass (two biquads) at 0.4 x fs, computed for `hw`, before the drop. Scope: applied to **simulated input at every rate** (it models the codec filter) and to **real input only when D > 1**. `Aa` (alias filter off) = no filter: plain drop, aliasing. Default `AA`. Saved with `Ps` (key name open, for example `aaFilt`). The user low-pass `FL` runs after decimation and cannot replace it.
+- Changing between hw 8 kHz modes only changes D and recomputes coefficients, with no I2S clock change.
+- Behaviour above the effective fs/2:
+
+| Source | R8, R16, R32, R48 | R1, R2, R4 with `AA` | R1, R2, R4 with `Aa` |
+|---|---|---|---|
+| Real microphone, phone tone | removed by the codec (`AA`/`Aa` no effect) | removed | aliases |
+| Simulated tone | removed by `AA`, aliases with `Aa` | removed | aliases |
+
+  A tone above `hw`/2 (4 kHz at R1-R4) aliases inside the generator before any filter (8300 Hz appears at 300 Hz); keep demonstration tones below `hw`/2. There is no R64 (rates are 8, 16, 32, 48 kHz).
+- Tests: at R1 with `Aa` (filter off), `Tl700` appears at 300 Hz and with `AA` it disappears; a phone sweep 100 Hz to 3 kHz folds back at 500 Hz; a 100 Hz tone has the same amplitude at R8 and R1 with `AA`; cutoff ranges scale with `fs`.
+
+**3. Quantizer `Bq<1-16>` (Step 12).** *(DONE 2026-11-23: compiles, not tested on hardware. Section 1d in the audio task, key `qBits`, shown in `s` and `i`, disables bypass below 16 bit.)* Software quantizer in section 1d, after decimation, before filters and gain; applies to microphones and tones. `Bq16` = off (bypass). For B >= 2: step = 2^(16-B) counts, `q = round(x/step)*step`, limited to the 16 bit range. `Bq1` = sign, output +16384 for x >= 0 and -16384 otherwise (keeps zero crossings, loses amplitude). Report B and step in `s` and `i`; key `qBits`, default 16, saved with `Ps`. Tests: a 5000 count tone at `Bq4` shows 16 levels; `Bq1` gives a square wave of the same frequency; the noise floor rises 6 dB per bit removed. Later option: dither `Bd0/1` (a lecture topic, L24).
+
+**4. Output decimation on the audio (Step 14).** *(DONE 2026-11-23: compiles, not tested on hardware. Sample and hold of the frames the data line sends, same phase (`decimCounter`, now also counted while reporting is off), held value carried across blocks; key `audDec`, default `LH`; shown in `s`. Not a repeat count `D x La` literally: each kept frame is held until the next kept frame, which is the same thing. `La` > 1 with `LH` disables the bypass.)* Needs no I2S change: the DAC stays at `hw` and section 5b repeats the kept sample. Decided with the user: **the audio output follows the USB/BLE decimation by default.** Commands (upper case on, lower case off, as for `FH/Fh`): **`LH`** = audio output decimation on, **`Lh`** = off. **Default `LH`.** With `LH` the playback keeps every `La`-th processed frame and repeats it `La` times (the phase is carried across blocks with `decimCounter`), so what is heard equals the data stream; `La<n>` sets n for both. With `Lh` the audio stays at the full effective rate and `La` thins out only the data line. The repeat count in 5b is `D x La` with `LH` and `D` with `Lh`. The low-pass `FL` is the anti-alias filter for `La`, as today (the `s` warning stays, and it also states that the audio is affected while `LH` is on). Consequence to document: on BLE the `La16` (or more) that avoids dropped lines also reduces the audio to 1 kHz while `LH` is on, so students use `Lh` when they only want to throttle the link. Save `LH/Lh` with `Ps` (key name open, for example `audDec`). `R` decimates **before** processing (models the ADC rate, lowers CPU load), `La` thins **after** processing (models the output rate). Test: `La8` with `LH` at R8 plays 1 kHz audio and the data stream equals what is heard; `Lh` returns the audio to 8 kHz.
+
+**5. Input noise and effective bits in `i` (new).** *(DONE 2026-11-23: compiles, not tested on hardware. Accumulated in the level meter loop at the codec rate hw (excluded while the input settles and for simulated input), stored once per block in a spinlock-protected set, read and cleared by `i`. `n/a` for simulated input, under 1000 samples, or after clipping in the interval.)* Measures the noise of the whole input chain (microphone, amplifier, codec) over the interval since the last `i`, like the existing peak level (reset at each `i`).
+- **Accumulate** per channel, in the audio task at the codec rate `hw`, before the anti-alias filter and decimation (so the value does not depend on `AA`/`Aa`, `R` or `Bq`): the sample count `n`, `sum x` and `sum x^2` (`int64` for the squares, since 32768^2 times 256 overflows `int32`). Cost about 512 multiply-adds per 256-frame block (roughly 1500 to 3000 cycles, a few microseconds, against 200 to 620 us measured block time); nothing is computed per frame. To confirm after implementation with `audio_proc_us_max`.
+- **Compute only when `i` is typed:** mean = `sum x / n`; noise `sigma = sqrt(sum x^2 / n - mean^2)` in counts and in dBFS (relative to 32768); `ENOB = log2(65536 / (sigma x sqrt(12)))` (one count RMS gives about 14.2 bits). Print DC offset (the mean) as well. Show left and right, and the number of samples used. Print "n/a" below a minimum count (for example 1000 samples) or when the interval contained clipping.
+- **Meaning:** with the input quiet (no sound near the microphone, or Line 2 with the jack open) this is the noise floor of the chain, not of the ADC alone, so ENOB is an upper bound on what the system resolves. For simulated tones it measures the generator (zero noise unless `a4`), so `i` should print it only for real inputs (`a1`, `a2`).
+- **Use in the lab:** students read the effective bits in a quiet room, then compare with `Bq` (a quantizer at or above the ENOB changes nothing audible, below it adds noise) and with `Gi` (higher analog gain raises the signal over the codec noise). Test: short or open input, `Gi0` and `Gi8`, ENOB changes by the gain; run for 10 s and check the mean and sigma are stable.
+
+**6. Documentation.** *(DONE 2026-11-23 except the lab manual M1, which is not in this repository: help screen, `s`/`i`, `Stethoscope_Firmware.md` ("Sampling lab" section, command tables), `APP_VERSION` 1.5.)* Help screen (`R1`, `R2`, `R4`, `AA/Aa`, `Bq`, `LH/Lh`), `s` and `i` output (effective rate, `hw`, `D`, `Bq`, `AA/Aa`, `LH/Lh`, noise and ENOB), `Stethoscope_Firmware.md`, and the lab manual M1.
+
+### Decisions settled (2026-11-23)
+
+- Alias filter commands: `AA` on, `Aa` off, default on, applied as in item 2 (simulated input at every rate, real input only when D > 1).
+- `Bq` runs after the decimation.
+- Settings key for `LH/Lh`: `audDec`. Audio output follows `La` by default (`LH`).
+- Noise/ENOB is part of the list (item 5). 24 and 32 bit are not planned.
+
+### Suggested order
+
+Item 1, then item 2, then item 3, then item 4, then item 5, then item 6.
+
+### Test / validation (Nov 23 update)
+
+Run after each item is implemented; add the tests of the later items here as they are done. Status of every test: not run yet.
+
+**T-U1. Tone limit and aliasing of the simulated tone (item 1).** Compare an aliased tone with a true tone by ear, left against right.
+1. `a3` (simulated tones), `R8`, **`Aa` (alias filter off; with the default `AA` the 7000 Hz tone is removed instead, since item 2)**, `o2` and headphones on, or `o1` with the line out connected. `Tn0`.
+2. `Tl7000` sets the left tone to 7000 Hz at the 8 kHz rate. Expected: accepted, with the warning "a tone is above 0.45 x the sample rate (3600 Hz), it will alias". `s` shows the same warning.
+3. Expected: the left tone sounds at **1000 Hz** (8000 - 7000 = 1000 Hz).
+4. `Tr1000` sets the right tone to a true 1000 Hz. It must sound the same pitch as the left channel. A tone at the same pitch in both ears is a quick check.
+5. With the data stream on (`La1`) both columns must show the same period: 8 samples per cycle.
+6. Optionally cancel the two against each other: set both amplitudes equal (`Tl7000,3000`, `Tr1000,3000`) and use `N1` (L - R). The result should be close to zero if the phases match, or a 1000 Hz tone if they do not. Only the pitch is the test; the phase depends on the start.
+7. More points to try at `R8`: `Tl8000` gives 0 Hz (a constant, silent), `Tl8500` gives 500 Hz, `Tl100000` is accepted and `Tl100001` is rejected with the usage text.
+8. Also try `R16` with `Tl17000` (expected 1000 Hz) to check the rate dependence, then `R8` again and `Ps`, reboot: the tones above 0.45 x fs are loaded unchanged.
+
+**T-U2. Sample rates R1, R2, R4 and the alias filter (item 2).**
+1. `a3`, `Tn0`, `La1`, data on. `R1`: reply shows codec 8 kHz, keeps every 8th frame. `i` shows I2S clock 8 kHz. `R8` and back: no I2S clock change between R1, R2, R4, R8.
+2. `R1`, `Aa`, `Tl700`: the left channel shows 300 Hz (period 3.33 samples at 1 kHz, aliased). With `AA`: the tone is strongly reduced (about 20 dB at 700 Hz, use `Tl800` for about 24 dB or `Tl1500` for more).
+3. `R1`, `AA`, `Tl100,3000`: 100 Hz tone has the same amplitude at `R8` and `R1` (within the filter, 0.1 dB). Cutoff ranges follow fs: `Fh` 1 to 125 Hz, `Fl` 6.25 to 450 Hz at R1.
+4. `R2`/`R4`: audio is audible as 8 kHz zero-order hold with image tones; the data stream rate is fs lines/s at `La1`.
+5. Real microphone at `R1`/`R2`/`R4` with a phone sweep 100 Hz to 3 kHz: `Aa` folds back (500 Hz for R1), `AA` does not.
+6. `R8`, `AA` with `a3` and `Tl7000`: the tone is removed by the filter (aliased at 1 kHz without it: `Aa`). `R16`+`a1`: `AA`/`Aa` no effect.
+7. Reboot after `Ps`: `AA`/`Aa` and R are restored. Check `audio_proc_us_max` at R1 and R48 with `AA` and no errors.
+
+**T-U3. Quantizer (item 3).** `a3`, `Tn0`, `Aa`, `R16`, `Fh`/`Fl` off, `Gs1`, `La1`, data on, `Tl200,5000`.
+1. `Bq4`: the left column has at most 16 distinct values, all multiples of 4096 (step 2^12), within -32768..32767. `Bq16` returns the original tone.
+2. `Bq1`: the left column is +16384 / -16384, a square wave at 200 Hz (same zero crossings as the tone).
+3. `Bq8` on a quiet real input (`a1`) raises the noise floor compared with `Bq16`; about 6 dB per bit removed when the noise is above the step.
+4. `Bq0`, `Bq17`, `Bq2.5` are rejected with the usage text. `Ps`, reboot: `Bq` restored; `s` and `i` show bits and step.
+5. `Bq` works at `R1` (after the decimation) and with `Tn` noise. Check `audio_proc_us_max` with `Bq4`.
+
+**T-U4. Output decimation LH/Lh (item 4).** `a3`, `Tn0`, `Aa`, `R8`, `Tl200`, data on, `Fl` off.
+1. `La8` with `LH` (default): the data stream has 1000 lines/s and the audio is the same 1 kHz sample and hold: the 200 Hz tone is heard with image tones near 800 and 1200 Hz. `Lh`: the audio returns to a clean 200 Hz tone at 8 kHz, the data stream stays at 1000 lines/s.
+2. `La1`: `LH`/`Lh` make no difference. `s` shows the state and "no effect".
+3. Data stream equals the audio: record the stream at `La8` and `LH`; each value is held for 8 output samples (check by recording the headphone output with a scope or a second input).
+4. Changing `La` or `LH`/`Lh` while running does not click (the fade covers only starts and stops; listen) and does not drop blocks. `Ps`, reboot: `LH`/`Lh` restored.
+5. `R1` with `La2`, `LH`: audio at 500 Hz sample and hold of 1 kHz frames held 4 x 2 = 8 codec frames.
+6. With data off (`z` off) and `LH`, `La8` still thins the audio.
+
+**T-U5. Input noise and effective bits (item 5).** `a1`, quiet room, or `a2` with the jack open or the input shorted.
+1. Type `i`, wait 10 s, type `i` again: left and right show about 160000 samples at 16 kHz, a small mean, sigma in counts and dBFS, and ENOB. Typical for a good chain: 12 to 15 bits. Repeat several times: mean and sigma stable within a few percent.
+2. `Gi0` against `Gi8`: the ENOB changes with the analog gain (higher gain gives more counts of noise but the signal rises more).
+3. ENOB does not change with `R`, `AA`/`Aa`, `Bq` or `La` (accumulation is at the codec rate before all of them); the sample count follows the codec rate (8 kHz at `R1`/`R8`).
+4. Loud sound, clapping into the microphone during the interval: `i` prints "n/a (the input was clipped ...)". Right after a start (settling) the first `i` has fewer samples.
+5. `a3` or `a4`: "n/a (simulated input)". Right after an `i` the next one within less than 1000 samples prints "n/a".
+6. Check `audio_proc_us_max` against the earlier value: the added cost should be a few microseconds per block.
+
+Pass criteria: the left pitch is 1000 Hz within what the ear or the plot shows (or 1000 Hz +- 1 % in a plotted spectrum), identical to the right channel.
+
+### Not planned
+
+- **24 bit / 32 bit audio.** The ES8388 converts at most 24 bit, so 32 bit is padding. 24 bit would need 32-bit I2S slots on both channels, `int32` buffers, new full-scale and clip logic, 8-digit data lines and a new rounding scale. The expected gain is small because the analog front end limits the effective resolution to about 12 to 15 bits. Revisit only if a lab needs it.

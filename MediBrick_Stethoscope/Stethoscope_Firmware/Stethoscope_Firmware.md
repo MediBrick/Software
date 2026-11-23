@@ -1,4 +1,4 @@
-# MediBrick Stethoscope and Blood Pressure Firmware (v1.3)
+# MediBrick Stethoscope and Blood Pressure Firmware (v1.5)
 
 Firmware for the ESP32-S3 Feather (Thing Plus C also supported) with the ES8388 audio codec, MPRLS pressure sensor, SSD1306 OLED, MAX17048 battery gauge, a button and Bluetooth serial.
 Design decisions, the command map and the hardware test tables are in [Design.md](Design.md).
@@ -32,7 +32,8 @@ arduino-cli compile --fqbn esp32:esp32:adafruit_feather_esp32s3 Stethoscope_Firm
 - Stethoscope audio from the electret microphones (Line 1), a jack microphone (Line 2), or simulated tones and noise, to the line out or the headphone jack.
 - Blood pressure readings in mmHg, shown on the OLED.
 - Audio data (left, right) and pressure over USB serial and/or Bluetooth serial as text lines.
-- Audio chain on core 1: high-pass and low-pass filter, software gain, optional subtraction of a background microphone (R - g*L), selectable sample rate, click-free start/stop with fades.
+- Audio chain on core 1: high-pass and low-pass filter, software gain, optional subtraction of a background microphone (R - g*L), selectable sample rate (1 to 48 kHz), alias filter, bit depth quantizer, decimation of the output, click-free start/stop with fades.
+- Sampling lab tools (BME 330 lab M1): sample rates 1, 2, 4 kHz by software decimation, alias filter on/off, 1 to 16 bit quantizer, output decimation that is heard, tones up to 100 kHz that alias, and an input noise / effective bits measurement. See "Sampling lab" below.
 - Settings are saved to flash (NVS) and restored at boot.
 - Button: short press switches the OLED screen, long press (2 s, then release) goes to deep sleep, a press wakes up. The button connects the pin to GND.
 - Auto shutoff after 4.5 hours.
@@ -57,7 +58,7 @@ Text lines, one per output sample, each ending with a single newline. Each signa
 
 - `left` and `right` are the filtered channels. With `N1` only the subtracted result is sent (`R - Ng*L + Nb`, clipped to 16 bit, what both ears hear), which halves the data rate. With `N2` `left` is the filtered background (not subtracted) and `right` is the result.
 - The pressure (mmHg, one decimal) is added to the next line after a reading, about 10 times per second.
-- `La<n>` sends every n-th audio frame and `Lp<n>` every n-th pressure value, to limit the data rate. Raise `La` when a link drops lines (the `i` command shows the dropped lines and kB/s per link).
+- `La<n>` sends every n-th audio frame and `Lp<n>` every n-th pressure value, to limit the data rate. Raise `La` when a link drops lines (the `i` command shows the dropped lines and kB/s per link). With `LH` (default) `La` also decimates the audio you hear (see below), use `Lh` if you only want to throttle the link.
 
 ### Commands
 
@@ -69,7 +70,7 @@ Numbers are typed directly behind the command letters, for example `Fh200`, `Gs2
 |---|---|
 | `?` | Help screen |
 | `s` | Show current settings |
-| `i` | Show system info and limits (versions, heap, audio timing, link rates and dropped lines, battery) |
+| `i` | Show system info and limits (versions, heap, audio timing, link rates and dropped lines, battery, quantizer, input noise and effective bits since the last `i`) |
 | `x` | Reboot |
 
 **Data and start/stop**
@@ -126,7 +127,9 @@ Numbers are typed directly behind the command letters, for example `Fh200`, `Gs2
 | `Gi<0-8>`, `Gi+`, `Gi-` | Hardware input gain (3 dB steps) |
 | `Go<0-100>`, `Go+`, `Go-` | Hardware output (headphone/line) volume |
 | `Gs<x>`, `Gs+`, `Gs-` | Software gain |
-| `R<8\|16\|32\|48>` | Sample rate in kHz (filters and tones follow) |
+| `R<1\|2\|4\|8\|16\|32\|48>` | Effective sample rate in kHz (filters follow). R1, R2, R4 run the codec at 8 kHz and keep every 8th, 4th, 2nd frame |
+| `AA` / `Aa` | Alias filter on (default) / off. 4th order low-pass at 0.4 x sample rate before the frames are dropped; applies to simulated input at every rate and to the microphone only at R1, R2, R4. At 8 kHz and higher the codec filter of a microphone input can not be turned off |
+| `Bq<1-16>` | Quantizer: reduce the resolution to 1 to 16 bits (16 = off), after the decimation, before filters and gain. `Bq1` gives a sign signal (+-16384) |
 
 **Background subtraction** (engineering)
 
@@ -144,8 +147,8 @@ Result = R - Ng*L + Nb, with L the background microphone (left) and R the stetho
 
 | Command | Function |
 |---|---|
-| `Tl<Hz>[,<amp>]` | Left tone |
-| `Tr<Hz>[,<amp>]` | Right tone |
+| `Tl<Hz>[,<amp>]` | Left tone, 1 Hz to 100 kHz (above 0.45 x sample rate it aliases with `Aa` or is removed with `AA`; a warning is printed) |
+| `Tr<Hz>[,<amp>]` | Right tone, same range |
 | `Tn<amp>` | White noise on both channels, amplitude 0 to 32767 counts |
 
 **Pressure** (engineering)
@@ -164,7 +167,8 @@ mmHg = (reading - zero) / Qc. The reading is low-pass filtered (first order) and
 
 | Command | Function |
 |---|---|
-| `La<n>` | Audio output decimation (send every n-th frame) |
+| `La<n>` | Output decimation: send every n-th frame, and with `LH` play only every n-th frame (sample and hold) |
+| `LH` / `Lh` | Audio output follows `La` (default) / stays at the full rate and `La` thins only the data line |
 | `Lp<n>` | Pressure output decimation |
 | `l<0-5>` | Log level: 0 debug ... 5 none |
 | `Ls<baud>` | Baud rate (UART boards only) |
@@ -188,3 +192,19 @@ Notes:
 - The BLE radio bursts can be heard or seen in the microphone signal. Record audio with BLE off (`Lb`).
 - The mode restarts BLE, so the Bluetooth client has to connect again.
 - Rough BLE limits: In the hardware tests Balanced carried about 10 kB/s and Fast up to about 90 kB/s. Use `La` to stay below the limit.
+
+## Sampling lab (BME 330 lab M1)
+
+The processing runs in this order. The codec/I2S rate `hw` is 8, 16, 32 or 48 kHz (at least 8 kHz); the effective rate `fs` is what `R` sets.
+
+```
+codec (hw) -> [simulation] -> alias filter AA -> keep every D-th frame (D = hw/fs) -> quantizer Bq
+           -> high-pass, gain, low-pass -> subtraction -> data line (every La-th) -> clip -> hold D times -> DAC (hw)
+```
+
+- **Aliasing.** The codec filters the microphone at about 0.45 x its own rate, so at 8 kHz and above a real signal above fs/2 is removed, not aliased, and `Aa` has no effect on a microphone there (a warning says so). To see aliasing use `R1`, `R2` or `R4` with `Aa`, a simulated tone above fs/2, or a higher rate with `La` decimation without low-pass. Example: `a3`, `R8`, `Aa`, `Tl7000` sounds at 1000 Hz; with `AA` it is removed. Tones above hw/2 (4 kHz at R1 to R4) alias inside the generator before any filter.
+- **Resolution.** `Bq<n>` keeps n bits (step 2^(16-n) counts). `Bq1` gives a square wave with the zero crossings of the signal. The noise floor rises about 6 dB per bit removed.
+- **Output decimation.** `La<n>` with `LH` keeps every n-th frame of the processed signal and holds it, so what you hear is the data stream. `La` thins after the processing (output rate), `R` before it (models the converter rate and lowers the CPU load). The low-pass `FL` is the anti-alias filter for `La`. On BLE the `La16` that avoids dropped lines reduces the audio to 1 kHz with `LH`; use `Lh` to throttle only the link.
+- **Noise and effective bits.** `i` prints, for a microphone input, the mean (DC offset), the noise in counts rms and dBFS, and the effective bits = log2(65536 / (noise x sqrt(12))), measured at the codec rate over the time since the last `i`. With a quiet input this is the noise floor of the whole input chain (microphone, amplifier, codec). It is `n/a` for simulated input, with fewer than 1000 samples, or when the input clipped. A quantizer at or above the effective bits changes nothing audible; compare with `Gi` (analog gain).
+- Not provided: 24 and 32 bit audio (the analog front end limits the useful resolution to about 12 to 15 bits).
+- Test procedures: [Design.md](Design.md), "Test / validation (Nov 23 update)" (T-U1 to T-U5).

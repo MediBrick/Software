@@ -34,7 +34,7 @@ Anthropic Claude assisted development
 #include <Linereader.h>
 #include <RingBuffer.h>
 
-#define APP_VERSION 1.4
+#define APP_VERSION 1.5
 #define BAUDRATE 500000                        // baud rate of the USB serial port (ignored by native USB)
 #define BLE_NAME "MediBrickStethoscope"        // default BLE device name
 #define BLE_NAME_MAX 24                        // longest BLE device name the Ln command accepts
@@ -172,9 +172,13 @@ unsigned long awakeStartMs         =       0;
 
 // ===================== ES8388 / I2S =====================
 #define I2S_PORT                   I2S_NUM_0
-// Sample rate: 8, 16, 32 or 48 kHz, set with the R command (settings.fs_khz). The codec runs in single speed mode with
-// MCLK = 256 * fs, so a rate change needs no codec register change, only the I2S clock.
+// Sample rate: 1, 2, 4, 8, 16, 32 or 48 kHz, set with the R command (settings.fs_khz) = the effective rate fs of the
+// processing. The codec runs in single speed mode with MCLK = 256 * fs, so a rate change needs no codec register change,
+// only the I2S clock. The codec/I2S rate hw is at least 8 kHz: R1, R2 and R4 run the codec at 8 kHz and the audio task
+// keeps every D-th frame (D = hw / fs = 8, 4, 2), see "INPUT DECIMATION" in the audio task.
 #define FS_KHZ_DEFAULT                    16
+#define HW_KHZ(fs_khz)  ((fs_khz) < 8 ? 8 : (fs_khz))   // codec and I2S rate in kHz for an effective rate
+#define FS_KHZ_VALID(k) ((k) == 1 || (k) == 2 || (k) == 4 || (k) == 8 || (k) == 16 || (k) == 32 || (k) == 48)
 #define AUDIO_DMA_BUF_LEN                128
 #define AUDIO_DMA_BUF_COUNT                8
 #define AUDIO_BLOCK_FRAMES               256
@@ -238,7 +242,8 @@ unsigned long awakeStartMs         =       0;
 #define SIM_TONE_L_HZ_DEFAULT            100.0f   // simulated input: left tone
 #define SIM_TONE_R_HZ_DEFAULT            250.0f   // simulated input: right tone
 #define SIM_TONE_HZ_MIN                    1.0f
-#define SIM_TONE_HZ_MAX(fs)     ((fs) * 0.45f)
+#define SIM_TONE_HZ_MAX            100000.0f   // any frequency gives the correct (aliased) samples, the generator is periodic in f with period fs
+#define SIM_TONE_ALIAS_HZ(fs)   ((fs) * 0.45f)   // above this the tone is removed by the alias filter (AA) or aliases (Aa)
 #define SIM_AMP_MAX                    32767     // peak amplitude in counts
 #define SIM_TONE_AMP_DEFAULT            3277     // -20 dBFS
 #define SIM_NOISE_AMP_DEFAULT            328     // -40 dBFS peak
@@ -268,6 +273,12 @@ volatile uint32_t audio_write_errors = 0;
 volatile uint32_t audio_proc_us_max  = 0;       // longest processing time of a block
 volatile int32_t  audio_peak_l       = 0;       // largest left input sample since the last i command (0..32768)
 volatile int32_t  audio_peak_r       = 0;       // largest right input sample since the last i command
+// Input noise statistics since the last i command (item 5): written by the audio task once per block, read and cleared
+// by the i command, both inside noise_mux so that the count and the sums always belong together.
+portMUX_TYPE      noise_mux          = portMUX_INITIALIZER_UNLOCKED;
+uint32_t          noise_n            = 0;       // frames accumulated
+int64_t           noise_sum[2]       = {0, 0};  // sum of the samples, left and right
+int64_t           noise_sumsq[2]     = {0, 0};  // sum of the squares (32768^2 * 256 does not fit in 32 bit)
 volatile uint32_t audio_clip_in      = 0;       // input frames with a sample at full scale since the last i command
 volatile float    audio_fade_target  = 0.0f;     // main loop -> task: output gain to fade to (0 silent, 1 full)
 volatile float    audio_fade_level   = 0.0f;     // task -> main loop: output gain now
@@ -290,6 +301,11 @@ bool codecPinsConfigured =             false;
 
 float hpAlpha            =                 0.0f;
 float lpAlpha            =                 0.0f;
+
+// Alias filter (AA): two biquad stages, b2 = b0. Coefficients for the codec rate hw, calculated in updateFilterCoefficients().
+struct AaCoef { float b0[2], b1[2], a1[2], a2[2]; };
+AaCoef aaCoef = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
+float  aaState[2][2][2];                         // [channel][stage][z1, z2] (transposed direct form II)
 
 struct ChannelFilterState {
   float hpXPrev;
@@ -333,7 +349,10 @@ uint32_t  button_pressed_us = 0;
 struct Settings {
   uint8_t  mode;                    // APP_MODE_OFF / PRESSURE / STETHOSCOPE / BOTH, applied at boot
   bool     autostart;               // start measuring at boot
-  uint8_t  fs_khz;                  // audio sample rate in kHz: 8, 16, 32 or 48
+  uint8_t  fs_khz;                  // effective audio sample rate in kHz: 1, 2, 4, 8, 16, 32 or 48
+  bool     aud_dec;                 // LH/Lh: the audio output follows the La decimation (key audDec)
+  uint8_t  q_bits;                  // quantizer Bq: 1..16 bits, 16 = off
+  bool     aa_en;                   // alias filter (AA/Aa): 4th order low-pass at 0.4 fs before the input decimation
   uint8_t  data_out;                // DATA_OUT_USB and/or DATA_OUT_BLE: links that receive the data
   int      out_vol;                 // hardware output volume 0..100
   int      in_vol;                  // hardware input volume 0..100 (9 levels, 3 dB each)
@@ -429,6 +448,9 @@ void setDefaults(Settings &s) {
   s.mode        = APP_MODE_BOTH;
   s.autostart   = true;
   s.fs_khz      = FS_KHZ_DEFAULT;
+  s.aa_en       = true;
+  s.q_bits      = 16;
+  s.aud_dec     = true;
   s.data_out    = DATA_OUT_USB;
   s.out_vol     = AUDIO_OUTPUT_VOLUME;
   s.in_vol      = AUDIO_INPUT_VOLUME;
@@ -465,8 +487,9 @@ const char *settingsError(const Settings &s) {
   if (s.mode > APP_MODE_BOTH)                                  return "mode must be 0, 1, 2 or 3";
   if (s.out_vol < 0 || s.out_vol > 100)                        return "output gain must be 0..100";
   if (s.in_vol  < 0 || s.in_vol  > 100)                        return "input gain must be 0..100";
+  if (s.q_bits < 1 || s.q_bits > 16)                           return "quantizer bits must be 1..16";
   if (s.sw_gain < SW_GAIN_MIN || s.sw_gain > SW_GAIN_MAX)      return "software gain is out of range";
-  if (s.fs_khz != 8 && s.fs_khz != 16 && s.fs_khz != 32 && s.fs_khz != 48) return "sample rate must be 8, 16, 32 or 48 kHz";
+  if (!FS_KHZ_VALID(s.fs_khz)) return "sample rate must be 1, 2, 4, 8, 16, 32 or 48 kHz";
   const float fs = s.fs_khz * 1000.0f;
   if (s.hp_fc < HP_CUTOFF_MIN_HZ || s.hp_fc > HP_CUTOFF_MAX_HZ(fs)) return "high-pass cutoff is out of range for this sample rate";
   if (s.lp_fc < LP_CUTOFF_MIN_HZ(fs) || s.lp_fc > LP_CUTOFF_MAX_HZ(fs)) return "low-pass cutoff is out of range for this sample rate";
@@ -482,8 +505,8 @@ const char *settingsError(const Settings &s) {
   if (s.ble_pwr != BLE_PWR_AUTO && (s.ble_pwr < BLE_PWR_MIN || s.ble_pwr > BLE_PWR_MAX)) return "BLE power is out of range";
   if (s.in_src < IN_SRC_LINE1 || s.in_src > IN_SRC_TONES_NOISE) return "input source must be 1..4";
   if (s.out_line < 1 || s.out_line > 2)                        return "output line must be 1 or 2";
-  if (s.tone_l_hz < SIM_TONE_HZ_MIN || s.tone_l_hz > SIM_TONE_HZ_MAX(fs)) return "left tone frequency is out of range for this sample rate";
-  if (s.tone_r_hz < SIM_TONE_HZ_MIN || s.tone_r_hz > SIM_TONE_HZ_MAX(fs)) return "right tone frequency is out of range for this sample rate";
+  if (s.tone_l_hz < SIM_TONE_HZ_MIN || s.tone_l_hz > SIM_TONE_HZ_MAX) return "left tone frequency is out of range (1 Hz to 100 kHz)";
+  if (s.tone_r_hz < SIM_TONE_HZ_MIN || s.tone_r_hz > SIM_TONE_HZ_MAX) return "right tone frequency is out of range (1 Hz to 100 kHz)";
   if (s.tone_l_amp > SIM_AMP_MAX || s.tone_r_amp > SIM_AMP_MAX || s.noise_amp > SIM_AMP_MAX) return "amplitude must be 0..32767";
   return nullptr;
 }
@@ -495,7 +518,8 @@ void sanitizeSettings(Settings &s) {
   s.out_vol     = (int)clampf((float)s.out_vol, 0.0f, 100.0f);
   s.in_vol      = (int)clampf((float)s.in_vol,  0.0f, 100.0f);
   s.sw_gain     = clampf(s.sw_gain,  SW_GAIN_MIN, SW_GAIN_MAX);
-  if (s.fs_khz != 8 && s.fs_khz != 16 && s.fs_khz != 32 && s.fs_khz != 48) s.fs_khz = d.fs_khz;
+  if (s.q_bits < 1 || s.q_bits > 16) s.q_bits = d.q_bits;
+  if (!FS_KHZ_VALID(s.fs_khz)) s.fs_khz = d.fs_khz;
   const float fs = s.fs_khz * 1000.0f;
   s.hp_fc       = clampf(s.hp_fc,    HP_CUTOFF_MIN_HZ, HP_CUTOFF_MAX_HZ(fs));
   s.lp_fc       = clampf(s.lp_fc,    LP_CUTOFF_MIN_HZ(fs), LP_CUTOFF_MAX_HZ(fs));
@@ -511,8 +535,8 @@ void sanitizeSettings(Settings &s) {
   if (s.ble_pwr != BLE_PWR_AUTO && (s.ble_pwr < BLE_PWR_MIN || s.ble_pwr > BLE_PWR_MAX)) s.ble_pwr = d.ble_pwr;
   if (s.in_src < IN_SRC_LINE1 || s.in_src > IN_SRC_TONES_NOISE) s.in_src = d.in_src;
   if (s.out_line < 1 || s.out_line > 2) s.out_line = d.out_line;
-  s.tone_l_hz   = clampf(s.tone_l_hz, SIM_TONE_HZ_MIN, SIM_TONE_HZ_MAX(fs));
-  s.tone_r_hz   = clampf(s.tone_r_hz, SIM_TONE_HZ_MIN, SIM_TONE_HZ_MAX(fs));
+  s.tone_l_hz   = clampf(s.tone_l_hz, SIM_TONE_HZ_MIN, SIM_TONE_HZ_MAX);
+  s.tone_r_hz   = clampf(s.tone_r_hz, SIM_TONE_HZ_MIN, SIM_TONE_HZ_MAX);
   if (s.tone_l_amp > SIM_AMP_MAX) s.tone_l_amp = d.tone_l_amp;
   if (s.tone_r_amp > SIM_AMP_MAX) s.tone_r_amp = d.tone_r_amp;
   if (s.noise_amp  > SIM_AMP_MAX) s.noise_amp  = d.noise_amp;
@@ -534,6 +558,9 @@ bool saveSettings(const Settings &s) {
   prefs.putUChar ("mode",      s.mode);
   prefs.putBool  ("autoStart", s.autostart);
   prefs.putUChar ("fsKhz",     s.fs_khz);
+  prefs.putBool  ("aaFilt",    s.aa_en);
+  prefs.putUChar ("qBits",     s.q_bits);
+  prefs.putBool  ("audDec",    s.aud_dec);
   prefs.putUChar ("dataOut",   s.data_out);
   prefs.putUChar ("inSrc",     s.in_src);
   prefs.putUChar ("outLine",   s.out_line);
@@ -575,6 +602,9 @@ bool readSettings(Settings &s) {
   s.mode        = prefs.getUChar ("mode",      s.mode);
   s.autostart   = prefs.getBool  ("autoStart", s.autostart);
   s.fs_khz      = prefs.getUChar ("fsKhz",     s.fs_khz);
+  s.aa_en       = prefs.getBool  ("aaFilt",    s.aa_en);
+  s.q_bits      = prefs.getUChar ("qBits",     s.q_bits);
+  s.aud_dec     = prefs.getBool  ("audDec",    s.aud_dec);
   s.data_out    = prefs.getUChar ("dataOut",   s.data_out);
   s.in_src      = prefs.getUChar ("inSrc",     s.in_src);
   s.out_line    = prefs.getUChar ("outLine",   s.out_line);
@@ -622,18 +652,18 @@ bool clearSettings() {
 void applySettings() {
   updateFilterCoefficients();
   if (pressureInitialized) mpr.setCal(1.0f / settings.p_cal);   // mmHg = (reading - zero) / p_cal, the driver multiplies
-  if (audioInitialized && settings.fs_khz != i2s_fs_khz) {
+  if (audioInitialized && HW_KHZ(settings.fs_khz) != i2s_fs_khz) {
     // New sample rate: stop the audio (muted, the I2S channels are disabled by the audio task), set the I2S clock of
     // both channels (MCLK = 256 * fs, BCLK and WS follow), restart if it was running. The codec follows the clocks.
     const bool wasRunning = audio_run_req;
     audioSetRunning(false);
-    i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG((uint32_t)settings.fs_khz * 1000);
+    i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG((uint32_t)HW_KHZ(settings.fs_khz) * 1000);
     if (i2s_channel_reconfig_std_clock(i2s_tx, &clk) == ESP_OK && i2s_channel_reconfig_std_clock(i2s_rx, &clk) == ESP_OK) {
-      i2s_fs_khz = settings.fs_khz;
+      i2s_fs_khz = HW_KHZ(settings.fs_khz);
       audio_gap_us_max = 0;                          // the block time is different now
       audio_proc_us_max = 0;
     } else {
-      LOGE("I2S clock change to %u kHz failed", settings.fs_khz);
+      LOGE("I2S clock change to %u kHz failed", HW_KHZ(settings.fs_khz));
     }
     if (wasRunning) audioSetRunning(true);
   }
@@ -695,6 +725,23 @@ void updateFilterCoefficients() {
   const float fs = settings.fs_khz * 1000.0f;
   hpAlpha = expf(-2.0f * PI * settings.hp_fc / fs);
   lpAlpha = 1.0f - expf(-2.0f * PI * settings.lp_fc / fs);
+
+  // Alias filter (AA): 4th order Butterworth low-pass at 0.4 fs, calculated for the codec rate hw (it runs before the
+  // input decimation). Two biquads with the Q of a 4th order Butterworth, Q = 1 / (2 cos(pi/8)) and 1 / (2 cos(3 pi/8)),
+  // standard low-pass biquad (bilinear design): w0 = 2 pi fc / hw, alpha = sin(w0) / (2 Q),
+  //   b0 = b2 = (1 - cos w0) / 2 / a0,  b1 = (1 - cos w0) / a0,  a1 = -2 cos w0 / a0,  a2 = (1 - alpha) / a0,  a0 = 1 + alpha.
+  const float hw = HW_KHZ(settings.fs_khz) * 1000.0f;
+  const float w0 = 2.0f * PI * 0.4f * fs / hw, cw = cosf(w0);
+  const float q[2] = {0.5411961f, 1.3065630f};
+  AaCoef c;
+  for (int k = 0; k < 2; k++) {
+    const float alpha = sinf(w0) / (2.0f * q[k]), inv = 1.0f / (1.0f + alpha);
+    c.b0[k] = 0.5f * (1.0f - cw) * inv;
+    c.b1[k] = (1.0f - cw) * inv;
+    c.a1[k] = -2.0f * cw * inv;
+    c.a2[k] = (1.0f - alpha) * inv;
+  }
+  aaCoef = c;
 }
 
 // Rounds to the nearest whole number, halves to the even number, exactly like lrintf() but without the library call.
@@ -714,6 +761,7 @@ static inline int32_t roundToInt(float x) {
 void resetAudioFilterState() {
   leftFilterState = {0.0f, 0.0f, 0.0f, 0.0f};
   rightFilterState = {0.0f, 0.0f, 0.0f, 0.0f};
+  memset(aaState, 0, sizeof(aaState));
 }
 
 // ===================== DATA OUTPUT AND BLUETOOTH =====================
@@ -1058,7 +1106,7 @@ bool initES8388() {
   cfg.output_device = DAC_OUTPUT_LINE2;   // the lines are set by applyRouting() after init
   cfg.input_device  = ADC_INPUT_LINE1;
   cfg.i2s.bits      = AUDIO_BIT_DEPTH;
-  cfg.i2s.rate      = (settings.fs_khz == 8) ? RATE_8K : (settings.fs_khz == 32) ? RATE_32K : (settings.fs_khz == 48) ? RATE_48K : RATE_16K;   // enum of the codec driver, not Hz; the ES8388 setup does not depend on it
+  cfg.i2s.rate      = (HW_KHZ(settings.fs_khz) == 8) ? RATE_8K : (HW_KHZ(settings.fs_khz) == 32) ? RATE_32K : (HW_KHZ(settings.fs_khz) == 48) ? RATE_48K : RATE_16K;   // enum of the codec driver, not Hz; the ES8388 setup does not depend on it
   cfg.i2s.channels  = AUDIO_NUM_CHANNELS;
   cfg.i2s.fmt       = I2S_NORMAL;
   cfg.i2s.mode      = MODE_SLAVE;
@@ -1091,7 +1139,7 @@ bool initI2SDriver() {
   }
 
   i2s_std_config_t std_cfg = {
-    .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG((uint32_t)settings.fs_khz * 1000),
+    .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG((uint32_t)HW_KHZ(settings.fs_khz) * 1000),
     .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(AUDIO_I2S_DATA_BITS, I2S_SLOT_MODE_STEREO),
     .gpio_cfg = {
       .mclk = (gpio_num_t)MY_I2S_MCLK,
@@ -1113,7 +1161,7 @@ bool initI2SDriver() {
     return false;
   }
 
-  i2s_fs_khz = settings.fs_khz;
+  i2s_fs_khz = HW_KHZ(settings.fs_khz);
   return true;
 }
 
@@ -1167,6 +1215,8 @@ void applyRouting() {
 //                                                                               +--> [4 DATA LINE] --> USB / BLE
 //
 //   1  SIMULATION    replaces the microphone samples by calculated tones and noise (input a3 and a4)
+//   1b 1c ALIAS FILTER, INPUT DECIMATION  R1, R2, R4: codec runs at 8 kHz, low-pass (AA) and keep every D-th frame;
+//                    sections 2 to 4 then run at the effective rate fs, the DAC gets each frame D times
 //   2  FILTERS+GAIN  high-pass, software gain, low-pass, separately for left and right channel
 //   3  SUBTRACTION   optional (N1, N2): removes what the left microphone (background noise) hears from the right
 //                    (stethoscope) microphone: result = right - Ng * left + Nb
@@ -1177,7 +1227,8 @@ void applyRouting() {
 // The settings are copied at the start of each block, so a command never changes them in the middle of a block.
 void audioTask(void *) {
   static int16_t buf[AUDIO_BLOCK_FRAMES * 2];
-  int decimCounter = 0;                           // frames since the last data line (section 4)
+  int decimCounter = 0;                           // frames since the last kept frame (La), for the data line (section 4) and the audio output (section 5)
+  int32_t holdL = 0, holdR = 0;                   // last kept output frame, held by LH (section 5)
   uint16_t lastDecim = 1;
   uint8_t lastFsKhz = 0;                          // sample rate the tone coefficients were calculated for
   float fadeGain = 0.0f;                          // gain applied to the output (section 6)
@@ -1194,6 +1245,7 @@ void audioTask(void *) {
   uint32_t rng = 2463534242UL;                        // state of the noise generator
   Settings cfg = settings;                            // settings used for the current block (copied at the start of each block)
   float hpA = hpAlpha, lpA = lpAlpha;                 // filter coefficients that belong to cfg
+  AaCoef aa = aaCoef;                                 // alias filter coefficients that belong to cfg
 
   while (!audio_task_exit) {
     if (!audio_run_req) {                         // idle
@@ -1215,6 +1267,7 @@ void audioTask(void *) {
       }
       resetAudioFilterState();
       decimCounter = 0;
+      holdL = holdR = 0;
       lastReadUs = 0;
       carry = 0;
       fadeGain = 0.0f;                            // every start is silent until the main loop asks for the fade in
@@ -1243,21 +1296,27 @@ void audioTask(void *) {
     if ((versionBefore & 1U) == 0U) {
       const Settings latest = settings;
       const float latestHp = hpAlpha, latestLp = lpAlpha;
+      const AaCoef latestAa = aaCoef;
       __sync_synchronize();
-      if (settings_version == versionBefore) { cfg = latest; hpA = latestHp; lpA = latestLp; }
+      if (settings_version == versionBefore) { cfg = latest; hpA = latestHp; lpA = latestLp; aa = latestAa; }
     }
-    const bool bypass = cfg.nc_mode == 0 && !cfg.hp_en && !cfg.lp_en && fabsf(cfg.sw_gain - 1.0f) < 0.0001f;   // nothing to calculate: sections 2, 3 and 5 are skipped
+    // Sample rates: the codec and the I2S port run at hw (at least 8 kHz). The processing runs at the effective rate fs;
+    // for R1, R2 and R4 only every D-th frame is kept (INPUT DECIMATION below), D = hw / fs = 8, 4, 2, else 1.
+    const int   D = HW_KHZ(cfg.fs_khz) / cfg.fs_khz;
+    const float hwHz = HW_KHZ(cfg.fs_khz) * 1000.0f;
+    const bool  lhActive = cfg.aud_dec && cfg.audio_decim > 1;   // LH: the audio output keeps every La-th frame (section 5)
+    const bool  aaActive = cfg.aa_en && (cfg.in_src >= IN_SRC_TONES || D > 1);   // alias filter runs on simulated input at every rate, on real input only when decimating
+    const bool bypass = cfg.nc_mode == 0 && !cfg.hp_en && !cfg.lp_en && fabsf(cfg.sw_gain - 1.0f) < 0.0001f && D == 1 && !aaActive && cfg.q_bits == 16 && !lhActive;   // nothing to calculate: sections 1b to 3 and 5 are skipped
     const bool bothEars = (cfg.nc_mode == 1);     // N1: the result is played in both ears
-    const float fsHz = cfg.fs_khz * 1000.0f;
     const float fadeTarget = audio_fade_target;
     if (audio_resettle) {                         // hold the output at zero while the input settles, then fade in
       audio_resettle = false;
       fadeGain = 0.0f;
-      settleLeft = (int32_t)(audio_settle_ms * fsHz / 1000.0f);
+      settleLeft = (int32_t)(audio_settle_ms * hwHz / 1000.0f);
     }
     const bool report = data_reporting && settleLeft <= 0 && fadeTarget > 0.0f;   // no data while the output is silent (start, change)
     const int sampleCount = bytesRead / sizeof(int16_t);
-    if (!report || cfg.audio_decim != lastDecim) { decimCounter = 0; lastDecim = cfg.audio_decim; }
+    if ((!report && !lhActive) || cfg.audio_decim != lastDecim) { decimCounter = 0; lastDecim = cfg.audio_decim; }
 
     // ==================================================================================================================
     // SECTION 1: SIMULATED INPUT (only when the input source is a3 or a4)
@@ -1283,18 +1342,18 @@ void audioTask(void *) {
     // Left and right tone are written into buf as 16 bit samples, the same format the codec delivers.
     // ==================================================================================================================
     if (cfg.in_src >= IN_SRC_TONES) {
-      const bool fsChanged = (cfg.fs_khz != lastFsKhz);                 // the angle per sample depends on the sample rate
-      lastFsKhz = cfg.fs_khz;
+      const bool fsChanged = (HW_KHZ(cfg.fs_khz) != lastFsKhz);         // the angle per sample depends on the codec rate hw (the generator is an ideal sampler at hw)
+      lastFsKhz = HW_KHZ(cfg.fs_khz);
       if (fsChanged || cfg.tone_l_hz != lastLHz || cfg.tone_l_amp != lastLAmp) {      // new left tone: coefficients and start state
         lastLHz = cfg.tone_l_hz; lastLAmp = cfg.tone_l_amp;
-        lc = cosf(2.0f * PI * lastLHz / fsHz); ls = sinf(2.0f * PI * lastLHz / fsHz);
+        lc = cosf(2.0f * PI * lastLHz / hwHz); ls = sinf(2.0f * PI * lastLHz / hwHz);
         lx = lastLAmp; ly = 0.0f;
       } else if (lastLAmp != 0) {                                         // keep the radius at the amplitude
         const float k = lastLAmp / sqrtf(lx * lx + ly * ly); lx *= k; ly *= k;
       }
       if (fsChanged || cfg.tone_r_hz != lastRHz || cfg.tone_r_amp != lastRAmp) {
         lastRHz = cfg.tone_r_hz; lastRAmp = cfg.tone_r_amp;
-        rc = cosf(2.0f * PI * lastRHz / fsHz); rs = sinf(2.0f * PI * lastRHz / fsHz);
+        rc = cosf(2.0f * PI * lastRHz / hwHz); rs = sinf(2.0f * PI * lastRHz / hwHz);
         rx = lastRAmp; ry = 0.0f;
       } else if (lastRAmp != 0) {
         const float k = lastRAmp / sqrtf(rx * rx + ry * ry); rx *= k; ry *= k;
@@ -1316,18 +1375,22 @@ void audioTask(void *) {
     // filters work on them, intL / intR the rounded results (static: too big for the stack of the task).
     static float   chL[AUDIO_BLOCK_FRAMES], chR[AUDIO_BLOCK_FRAMES];
     static int32_t intL[AUDIO_BLOCK_FRAMES], intR[AUDIO_BLOCK_FRAMES];
-    const int frames = sampleCount / 2;           // one frame = one left and one right sample
+    const int hwFrames = sampleCount / 2;         // one frame = one left and one right sample, at the codec rate hw
+    const int frames   = hwFrames / D;            // frames after the input decimation, at the effective rate fs (sections 2 to 4)
     size_t blkLen = 0;                            // characters in blk
     int32_t peakL = 0, peakR = 0;                 // input level of this block, shown by the i command to set the input gain (Gi)
     uint32_t clippedFrames = 0;                   // input frames at full scale
+    int32_t  sumL = 0, sumR = 0;                  // noise statistics of this block (see below), the sums of squares need 64 bit
+    int64_t  sqL = 0, sqR = 0;
+    const bool noiseOn = cfg.in_src < IN_SRC_TONES && settleLeft <= 0;   // real microphone input, not while the input settles
     uint32_t clippedOut = 0;                      // output samples that had to be limited to 16 bit
 
     // ==================================================================================================================
     // INPUT LEVEL METER: largest absolute sample and number of frames with a sample at full scale (+-32767), measured on
-    // the input before the filters. A signal at full scale is clipped by the codec and can not be repaired by software.
-    // The samples are also converted to float for the filters.
+    // the input before the filters, at the codec rate hw. A signal at full scale is clipped by the codec and can not be
+    // repaired by software. The samples are also converted to float for the filters.
     // ==================================================================================================================
-    for (int f = 0; f < frames; f++) {
+    for (int f = 0; f < hwFrames; f++) {
       const int32_t l = buf[2 * f], r = buf[2 * f + 1];
       const int32_t absL = (l < 0) ? -l : l, absR = (r < 0) ? -r : r;
       if (absL > peakL) peakL = absL;
@@ -1335,6 +1398,80 @@ void audioTask(void *) {
       if (absL >= 32767 || absR >= 32767) clippedFrames = clippedFrames + 1;
       chL[f] = (float)l;
       chR[f] = (float)r;
+      sumL += l; sumR += r;                       // INPUT NOISE (shown by i): n, sum x and sum x^2 per channel, at the codec rate hw,
+      sqL += l * l; sqR += r * r;                 // before the alias filter and decimation. l * l < 2^30 fits in 32 bit; two multiply-adds per channel.
+    }
+    if (noiseOn && hwFrames > 0) {                // once per block
+      portENTER_CRITICAL(&noise_mux);
+      noise_n += hwFrames;
+      noise_sum[0] += sumL; noise_sum[1] += sumR;
+      noise_sumsq[0] += sqL; noise_sumsq[1] += sqR;
+      portEXIT_CRITICAL(&noise_mux);
+    }
+
+    // ==================================================================================================================
+    // SECTION 1b: ALIAS FILTER and SECTION 1c: INPUT DECIMATION (R1, R2, R4)
+    //
+    // The codec cannot run below 8 kHz, so for an effective rate fs below 8 kHz the codec runs at hw = 8 kHz and only
+    // every D-th frame is kept (D = hw / fs = 8, 4 or 2): the rest of the chain runs at fs. Keeping every D-th sample
+    // without a filter folds everything above fs/2 back into the band (aliasing): a tone at f is heard at |f - k * fs|.
+    // The alias filter (AA) prevents that, it is a 4th order Butterworth low-pass at 0.4 fs (two biquads, coefficients from
+    // updateFilterCoefficients), calculated at the rate hw. Per sample and stage (transposed direct form II, b2 = b0):
+    //
+    //      y = b0 * x + z1;    z1 = b1 * x - a1 * y + z2;    z2 = b0 * x - a2 * y
+    //
+    // It runs on simulated input at every rate (it models the filter inside the codec, otherwise the ideal tone generator
+    // would alias) and on real input only when D > 1 (the codec has its own filter at hw). With Aa (filter off) the frames
+    // are simply dropped and the signal aliases. The user low-pass (FL) runs after the decimation and can not replace it.
+    // The kept frames are packed to the start of chL / chR (the source index j * D is never below j, so this works in place).
+    // A block that ends inside a group of D frames (after a read timeout) drops the incomplete group.
+    // ==================================================================================================================
+    if (aaActive) {
+      for (int ch = 0; ch < 2; ch++) {
+        float *x = (ch == 0) ? chL : chR;
+        float (*z)[2] = aaState[ch];
+        const float b0a = aa.b0[0], b1a = aa.b1[0], a1a = aa.a1[0], a2a = aa.a2[0];
+        const float b0b = aa.b0[1], b1b = aa.b1[1], a1b = aa.a1[1], a2b = aa.a2[1];
+        float z1a = z[0][0], z2a = z[0][1], z1b = z[1][0], z2b = z[1][1];
+        for (int f = 0; f < hwFrames; f++) {
+          const float in = x[f];
+          const float ya = b0a * in + z1a;  z1a = b1a * in - a1a * ya + z2a;  z2a = b0a * in - a2a * ya;
+          const float yb = b0b * ya + z1b;  z1b = b1b * ya - a1b * yb + z2b;  z2b = b0b * ya - a2b * yb;
+          x[f] = yb;
+        }
+        z[0][0] = z1a; z[0][1] = z2a; z[1][0] = z1b; z[1][1] = z2b;
+      }
+    } else {
+      memset(aaState, 0, sizeof(aaState));        // no stale memory when the filter is switched on again
+    }
+    if (D > 1) {
+      for (int j = 1; j < frames; j++) { chL[j] = chL[j * D]; chR[j] = chR[j * D]; }
+    }
+
+    // ==================================================================================================================
+    // SECTION 1d: QUANTIZER (Bq<1-16>, 16 = off). Reduces the resolution to B bits, after the decimation and before the
+    // filters and gain, for microphones and simulated input alike. The 16 bit counts are rounded to a multiple of
+    // step = 2^(16-B) (B = 16: step 1, off) and limited to the 16 bit range:
+    //
+    //      q = round(x / step) * step        (x / step is a multiplication by 1 / step, a power of 2, no division)
+    //
+    // Bq1 is a sign quantizer: +16384 for x >= 0, -16384 otherwise (keeps the zero crossings, loses the amplitude).
+    // step, 1 / step and the limits are calculated once per block.
+    // ==================================================================================================================
+    if (cfg.q_bits < 16) {
+      if (cfg.q_bits == 1) {
+        for (int f = 0; f < frames; f++) {
+          chL[f] = (chL[f] >= 0.0f) ? 16384.0f : -16384.0f;
+          chR[f] = (chR[f] >= 0.0f) ? 16384.0f : -16384.0f;
+        }
+      } else {
+        const float step = (float)(1 << (16 - cfg.q_bits)), invStep = 1.0f / step;
+        for (int f = 0; f < frames; f++) {
+          const float qL = roundToInt(chL[f] * invStep) * step, qR = roundToInt(chR[f] * invStep) * step;
+          chL[f] = fminf(fmaxf(qL, -32768.0f), 32767.0f);
+          chR[f] = fminf(fmaxf(qR, -32768.0f), 32767.0f);
+        }
+      }
     }
 
     // ==================================================================================================================
@@ -1467,7 +1604,6 @@ void audioTask(void *) {
         }
         blkLen = (size_t)(p - blk);
       }
-      decimCounter = (decimCounter + frames) % decim;     // frames since the last line, for the next block
     }
     if (blkLen > 0) queueLine(blk, blkLen);       // all data lines of this block in one step
 
@@ -1481,20 +1617,46 @@ void audioTask(void *) {
     // block (playL).
     // The samples replace the input samples in buf and are written to the codec DAC after the loops. In bypass the
     // input samples are already in buf.
+    // The DAC runs at the codec rate hw: each processed frame is written D times (zero-order hold, D = 1 above 4 kHz).
+    // The repeated samples make image tones that are audible, they show what reconstruction has to remove.
     // ==================================================================================================================
     if (!bypass) {
       const int32_t *playL = bothEars ? intR : intL;
-      for (int f = 0; f < frames; f++) {
-        int32_t outL = playL[f];
-        int32_t outR = intR[f];
-        if      (outL >  32767) { outL =  32767; clippedOut = clippedOut + 1; }
-        else if (outL < -32768) { outL = -32768; clippedOut = clippedOut + 1; }
-        if      (outR >  32767) { outR =  32767; clippedOut = clippedOut + 1; }
-        else if (outR < -32768) { outR = -32768; clippedOut = clippedOut + 1; }
-        buf[2 * f]     = (int16_t)outL;
-        buf[2 * f + 1] = (int16_t)outR;
+      int32_t outL = holdL, outR = holdR;
+      int o = 0;                                  // index in buf
+      if (lhActive) {
+        // LH: the output is the data stream. Only the frames the data line sends (every La-th, the same phase as section 4,
+        // counted by decimCounter) are kept; each is held until the next one, sample and hold. The held value is
+        // repeated D times per processed frame like any other frame. holdL / holdR carry it over to the next block.
+        const int decim = cfg.audio_decim;
+        int nextKept = decim - decimCounter - 1;  // first kept frame of this block
+        for (int f = 0; f < frames; f++) {
+          if (f == nextKept) {
+            nextKept += decim;
+            outL = playL[f];
+            outR = intR[f];
+            if      (outL >  32767) { outL =  32767; clippedOut = clippedOut + 1; }
+            else if (outL < -32768) { outL = -32768; clippedOut = clippedOut + 1; }
+            if      (outR >  32767) { outR =  32767; clippedOut = clippedOut + 1; }
+            else if (outR < -32768) { outR = -32768; clippedOut = clippedOut + 1; }
+          }
+          for (int k = 0; k < D; k++) { buf[o++] = (int16_t)outL; buf[o++] = (int16_t)outR; }
+        }
+      } else {
+        for (int f = 0; f < frames; f++) {
+          outL = playL[f];
+          outR = intR[f];
+          if      (outL >  32767) { outL =  32767; clippedOut = clippedOut + 1; }
+          else if (outL < -32768) { outL = -32768; clippedOut = clippedOut + 1; }
+          if      (outR >  32767) { outR =  32767; clippedOut = clippedOut + 1; }
+          else if (outR < -32768) { outR = -32768; clippedOut = clippedOut + 1; }
+          for (int k = 0; k < D; k++) { buf[o++] = (int16_t)outL; buf[o++] = (int16_t)outR; }
+        }
       }
+      while (o < 2 * hwFrames) { buf[o++] = (int16_t)outL; buf[o++] = (int16_t)outR; }   // frames left after an incomplete group: hold the last value
+      holdL = outL; holdR = outR;
     }
+    if (report || lhActive) decimCounter = (decimCounter + frames) % cfg.audio_decim;   // frames since the last kept frame, for the next block
     if (peakL > audio_peak_l) audio_peak_l = peakL;
     if (peakR > audio_peak_r) audio_peak_r = peakR;
     audio_clip_in = audio_clip_in + clippedFrames;
@@ -1516,7 +1678,7 @@ void audioTask(void *) {
       settleLeft -= sampleCount / 2;
       fadeGain = 0.0f;
     } else if (fadeGain != fadeTarget) {
-      const float step = (fadeTarget > fadeGain) ? 1000.0f / (AUDIO_FADE_MS * fsHz) : -1000.0f / (AUDIO_FADE_MS * fsHz);
+      const float step = (fadeTarget > fadeGain) ? 1000.0f / (AUDIO_FADE_MS * hwHz) : -1000.0f / (AUDIO_FADE_MS * hwHz);
       for (int i = 0; i + 1 < sampleCount; i += 2) {
         fadeGain += step;
         if (step > 0.0f ? fadeGain > fadeTarget : fadeGain < fadeTarget) fadeGain = fadeTarget;
@@ -1850,8 +2012,12 @@ void printSettings(const Settings &s) {
                                        s.in_src == IN_SRC_TONES ? "simulated tones" : "simulated tones + noise");
   LOGln("  Output line      : Line %u (o)", s.out_line);
   LOGln("  Simulation       : left %.1f Hz amp %u, right %.1f Hz amp %u, noise amp %u (Tl, Tr, Tn)", s.tone_l_hz, s.tone_l_amp, s.tone_r_hz, s.tone_r_amp, s.noise_amp);
+  if (s.tone_l_hz > SIM_TONE_ALIAS_HZ(s.fs_khz * 1000.0f) || s.tone_r_hz > SIM_TONE_ALIAS_HZ(s.fs_khz * 1000.0f))
+    LOGln("  Warning          : a tone is above 0.45 x the sample rate (%.0f Hz), it will alias (Aa) or be removed (AA)", SIM_TONE_ALIAS_HZ(s.fs_khz * 1000.0f));
   LOGln("  Data links       : USB %s, BLE %s (z)", (s.data_out & DATA_OUT_USB) ? "on" : "off", (s.data_out & DATA_OUT_BLE) ? "on" : "off");
   printCodecVolumeStatus(s);
+  if (s.q_bits == 16) LOGln("  Quantizer        : OFF, 16 bit (Bq)");
+  else                LOGln("  Quantizer        : %u bit, step %u counts, %u levels (Bq)", s.q_bits, 1U << (16 - s.q_bits), 1U << s.q_bits);
   LOGln("  Software gain    : %.2f (Gs)", s.sw_gain);
   LOGln("  High-pass filter : %s @ %.1f Hz (FH/Fh)", s.hp_en ? "ON " : "OFF", s.hp_fc);
   LOGln("  Low-pass filter  : %s @ %.1f Hz (FL/Fl)", s.lp_en ? "ON " : "OFF", s.lp_fc);
@@ -1859,8 +2025,12 @@ void printSettings(const Settings &s) {
         s.nc_mode == 0 ? "OFF" : s.nc_mode == 1 ? "ON, result in both ears" : "ON, left original and right result", s.nc_gain, s.nc_bias);
   LOGln("  Pressure         : low-pass %s @ %.1f Hz (QF, Qf), calibration factor %.4f (Qc), output every %u-th reading (Lp)",
         s.p_lp_en ? "ON " : "OFF", s.p_lp_fc, s.p_cal, s.p_decim);
-  LOGln("  Sample rate      : %u kHz (R)", s.fs_khz);
-  LOGln("  Audio decimation : %u -> %.0f Hz output (La)", s.audio_decim, s.fs_khz * 1000.0f / s.audio_decim);
+  LOGln("  Sample rate      : %u kHz (R), codec runs at %u kHz, keeps every %u-th frame", s.fs_khz, HW_KHZ(s.fs_khz), HW_KHZ(s.fs_khz) / s.fs_khz);
+  LOGln("  Alias filter     : %s (AA/Aa), 4th order low-pass at 0.4 x %u kHz", s.aa_en ? "ON " : "OFF", s.fs_khz);
+  if (!s.aa_en && s.in_src < IN_SRC_TONES && s.fs_khz >= 8)
+    LOGln("  Warning          : the alias filter of the codec can not be turned off at 8 kHz and higher for the audio input, use decimation with a higher sampling rate (La, LH) or R1, R2, R4");
+  LOGln("  Audio decimation : %u -> %.0f Hz data output (La); audio output %s (LH/Lh)", s.audio_decim, s.fs_khz * 1000.0f / s.audio_decim,
+        s.aud_dec ? (s.audio_decim > 1 ? "follows, the audio is also decimated" : "follows (La1: no effect)") : "stays at full rate");
   if (s.audio_decim > 1 && (!s.lp_en || s.lp_fc > 0.5f * s.fs_khz * 1000.0f / s.audio_decim))
     LOGln("  Warning          : the data output keeps every %u-th frame, the low-pass is off or above half the output rate (0.4 is better), it will alias", s.audio_decim);
   LOGln("  Log level        : %u (l)", s.log_level);
@@ -1894,14 +2064,39 @@ void printSystemInfo() {
   const float fsNow = settings.fs_khz * 1000.0f;
 
   LOGln("Audio");
-  LOGln(" Audio clock       : sample rate setting %u kHz, I2S clock running at %u kHz", settings.fs_khz, i2s_fs_khz);
+  LOGln(" Audio clock       : sample rate setting %u kHz, I2S clock running at %u kHz (codec rate, at least 8 kHz)", settings.fs_khz, i2s_fs_khz);
   LOGln(" Audio task        : %s, %lu blocks, read/write errors %lu/%lu",
         audio_running ? "running" : "idle", (unsigned long)audio_blocks, (unsigned long)audio_read_errors, (unsigned long)audio_write_errors);
   LOGln("                     block time: processing max %lu us, max gap between blocks %lu us (DMA holds %d us)",
         (unsigned long)audio_proc_us_max, (unsigned long)audio_gap_us_max,
-        (int)AUDIO_DMA_DEPTH_US(fsNow));
+        (int)AUDIO_DMA_DEPTH_US(HW_KHZ(settings.fs_khz) * 1000.0f));
   LOGln(" Input level       : left peak %ld (%.0f %% of full scale), right peak %ld (%.0f %%), %lu frames at full scale since the last i",
         (long)audio_peak_l, 100.0f * audio_peak_l / 32768.0f, (long)audio_peak_r, 100.0f * audio_peak_r / 32768.0f, (unsigned long)audio_clip_in);
+  // Input noise and effective bits since the last i: sigma = sqrt(sum x^2 / n - mean^2), ENOB = log2(65536 / (sigma * sqrt(12))).
+  // With a quiet input (nothing near the microphone, or Line 2 with the jack open) this is the noise floor of the whole input
+  // chain (microphone, amplifier, codec), so ENOB is an upper limit of what the system resolves.
+  uint32_t nN; int64_t nSum[2], nSq[2];
+  portENTER_CRITICAL(&noise_mux);
+  nN = noise_n; nSum[0] = noise_sum[0]; nSum[1] = noise_sum[1]; nSq[0] = noise_sumsq[0]; nSq[1] = noise_sumsq[1];
+  noise_n = 0; noise_sum[0] = noise_sum[1] = 0; noise_sumsq[0] = noise_sumsq[1] = 0;
+  portEXIT_CRITICAL(&noise_mux);
+  if (settings.in_src >= IN_SRC_TONES)       LOGln(" Input noise       : n/a (simulated input)");
+  else if (nN < 1000)                        LOGln(" Input noise       : n/a (%lu samples since the last i, at least 1000 needed; is the audio running?)", (unsigned long)nN);
+  else if (audio_clip_in > 0)                LOGln(" Input noise       : n/a (the input was clipped in this interval)");
+  else {
+    for (int ch = 0; ch < 2; ch++) {
+      const double mean = (double)nSum[ch] / nN;
+      const double var = (double)nSq[ch] / nN - mean * mean;
+      const double sigma = var > 0.0 ? sqrt(var) : 0.0;
+      char enob[16];
+      if (sigma < 0.01) snprintf(enob, sizeof(enob), "> 16");
+      else              snprintf(enob, sizeof(enob), "%.1f", log2(65536.0 / (sigma * 3.4641016)));
+      LOGln(" Input noise %c     : %lu samples, mean (DC offset) %.1f counts, noise %.2f counts rms = %.1f dBFS, effective bits %s",
+            ch == 0 ? 'L' : 'R', (unsigned long)nN, mean, sigma, sigma > 0.0 ? 20.0 * log10(sigma / 32768.0) : -999.0, enob);
+    }
+  }
+  if (settings.q_bits == 16) LOGln(" Quantizer         : off (Bq16)");
+  else                       LOGln(" Quantizer         : %u bit, step %u counts (Bq)", settings.q_bits, 1U << (16 - settings.q_bits));
   LOGln(" Output clipping   : %lu samples limited to 16 bit since the last i", (unsigned long)audio_clip_out);
 
   if (pressureInitialized) {
@@ -1949,7 +2144,8 @@ void printSystemInfo() {
   LOGln("System Limits:");
   LOGln("================================================================================");
   LOGln("Audio");  
-  LOGln(" Audio sample rate : %.0f Hz, 16 bit, stereo (R8, R16, R32, R48 kHz), blocks of %d frames = %.1f ms", fsNow, AUDIO_BLOCK_FRAMES, 1000.0f * AUDIO_BLOCK_FRAMES / fsNow);
+  LOGln(" Audio sample rate : %.0f Hz, 16 bit, stereo (R1, R2, R4, R8, R16, R32, R48 kHz), blocks of %d frames = %.1f ms at the codec rate", fsNow, AUDIO_BLOCK_FRAMES, 1000.0f * AUDIO_BLOCK_FRAMES / (HW_KHZ(settings.fs_khz) * 1000.0f));
+  LOGln("                     R1, R2, R4: codec at 8 kHz, every 8th, 4th, 2nd frame kept; AA/Aa alias filter on/off");
   LOGln(" Input source      : a1 Line 1, a2 Line 2, a3 simulated tones, a4 simulated tones + white noise");
   LOGln(" HW input gain     : Gi<0-8>, 3 dB per step:");
   LOGln("                     idx 0..8 = 0, 3, 6, 9, 12, 15, 18, 21, 24 dB = x1 .. x256");
@@ -1961,8 +2157,8 @@ void printSystemInfo() {
   LOGln(" Low-pass cutoff   : Fl<%.0f-%.0f Hz>, high-pass must be below low-pass when both are on", LP_CUTOFF_MIN_HZ(fsNow), LP_CUTOFF_MAX_HZ(fsNow));
   LOGln("                     Fh+/Fh-/Fl+/Fl- change the cutoff by a factor %.2f", FILTER_STEP_FACTOR);
   LOGln(" Subtraction gain  : Ng<%.1f-%.1f>", NOISE_LEFT_SCALE_MIN, NOISE_LEFT_SCALE_MAX);
-  LOGln(" Audio decimation  : La<1-%d>, output rate = sample rate / La", AUDIO_DECIMATION_MAX);
-  LOGln(" Simulation        : Tl/Tr<%.0f-%.0f Hz>[,<amp>], Tn<amp>, amplitudes 0..%d peak counts", SIM_TONE_HZ_MIN, SIM_TONE_HZ_MAX(fsNow), SIM_AMP_MAX);
+  LOGln(" Audio decimation  : La<1-%d>, output rate = sample rate / La, LH audio follows, Lh audio at full rate", AUDIO_DECIMATION_MAX);
+  LOGln(" Simulation        : Tl/Tr<%.0f-%.0f Hz>[,<amp>], Tn<amp>, amplitudes 0..%d peak counts", SIM_TONE_HZ_MIN, SIM_TONE_HZ_MAX, SIM_AMP_MAX);
   LOGln("Battery            : low warning below %.0f %%, shutdown at %.0f %% or %.1f V after %lu s without USB host and without charging",
         BATTERY_LOW_PERCENT, BATTERY_SHUTDOWN_PERCENT, BATTERY_SHUTDOWN_VOLT, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
   LOGln("Pressure           : %d ms between readings (%.1f per second), Qf<%.1f-%.1f Hz>, Qc<%.1f-%.1f>, Lp<1-%d>", MPRLS_INTERVAL_MS,
@@ -2014,8 +2210,9 @@ void helpMenu() {
   LOGln("| Gi<0-8> / Gi+ / Gi-: HW input gain     | SIMULATION (a3, a4)                 |");
   LOGln("| Go<0-100> / Go+ / Go-: HW output gain  | Tl<Hz>[,<amp>]: left tone           |");
   LOGln("| Gs<x> / Gs+ / Gs-: software gain       | Tr<Hz>[,<amp>]: right tone          |");
-  LOGln("| R<8|16|32|48>: sample rate in kHz      | Tn<amp>: white noise, both channels |");
-  LOGln("|   (filters and tones follow R)         |   amp = peak counts, 0..32767       |");
+  LOGln("| R<1|2|4|8|16|32|48>: sample rate, kHz | Tn<amp>: white noise, both channels |");
+  LOGln("|   (R1,R2,R4: codec 8 kHz, frames kept) |   amp = peak counts, 0..32767       |");
+  LOGln("| AA: alias filter ON, Aa: OFF (aliases) | Bq<1-16>: quantizer bits, 16 = off  |");
   LOGln("|========================================|=====================================|");
   LOGln("| ENGINEERING: PRESSURE                  | mmHg = (reading - zero) / Qc        |");
   LOGln("|----------------------------------------|-------------------------------------|");
@@ -2026,8 +2223,10 @@ void helpMenu() {
   LOGln("|========================================|=====================================|");
   LOGln("| ENGINEERING: LINKS AND LOG                                                   |");
   LOGln("|------------------------------------------------------------------------------|");
-  LOGln("| La<n>: audio output decimation         | l<0-5>: log level 0 debug .. 5 none |");
-  LOGln("| Lp<n>: pressure output decimation      | Ls<baud>: baud, UART boards only    |");
+  LOGln("| La<n>: output decimation (data, + audio| l<0-5>: log level 0 debug .. 5 none |");
+  LOGln("|   with LH). LH: audio follows La, Lh:  | Ls<baud>: baud, UART boards only    |");
+  LOGln("|   audio at full rate, La thins data    |                                     |");
+  LOGln("| Lp<n>: pressure output decimation      |                                     |");
   LOGln("================================================================================");
   LOGln("| ENGINEERING: BLUETOOTH SERIAL (off by default)                               |");
   LOGln("|------------------------------------------------------------------------------|");
@@ -2283,7 +2482,12 @@ void handleLinkCommand(const char *cmd) {
       LOGln("Usage: La<1-%d>", AUDIO_DECIMATION_MAX); return;
     }
     next.audio_decim = (uint16_t)v[0];
-    if (commitSettings(next)) LOGln("Audio decimation %u, output rate %.0f lines/s per link", settings.audio_decim, settings.fs_khz * 1000.0f / settings.audio_decim);
+    if (commitSettings(next)) LOGln("Audio decimation %u, output rate %.0f lines/s per link, audio output %s", settings.audio_decim, settings.fs_khz * 1000.0f / settings.audio_decim,
+                                    settings.aud_dec ? "follows (LH)" : "stays at full rate (Lh)");
+  } else if ((cmd[1] == 'h' || cmd[1] == 'H') && cmd[2] == '\0') {   // Lh: audio output at full rate, LH: audio output follows La
+    next.aud_dec = (cmd[1] == 'H');
+    if (commitSettings(next)) LOGln("Audio output %s: %.0f Hz (La %u), save with Ps", settings.aud_dec ? "follows La (LH)" : "stays at full rate (Lh), La thins only the data line",
+                                    settings.aud_dec ? settings.fs_khz * 1000.0f / settings.audio_decim : settings.fs_khz * 1000.0f, settings.audio_decim);
   } else if (cmd[1] == 's') {
     if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 9600 || v[0] > 2000000) { LOGln("Usage: Ls<baud>, 9600..2000000"); return; }
     settings.serial_baud = (uint32_t)v[0];
@@ -2330,7 +2534,7 @@ void handleLinkCommand(const char *cmd) {
     strlcpy(settings.ble_name, name, sizeof(settings.ble_name));
     LOGln("BLE name '%s', save with Ps; Lb then LB applies it now", settings.ble_name);
   } else {
-    LOGln("Usage: La<n> audio decimation, Lb/LB BLE off/on, Lm<0-3> BLE mode, Lt<dBm> BLE power, Ln<name> BLE name, Ls<baud> serial baud rate");
+    LOGln("Usage: La<n> output decimation, LH/Lh audio follows La on/off, Lb/LB BLE off/on, Lm<0-3> BLE mode, Lt<dBm> BLE power, Ln<name> BLE name, Ls<baud> serial baud rate");
   }
 }
 
@@ -2378,13 +2582,18 @@ void handleRoutingCommand(const char *cmd) {
     if (commitSettings(next)) LOGln("Simulated noise amplitude = %u", settings.noise_amp);
   } else if (cmd[1] == 'l' || cmd[1] == 'r') {   // Tl / Tr <Hz>[,<amp>]
     const int n = parseNumbers(cmd + 2, v, 2);
-    const float toneMax = SIM_TONE_HZ_MAX(settings.fs_khz * 1000.0f);
+    const float toneMax = SIM_TONE_HZ_MAX;
     if (n < 1 || v[0] < SIM_TONE_HZ_MIN || v[0] > toneMax || (n == 2 && (v[1] < 0 || v[1] > SIM_AMP_MAX))) {
       LOGln("Usage: Tl or Tr <%.0f-%.0f Hz>[,<0-%d peak counts>]", SIM_TONE_HZ_MIN, toneMax, SIM_AMP_MAX); return;
     }
     if (cmd[1] == 'l') { next.tone_l_hz = (float)v[0]; if (n == 2) next.tone_l_amp = (uint16_t)lrint(v[1]); }
     else               { next.tone_r_hz = (float)v[0]; if (n == 2) next.tone_r_amp = (uint16_t)lrint(v[1]); }
-    if (commitSettings(next)) LOGln("Simulated tones: left %.1f Hz amp %u, right %.1f Hz amp %u", settings.tone_l_hz, settings.tone_l_amp, settings.tone_r_hz, settings.tone_r_amp);
+    if (commitSettings(next)) {
+      LOGln("Simulated tones: left %.1f Hz amp %u, right %.1f Hz amp %u", settings.tone_l_hz, settings.tone_l_amp, settings.tone_r_hz, settings.tone_r_amp);
+      const float aliasHz = SIM_TONE_ALIAS_HZ(settings.fs_khz * 1000.0f);
+      if (settings.tone_l_hz > aliasHz || settings.tone_r_hz > aliasHz)
+        LOGln("Warning: a tone is above 0.45 x the sample rate (%.0f Hz), it will alias (Aa) or be removed (AA)", aliasHz);
+    }
   } else {
     LOGln("Usage: Tl<Hz>[,<amp>], Tr<Hz>[,<amp>], Tn<amp>");
   }
@@ -2435,6 +2644,17 @@ void handleParameterCommand(const char *cmd) {
       setAppMode(settings.mode);
       break;
     case 'A':
+      if (cmd[1] == 'A' || cmd[1] == 'a') {   // AA alias filter on, Aa off
+        if (cmd[2] != '\0') { LOGln("Usage: AA alias filter on, Aa off"); return; }
+        Settings next = settings;
+        next.aa_en = (cmd[1] == 'A');
+        if (commitSettings(next)) {
+          LOGln("Alias filter %s (4th order low-pass at 0.4 x sample rate, for simulated input and when R1, R2, R4 drop frames), save with Ps", settings.aa_en ? "ON" : "OFF");
+          if (!settings.aa_en && settings.in_src < IN_SRC_TONES && settings.fs_khz >= 8)
+            LOGln("Warning: for the audio input at 8 kHz and higher the alias filter of the codec can not be turned off, aliasing above half the sample rate is not possible. Use decimation with a higher sampling rate (for example R16 with La2, LH) or R1, R2, R4 to see aliasing.");
+        }
+        break;
+      }
       if (parseNumbers(cmd + 1, v, 1) != 1 || (v[0] != 0 && v[0] != 1)) { LOGln("Usage: A0 or A1, start measuring at boot off/on"); return; }
       settings.autostart = (v[0] == 1);
       LOGln("Autostart = %s, save with Ps", settings.autostart ? "ON" : "OFF");
@@ -2459,23 +2679,34 @@ void handleParameterCommand(const char *cmd) {
             (mask & DATA_OUT_USB) ? "on" : "off", (mask & DATA_OUT_BLE) ? "on" : "off");
       break;
     }
-    case 'R': {   // sample rate in kHz; cutoffs and tones are moved into the range of the new rate
-      if (parseNumbers(cmd + 1, v, 1) != 1 || (v[0] != 8 && v[0] != 16 && v[0] != 32 && v[0] != 48)) { LOGln("Usage: R8, R16, R32 or R48 (sample rate in kHz)"); return; }
+    case 'R': {   // sample rate in kHz; cutoffs are moved into the range of the new rate (tones keep their frequency)
+      if (parseNumbers(cmd + 1, v, 1) != 1 || (v[0] != 1 && v[0] != 2 && v[0] != 4 && v[0] != 8 && v[0] != 16 && v[0] != 32 && v[0] != 48)) { LOGln("Usage: R1, R2, R4, R8, R16, R32 or R48 (sample rate in kHz)"); return; }
       Settings next = settings;
       next.fs_khz = (uint8_t)v[0];
       const float fs = next.fs_khz * 1000.0f;
       next.hp_fc     = clampf(next.hp_fc,     HP_CUTOFF_MIN_HZ,    HP_CUTOFF_MAX_HZ(fs));
       next.lp_fc     = clampf(next.lp_fc,     LP_CUTOFF_MIN_HZ(fs), LP_CUTOFF_MAX_HZ(fs));
-      next.tone_l_hz = clampf(next.tone_l_hz, SIM_TONE_HZ_MIN,     SIM_TONE_HZ_MAX(fs));
-      next.tone_r_hz = clampf(next.tone_r_hz, SIM_TONE_HZ_MIN,     SIM_TONE_HZ_MAX(fs));
-      if (commitSettings(next))
-        LOGln("Sample rate = %u kHz: high-pass %.1f Hz, low-pass %.1f Hz, data output %.0f lines/s per link (La %u), save with Ps",
-              settings.fs_khz, settings.hp_fc, settings.lp_fc, fs / settings.audio_decim, settings.audio_decim);
+      if (commitSettings(next)) {
+        LOGln("Sample rate = %u kHz (codec %u kHz, keeps every %u-th frame): high-pass %.1f Hz, low-pass %.1f Hz, data output %.0f lines/s per link (La %u), save with Ps",
+              settings.fs_khz, HW_KHZ(settings.fs_khz), HW_KHZ(settings.fs_khz) / settings.fs_khz, settings.hp_fc, settings.lp_fc, fs / settings.audio_decim, settings.audio_decim);
+        if (settings.tone_l_hz > SIM_TONE_ALIAS_HZ(fs) || settings.tone_r_hz > SIM_TONE_ALIAS_HZ(fs))
+          LOGln("Warning: a tone is above 0.45 x the sample rate (%.0f Hz), it will alias (Aa) or be removed (AA)", SIM_TONE_ALIAS_HZ(fs));
+      }
       break;
     }
     case 'F': handleFilterCommand(cmd);      break;
     case 'G': handleGainCommand(cmd);        break;
     case 'N': handleSubtractCommand(cmd);    break;
+    case 'B': {   // Bq<1-16>: quantizer bits, 16 = off
+      if (cmd[1] != 'q' || parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 1 || v[0] > 16 || v[0] != floor(v[0])) { LOGln("Usage: Bq<1-16> quantizer bits, Bq16 = off"); return; }
+      Settings next = settings;
+      next.q_bits = (uint8_t)v[0];
+      if (commitSettings(next)) {
+        if (settings.q_bits == 16) LOGln("Quantizer OFF (16 bit), save with Ps");
+        else LOGln("Quantizer %u bit, step %u counts, %u levels, save with Ps", settings.q_bits, 1U << (16 - settings.q_bits), 1U << settings.q_bits);
+      }
+      break;
+    }
     case 'a':
     case 'o':
     case 'T': handleRoutingCommand(cmd);     break;
