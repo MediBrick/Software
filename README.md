@@ -4,7 +4,7 @@
 
 MediBrick Firmware is optimized for ESP32 micro controllers.
 
-- [♾️ Arduino IDE](https://www.arduino.cc/en/software/) is used to program the firmware into the MediBrick.
+- [♾️ Arduino IDE](https://www.arduino.cc/en/software/) is used to program the firmware onto the MediBrick.
     - In the IDE under Files -> Preferences -> Additional Board Managers URL add `,https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json` at the end of the field
     - Ctrl-Shift-B opens Board Manager: Select `esp32 by Espressif Systems`
         - Select the latest version but do *not* select release candidates (RC), alpha (a) and beta (b) versions.
