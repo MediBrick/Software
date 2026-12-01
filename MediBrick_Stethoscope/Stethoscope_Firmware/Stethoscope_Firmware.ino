@@ -34,7 +34,7 @@ Anthropic Claude assisted development
 #include <Linereader.h>
 #include <RingBuffer.h>
 
-#define APP_VERSION 1.5
+#define APP_VERSION 1.6
 #define BAUDRATE 500000                        // baud rate of the USB serial port (ignored by native USB)
 #define BLE_NAME "MediBrickStethoscope"        // default BLE device name
 #define BLE_NAME_MAX 24                        // longest BLE device name the Ln command accepts
@@ -139,8 +139,8 @@ Adafruit_SSD1306 display(OLED_SCREEN_WIDTH, OLED_SCREEN_HEIGHT, &Wire, OLED_RESE
 // The MPR driver converts in the background (EOC interrupt, or status polling if EOC is not wired), drops bad readings,
 // and recovers by itself (retry, RST pulse, restart of the I2C bus). The main loop calls mpr.update() and takes the
 // good readings, with the time they were taken, from the driver's buffer.
-// 1000 to 6.25 ms
-#define MPRLS_INTERVAL_MS      50
+// The reading rate is a setting (Qr, saved with Ps). The sensor converts in about 3 to 6 ms, so the driver can do about
+// 160 readings per second back to back; the limit here is the 32 reading buffer of the driver and the shared I2C bus.
 #define PRESSURE_CHECK_MS    1000        // how often the error counters of the driver are looked at
 #define PRESSURE_REPORT_MS   5000        // an error that lasts is reported again after this time
 #define PZERO_SAMPLES          25        // readings averaged for the zero
@@ -159,6 +159,7 @@ float         pressureFiltered     =    0.0f;   // state of the pressure low-pas
 bool          pressureFilterValid  =   false;   // the low-pass state holds a reading (it is started with the first reading)
 uint16_t      pressureDecimCount   =       0;   // readings since the last pressure output value
 bool          pressureInitialized  =   false;
+uint8_t       pressureRateRunning  =   0;       // readings per second the driver was started with (a change of Qr restarts it)
 bool          pressureRunning      =   false;   // the driver is converting (measuring, and the mode includes pressure)
 bool          pressureZeroOk       =   false;   // a zero was measured and passed the checks (otherwise the nominal zero is used)
 // Error reporting, same idea as the ES8388: events are logged, the counters are shown by the i command
@@ -229,8 +230,14 @@ unsigned long awakeStartMs         =       0;
 #define NOISE_LEFT_SCALE_MAX               4.0f
 #define NOISE_LEFT_SCALE_DEFAULT           1.0f
 #define NC_BIAS_MAX                    32767.0f   // subtraction bias range in counts
-#define P_LP_FC_MIN                        0.1f   // pressure low-pass cutoff range in Hz (readings come at 1000 / MPRLS_INTERVAL_MS per second)
-#define P_LP_FC_MAX                        8.0f
+#define P_RATE_MIN                         1      // pressure reading rate in readings per second (Qr)
+#define P_RATE_MAX                       100
+#define P_RATE_DEFAULT                    20      // 20 per second: 50 ms between readings
+#define P_RATE_REC_MIN                    20      // recommended range for blood pressure: the cuff pulses are 1 to 3 Hz,
+#define P_RATE_REC_MAX                    50      // below 20 the low-pass range gets small, above 50 only adds data
+#define P_RATE_INTERVAL_US(r)   (1000000UL / (uint32_t)(r))   // time between two readings for the driver, start to start
+#define P_LP_FC_MIN                        0.1f   // pressure low-pass cutoff range in Hz, the maximum follows the reading rate
+#define P_LP_FC_MAX(rate)       (0.4f * (float)(rate))   // like the audio low-pass: 0.4 x the sample rate (8 Hz at 20 per second)
 #define P_LP_FC_DEFAULT                    4.0f
 #define P_CAL_MIN                          0.5f   // pressure calibration factor: mmHg = (reading - zero) / factor
 #define P_CAL_MAX                          2.0f
@@ -369,6 +376,7 @@ struct Settings {
   float    p_lp_fc;                 // pressure low-pass cutoff in Hz
   float    p_cal;                   // pressure calibration factor, mmHg = (reading - zero) / p_cal
   uint16_t p_decim;                 // pressure output decimation (every p_decim-th reading is output)
+  uint8_t  p_rate;                  // pressure readings per second P_RATE_MIN..P_RATE_MAX (Qr)
   uint8_t  in_src;                  // IN_SRC_LINE1 / LINE2 / TONES / TONES_NOISE
   uint8_t  out_line;                // 1: audio out on Line 1 (LOUT1/ROUT1), 2: Line 2 (LOUT2/ROUT2, headphone)
   float    tone_l_hz;               // simulated left tone frequency
@@ -450,7 +458,7 @@ void setDefaults(Settings &s) {
   s.fs_khz      = FS_KHZ_DEFAULT;
   s.aa_en       = true;
   s.q_bits      = 16;
-  s.aud_dec     = true;
+  s.aud_dec     = false;                 // audio output stays at the full rate, La thins only the data line (LH makes the audio follow La)
   s.data_out    = DATA_OUT_USB;
   s.out_vol     = AUDIO_OUTPUT_VOLUME;
   s.in_vol      = AUDIO_INPUT_VOLUME;
@@ -467,6 +475,7 @@ void setDefaults(Settings &s) {
   s.p_lp_fc     = P_LP_FC_DEFAULT;
   s.p_cal       = P_CAL_DEFAULT;
   s.p_decim     = 1;
+  s.p_rate      = P_RATE_DEFAULT;
   s.in_src      = IN_SRC_LINE1;
   s.out_line    = 2;
   s.tone_l_hz   = SIM_TONE_L_HZ_DEFAULT;
@@ -498,7 +507,8 @@ const char *settingsError(const Settings &s) {
   if (s.nc_gain < NOISE_LEFT_SCALE_MIN || s.nc_gain > NOISE_LEFT_SCALE_MAX) return "subtraction gain is out of range";
   if (s.nc_bias < -NC_BIAS_MAX || s.nc_bias > NC_BIAS_MAX)     return "subtraction bias is out of range";
   if (s.audio_decim < 1 || s.audio_decim > AUDIO_DECIMATION_MAX) return "decimation is out of range";
-  if (s.p_lp_fc < P_LP_FC_MIN || s.p_lp_fc > P_LP_FC_MAX)      return "pressure low-pass cutoff is out of range";
+  if (s.p_rate < P_RATE_MIN || s.p_rate > P_RATE_MAX)          return "pressure reading rate must be 1 to 100 per second";
+  if (s.p_lp_fc < P_LP_FC_MIN || s.p_lp_fc > P_LP_FC_MAX(s.p_rate)) return "pressure low-pass cutoff is out of range for this reading rate (0.1 Hz to 0.4 x rate)";
   if (s.p_cal < P_CAL_MIN || s.p_cal > P_CAL_MAX)              return "pressure calibration factor is out of range";
   if (s.p_decim < 1 || s.p_decim > P_DECIM_MAX)                return "pressure decimation is out of range";
   if (s.ble_mode > 3)                                          return "BLE mode must be 0..3";
@@ -528,7 +538,8 @@ void sanitizeSettings(Settings &s) {
   if (s.nc_mode > 2) s.nc_mode = d.nc_mode;
   if (s.audio_decim < 1 || s.audio_decim > AUDIO_DECIMATION_MAX) s.audio_decim = d.audio_decim;
   s.data_out   &= DATA_OUT_ALL;
-  s.p_lp_fc     = clampf(s.p_lp_fc, P_LP_FC_MIN, P_LP_FC_MAX);
+  if (s.p_rate < P_RATE_MIN || s.p_rate > P_RATE_MAX) s.p_rate = d.p_rate;
+  s.p_lp_fc     = clampf(s.p_lp_fc, P_LP_FC_MIN, P_LP_FC_MAX(s.p_rate));
   s.p_cal       = clampf(s.p_cal, P_CAL_MIN, P_CAL_MAX);
   if (s.p_decim < 1 || s.p_decim > P_DECIM_MAX) s.p_decim = d.p_decim;
   if (s.ble_mode > 3) s.ble_mode = d.ble_mode;
@@ -587,6 +598,7 @@ bool saveSettings(const Settings &s) {
   prefs.putFloat ("pLpFc",     s.p_lp_fc);
   prefs.putFloat ("pCal",      s.p_cal);
   prefs.putUShort("pDecim",    s.p_decim);
+  prefs.putUChar ("pRate",     s.p_rate);
   prefs.putUChar ("bleMode",   s.ble_mode);
   prefs.putChar  ("blePwr",    s.ble_pwr);
   prefs.putUInt  ("baud",      s.serial_baud);
@@ -631,6 +643,7 @@ bool readSettings(Settings &s) {
   s.p_lp_fc     = prefs.getFloat ("pLpFc",     s.p_lp_fc);
   s.p_cal       = prefs.getFloat ("pCal",      s.p_cal);
   s.p_decim     = prefs.getUShort("pDecim",    s.p_decim);
+  s.p_rate      = prefs.getUChar ("pRate",     s.p_rate);
   s.ble_mode    = prefs.getUChar ("bleMode",   s.ble_mode);
   s.ble_pwr     = prefs.getChar  ("blePwr",    s.ble_pwr);
   String name   = prefs.getString("bleName",   s.ble_name);
@@ -652,6 +665,15 @@ bool clearSettings() {
 void applySettings() {
   updateFilterCoefficients();
   if (pressureInitialized) mpr.setCal(1.0f / settings.p_cal);   // mmHg = (reading - zero) / p_cal, the driver multiplies
+  if (pressureRunning && settings.p_rate != pressureRateRunning) {   // Qr: new reading rate, the driver starts fresh with it
+    mpr.stop();
+    mpr.clear();
+    mpr.start(P_RATE_INTERVAL_US(settings.p_rate));
+    pressureRateRunning = settings.p_rate;
+    pressureFilterValid = false;                    // the low-pass starts with the first reading at the new rate
+    pressureStatsPrev = mpr.stats();
+    newPressure = false;
+  }
   if (audioInitialized && HW_KHZ(settings.fs_khz) != i2s_fs_khz) {
     // New sample rate: stop the audio (muted, the I2S channels are disabled by the audio task), set the I2S clock of
     // both channels (MCLK = 256 * fs, BCLK and WS follow), restart if it was running. The codec follows the clocks.
@@ -1596,7 +1618,7 @@ void audioTask(void *) {
           while (nd > 0) *p++ = tmp[--nd];
           if (k + 1 < valueCount) *p++ = ',';
         }
-        if (appMode == APP_MODE_BOTH && newPressure) {    // the pressure arrives 10 times per second, snprintf is fine for the float
+        if (appMode == APP_MODE_BOTH && newPressure) {    // the pressure arrives Qr times per second, snprintf is fine for the float
           p += snprintf(p, sizeof(blk) - (size_t)(p - blk), ",%.1f\n", pressure_mmHg);
           newPressure = false;
         } else {
@@ -1849,7 +1871,7 @@ bool measurePressureZero() {
   // The driver goes back to what it was doing: stopped, or measuring at the normal rate with a fresh low-pass
   mpr.stop();
   mpr.clear();
-  if (pressureRunning) mpr.start(MPRLS_INTERVAL_MS * 1000UL);
+  if (pressureRunning) mpr.start(P_RATE_INTERVAL_US(settings.p_rate));
   pressureFilterValid = false;
 
   if (got < (PZERO_SAMPLES * 4) / 5) {
@@ -2023,8 +2045,13 @@ void printSettings(const Settings &s) {
   LOGln("  Low-pass filter  : %s @ %.1f Hz (FL/Fl)", s.lp_en ? "ON " : "OFF", s.lp_fc);
   LOGln("  Subtraction R-L  : %s, left gain %.2f, bias %.0f (N, Ng, Nb)",
         s.nc_mode == 0 ? "OFF" : s.nc_mode == 1 ? "ON, result in both ears" : "ON, left original and right result", s.nc_gain, s.nc_bias);
-  LOGln("  Pressure         : low-pass %s @ %.1f Hz (QF, Qf), calibration factor %.4f (Qc), output every %u-th reading (Lp)",
-        s.p_lp_en ? "ON " : "OFF", s.p_lp_fc, s.p_cal, s.p_decim);
+  LOGln("  Pressure rate    : %u readings per second (Qr), output every %u-th reading = %.2f values per second (Lp)", s.p_rate, s.p_decim, (float)s.p_rate / s.p_decim);
+  LOGln("  Pressure         : low-pass %s @ %.1f Hz (QF, Qf), range 0.1 to %.1f Hz, calibration factor %.4f (Qc)",
+        s.p_lp_en ? "ON " : "OFF", s.p_lp_fc, P_LP_FC_MAX(s.p_rate), s.p_cal);
+  if (s.p_rate < P_RATE_REC_MIN || s.p_rate > P_RATE_REC_MAX)
+    LOGln("  Warning          : pressure rate is outside the recommended %d to %d per second (Qr)", P_RATE_REC_MIN, P_RATE_REC_MAX);
+  if (s.p_lp_en && s.p_lp_fc > P_LP_FC_MAX(s.p_rate))
+    LOGln("  Warning          : pressure low-pass %.1f Hz is above 0.4 x the reading rate (%.1f Hz), it does not filter (Qf or Qr)", s.p_lp_fc, P_LP_FC_MAX(s.p_rate));
   LOGln("  Sample rate      : %u kHz (R), codec runs at %u kHz, keeps every %u-th frame", s.fs_khz, HW_KHZ(s.fs_khz), HW_KHZ(s.fs_khz) / s.fs_khz);
   LOGln("  Alias filter     : %s (AA/Aa), 4th order low-pass at 0.4 x %u kHz", s.aa_en ? "ON " : "OFF", s.fs_khz);
   if (!s.aa_en && s.in_src < IN_SRC_TONES && s.fs_khz >= 8)
@@ -2102,8 +2129,10 @@ void printSystemInfo() {
   if (pressureInitialized) {
     // The driver counts everything since boot (good and bad readings, recoveries, EOC problems, conversion time)
     const MprStats st = mpr.stats();
-    LOGln("Pressure          : %.1f mmHg, zero %.0f counts (%s), last reading %lu counts, low-pass %s", pressure_mmHg, mpr.zero(),
-          pressureZeroOk ? "measured" : "NOT VERIFIED, nominal zero, send Qz", (unsigned long)pressureCounts, settings.p_lp_en ? "ON" : "OFF");
+    LOGln("Pressure          : %.1f mmHg, zero %.0f counts (%s), last reading %lu counts, low-pass %s @ %.1f Hz", pressure_mmHg, mpr.zero(),
+          pressureZeroOk ? "measured" : "NOT VERIFIED, nominal zero, send Qz", (unsigned long)pressureCounts, settings.p_lp_en ? "ON" : "OFF", settings.p_lp_fc);
+    LOGln("  Reading rate    : %u per second (Qr), output every %u-th = %.2f values per second (Lp)%s", settings.p_rate, settings.p_decim,
+          (float)settings.p_rate / settings.p_decim, pressureRunning ? "" : ", not converting now");
     LOGln("  MPR sensor      : %s, %lu good and %lu bad readings, %lu sensor resets, %lu I2C restarts, %lu dropped from the driver buffer",
           mpr.mode() == MprMode::EOC_INTERRUPT ? "EOC interrupt" : mpr.mode() == MprMode::STATUS_POLL ? "status polling" : "stopped",
           (unsigned long)st.good, (unsigned long)st.bad, (unsigned long)st.resets, (unsigned long)st.bus_restarts, (unsigned long)mpr.overruns());
@@ -2161,8 +2190,8 @@ void printSystemInfo() {
   LOGln(" Simulation        : Tl/Tr<%.0f-%.0f Hz>[,<amp>], Tn<amp>, amplitudes 0..%d peak counts", SIM_TONE_HZ_MIN, SIM_TONE_HZ_MAX, SIM_AMP_MAX);
   LOGln("Battery            : low warning below %.0f %%, shutdown at %.0f %% or %.1f V after %lu s without USB host and without charging",
         BATTERY_LOW_PERCENT, BATTERY_SHUTDOWN_PERCENT, BATTERY_SHUTDOWN_VOLT, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
-  LOGln("Pressure           : %d ms between readings (%.1f per second), Qf<%.1f-%.1f Hz>, Qc<%.1f-%.1f>, Lp<1-%d>", MPRLS_INTERVAL_MS,
-        1000.0f / MPRLS_INTERVAL_MS, P_LP_FC_MIN, P_LP_FC_MAX, P_CAL_MIN, P_CAL_MAX, P_DECIM_MAX);
+  LOGln("Pressure           : Qr<%d-%d> readings per second (recommended %d-%d), Qf<%.1f-%.1f Hz> at the current rate, Qc<%.1f-%.1f>, Lp<1-%d>",
+        P_RATE_MIN, P_RATE_MAX, P_RATE_REC_MIN, P_RATE_REC_MAX, P_LP_FC_MIN, P_LP_FC_MAX(settings.p_rate), P_CAL_MIN, P_CAL_MAX, P_DECIM_MAX);
   audio_clip_out = 0;
   audio_peak_l = 0;                                // a new measurement interval starts with every i
   audio_peak_r = 0;
@@ -2190,7 +2219,8 @@ void helpMenu() {
   LOGln("| Pl: load NVS settings                  | m1: pressure only                   |");
   LOGln("| Pd: print NVS settings                 | m2: audio only                      |");
   LOGln("| Pc: clear NVS settings                 | m3: both                            |");
-  LOGln("| Pr: reset to factory defaults          |                                     |");
+  LOGln("| Pr, Pr1: default configuration         |                                     |");
+  LOGln("| Pr2 stethoscope, Pr3 mic, Pr4 tones    |                                     |");
   LOGln("|========================================|=====================================|");
   LOGln("| INPUT SOURCE                           | OUTPUT LINE                         |");
   LOGln("|----------------------------------------|-------------------------------------|");
@@ -2216,10 +2246,11 @@ void helpMenu() {
   LOGln("|========================================|=====================================|");
   LOGln("| ENGINEERING: PRESSURE                  | mmHg = (reading - zero) / Qc        |");
   LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| QF[Hz]: low-pass ON (+ set Hz)         | low-pass: first order, readings     |");
-  LOGln("| Qf: OFF, Qf<Hz>: set Hz only (0.1-4)   | come 10 times per second            |");
-  LOGln("| Qc<x>: calibration factor, 0.5 to 2    | zero is taken when the pressure     |");
-  LOGln("| Qz: zero now, cuff open to air         | mode starts and by Qz               |");
+  LOGln("| QF[Hz]: low-pass ON (+ set Hz)         | low-pass: first order, 0.1 to       |");
+  LOGln("| Qf: OFF, Qf<Hz>: set Hz only           | 0.4 x Qr (8 Hz at 20 per s)         |");
+  LOGln("| Qr<1-100>: readings per second         | default 20, recommended 20-50;      |");
+  LOGln("| Qc<x>: calibration factor, 0.5 to 2    | Qr moves the cutoff into range      |");
+  LOGln("| Qz: zero now, cuff open to air         | zero: at mode start and by Qz       |");
   LOGln("|========================================|=====================================|");
   LOGln("| ENGINEERING: LINKS AND LOG                                                   |");
   LOGln("|------------------------------------------------------------------------------|");
@@ -2320,7 +2351,8 @@ void applyRunState() {
   pressureEpisodeBad = 0;
   if (pressureRunning) {
     mpr.clear();
-    mpr.start(MPRLS_INTERVAL_MS * 1000UL);
+    mpr.start(P_RATE_INTERVAL_US(settings.p_rate));
+    pressureRateRunning = settings.p_rate;
     pressureStatsPrev = mpr.stats();
     pressureCheckMs = millis();
   }
@@ -2511,7 +2543,7 @@ void handleLinkCommand(const char *cmd) {
   } else if (cmd[1] == 'p') {   // Lp: pressure output decimation
     if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 1 || v[0] > P_DECIM_MAX || v[0] != floor(v[0])) { LOGln("Usage: Lp<1-%d>", P_DECIM_MAX); return; }
     next.p_decim = (uint16_t)v[0];
-    if (commitSettings(next)) LOGln("Pressure output every %u-th reading, %.1f values per second", settings.p_decim, 1000.0f / MPRLS_INTERVAL_MS / settings.p_decim);
+    if (commitSettings(next)) LOGln("Pressure output every %u-th reading, %.1f values per second", settings.p_decim, (float)settings.p_rate / settings.p_decim);
   } else if (cmd[1] == 'm') {   // BLE mode, BLE is restarted if it runs
     if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 0 || v[0] > 3 || v[0] != floor(v[0])) { LOGln("Usage: Lm0 Fast, Lm1 LowPower, Lm2 LongRange, Lm3 Balanced"); return; }
     settings.ble_mode = (uint8_t)v[0];
@@ -2552,14 +2584,31 @@ void handlePressureCommand(const char *cmd) {
     if (cmd[2] == '\0') {
       next.p_lp_en = (cmd[1] == 'F');
     } else {
-      if (parseNumbers(cmd + 2, v, 1) != 1) { LOGln("Usage: QF[Hz] low-pass on, Qf low-pass off, Qf<%.1f-%.1f Hz> cutoff only", P_LP_FC_MIN, P_LP_FC_MAX); return; }
+      if (parseNumbers(cmd + 2, v, 1) != 1) { LOGln("Usage: QF[Hz] low-pass on, Qf low-pass off, Qf<%.1f-%.1f Hz> cutoff only (maximum is 0.4 x Qr)", P_LP_FC_MIN, P_LP_FC_MAX(settings.p_rate)); return; }
       next.p_lp_fc = (float)v[0];
       if (cmd[1] == 'F') next.p_lp_en = true;
     }
+  } else if (cmd[1] == 'r') {   // Qr<n>: readings per second, the low-pass cutoff is moved into the range of the new rate
+    if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < P_RATE_MIN || v[0] > P_RATE_MAX || v[0] != floor(v[0])) {
+      LOGln("Usage: Qr<%d-%d> readings per second, recommended %d-%d", P_RATE_MIN, P_RATE_MAX, P_RATE_REC_MIN, P_RATE_REC_MAX); return;
+    }
+    next.p_rate = (uint8_t)v[0];
+    const float fcMax = P_LP_FC_MAX(next.p_rate);
+    if (next.p_lp_fc > fcMax) {
+      LOGln("Warning: the pressure low-pass cutoff %.1f Hz is above 0.4 x the new rate (%.1f Hz), it is set to %.1f Hz", next.p_lp_fc, fcMax, fcMax);
+      next.p_lp_fc = fcMax;
+    }
+    if (commitSettings(next)) {
+      LOGln("Pressure rate = %u readings per second (%.1f ms apart), low-pass range 0.1 to %.1f Hz, output %.2f values per second (Lp%u), save with Ps",
+            settings.p_rate, 1000.0f / settings.p_rate, fcMax, (float)settings.p_rate / settings.p_decim, settings.p_decim);
+      if (settings.p_rate < P_RATE_REC_MIN || settings.p_rate > P_RATE_REC_MAX)
+        LOGln("Warning: outside the recommended %d to %d per second", P_RATE_REC_MIN, P_RATE_REC_MAX);
+    }
+    return;
   } else if (cmd[1] == 'c') {
     if (parseNumbers(cmd + 2, v, 1) != 1) { LOGln("Usage: Qc<%.1f-%.1f>, mmHg = (reading - zero) / Qc", P_CAL_MIN, P_CAL_MAX); return; }
     next.p_cal = (float)v[0];
-  } else { LOGln("Usage: QF/Qf[Hz] low-pass on/off, Qc<x> calibration factor, Qz zero now"); return; }
+  } else { LOGln("Usage: QF/Qf[Hz] low-pass on/off, Qr<n> readings per second, Qc<x> calibration factor, Qz zero now"); return; }
   if (commitSettings(next)) LOGln("Pressure low-pass %s @ %.1f Hz, calibration factor %.4f, save with Ps", settings.p_lp_en ? "ON" : "OFF", settings.p_lp_fc, settings.p_cal);
 }
 
@@ -2601,7 +2650,7 @@ void handleRoutingCommand(const char *cmd) {
 
 // P: persistence
 void handlePersistenceCommand(const char *cmd) {
-  if (cmd[2] != '\0') { LOGln("Usage: Ps (save), Pl (load), Pd (print saved), Pc (clear saved), Pr (reset to factory defaults)"); return; }
+  if (cmd[2] != '\0' && !(cmd[1] == 'r' && cmd[2] >= '1' && cmd[2] <= '4' && cmd[3] == '\0')) { LOGln("Usage: Ps (save), Pl (load), Pd (print saved), Pc (clear saved), Pr or Pr1 (default configuration), Pr2 Pr3 Pr4 (other configurations)"); return; }
   switch (cmd[1]) {
     case 's':
       LOGln(saveSettings(settings) ? "Settings saved" : "Saving settings failed");
@@ -2622,14 +2671,48 @@ void handlePersistenceCommand(const char *cmd) {
     case 'c':
       LOGln(clearSettings() ? "Saved settings cleared" : "Clearing settings failed");
       break;
-    case 'r': {
-      Settings d; setDefaults(d);
-      d.log_level = settings.log_level;   // keep the current log level and link identity until reboot
-      if (commitSettings(d)) { applyLogLevel(settings.log_level); LOGln("Factory defaults active, save with Ps"); printSettings(settings); }
+    case 'r': {   // Pr or Pr1: the default configuration, Pr2, Pr3, Pr4: the configurations of Stethoscope_Firmware.md
+      // The settings, the mode, the BLE radio and the data output all follow the configuration. Nothing of what was
+      // there before is kept, except the log level. The pressure zero is not repeated (send Qz with the cuff open to air).
+      static const char *const cfgName[4] = {"Default", "Stethoscope and blood pressure", "Listen to microphone", "Tone simulation"};
+      const int cfg = (cmd[2] == '\0') ? 1 : cmd[2] - '0';
+      Settings d; setDefaults(d);                  // configuration 1 is the default settings
+      d.log_level = settings.log_level;            // keep the current log level and link identity until reboot
+      if (cfg == 2) {                              // chest piece and background microphone, band-pass, subtraction, pressure, BLE Fast and USB
+        d.fs_khz = 4;  d.in_vol = inputVolLevels[4];
+        d.hp_en = true; d.lp_en = true; d.lp_fc = 1000.0f;
+        d.nc_mode = 1;
+        d.audio_decim = 2;
+        d.p_rate = 50; d.p_lp_en = true; d.p_lp_fc = 5.0f; d.p_decim = 4;
+        d.ble_en = true; d.ble_mode = 0; d.ble_pwr = 0; d.data_out = DATA_OUT_ALL;
+      } else if (cfg == 3) {                       // jack microphone to the headphones, 32 kHz, no filters
+        d.fs_khz = 32; d.in_src = IN_SRC_LINE2;
+        d.nc_mode = 1; d.nc_gain = 0.0f;
+        d.audio_decim = 2;
+        d.mode = APP_MODE_STETHOSCOPE;
+      } else if (cfg == 4) {                       // simulated tones and noise, 8 kHz, alias filter off
+        d.fs_khz = 8;  d.aa_en = false; d.in_src = IN_SRC_TONES_NOISE;
+        d.tone_l_hz = 1300.0f; d.tone_l_amp = 16000;
+        d.tone_r_hz = 700.0f;  d.tone_r_amp = 16000;
+        d.noise_amp = 8000;
+        d.audio_decim = 1;
+        d.mode = APP_MODE_STETHOSCOPE;
+      }
+      stopMeasurement();                           // the output is muted while the settings change
+      if (commitSettings(d)) {
+        applyLogLevel(settings.log_level);
+        data_reporting = (cfg != 1);               // the default configuration has the data stream off
+        LOGln("Configuration %d (%s) active, save with Ps", cfg, cfgName[cfg - 1]);
+        printSettings(settings);                   // before BLE restarts: this may be the reply to a BLE command
+        if (ble_on) bleStop();
+        if (settings.ble_en) bleStart();
+        measurement_running = (settings.mode != APP_MODE_OFF);
+        setAppMode(settings.mode);
+      }
       break;
     }
     default:
-      LOGln("Usage: Ps (save), Pl (load), Pd (print saved), Pc (clear saved), Pr (reset to factory defaults)");
+      LOGln("Usage: Ps (save), Pl (load), Pd (print saved), Pc (clear saved), Pr or Pr1 (default configuration), Pr2 Pr3 Pr4 (other configurations)");
       break;
   }
 }
@@ -2792,6 +2875,21 @@ void setup() {
   Wire.begin(MY_I2C_SDA, MY_I2C_SCL);              // SDA, SCL
   Wire.setClock(MY_I2CSPEED);
   Wire.setTimeOut(MY_I2CCLOCKSTRETCH);
+
+  // Does every part on the I2C bus answer? An address-only transfer is acknowledged by the part when it is there. A part
+  // that is missing is reported here, before its driver fails with a less obvious message. The OLED is required (the
+  // firmware stops below without it), the others are optional. The pressure sensor and the codec are only started when
+  // the mode includes them, so without this check a missing one would not be noticed in a mode that does not use it.
+  static const struct { const char *name; uint8_t addr; const char *effect; } i2cParts[4] = {
+    {"OLED display",           OLED_ADDR,         "the firmware stops"},
+    {"Battery gauge MAX17048", 0x36,              "no battery percentage and no low battery shutdown"},
+    {"Pressure sensor MPRLS",  MPR_I2C_ADDRESS,   "no pressure, only the audio runs"},
+    {"Audio codec ES8388",     MY_ES8388ADDR,     "no audio, only the pressure runs"}
+  };
+  for (const auto &part : i2cParts) {
+    Wire.beginTransmission(part.addr);
+    if (Wire.endTransmission() != 0) LOGW("%s not found at I2C address 0x%02X: %s", part.name, part.addr, part.effect);
+  }
 
   if (!initOLED()) {
     while (true) delay(100);

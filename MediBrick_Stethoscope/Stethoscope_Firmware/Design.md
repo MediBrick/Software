@@ -424,7 +424,7 @@ Purpose: the Stethoscope brick is the instrument for BME 330 lab M1 (sampling, a
 
 - Alias filter commands: `AA` on, `Aa` off, default on, applied as in item 2 (simulated input at every rate, real input only when D > 1).
 - `Bq` runs after the decimation.
-- Settings key for `LH/Lh`: `audDec`. Audio output follows `La` by default (`LH`).
+- Settings key for `LH/Lh`: `audDec`. Audio output stays at the full rate by default (`Lh`, changed 2026-12-01: the default was `LH`); `LH` makes it follow `La`.
 - Noise/ENOB is part of the list (item 5). 24 and 32 bit are not planned.
 
 ### Suggested order
@@ -462,7 +462,7 @@ Run after each item is implemented; add the tests of the later items here as the
 5. `Bq` works at `R1` (after the decimation) and with `Tn` noise. Check `audio_proc_us_max` with `Bq4`.
 
 **T-U4. Output decimation LH/Lh (item 4).** `a3`, `Tn0`, `Aa`, `R8`, `Tl200`, data on, `Fl` off.
-1. `La8` with `LH` (default): the data stream has 1000 lines/s and the audio is the same 1 kHz sample and hold: the 200 Hz tone is heard with image tones near 800 and 1200 Hz. `Lh`: the audio returns to a clean 200 Hz tone at 8 kHz, the data stream stays at 1000 lines/s.
+1. `La8` with `LH` (was the default until 2026-12-01): the data stream has 1000 lines/s and the audio is the same 1 kHz sample and hold: the 200 Hz tone is heard with image tones near 800 and 1200 Hz. `Lh`: the audio returns to a clean 200 Hz tone at 8 kHz, the data stream stays at 1000 lines/s.
 2. `La1`: `LH`/`Lh` make no difference. `s` shows the state and "no effect".
 3. Data stream equals the audio: record the stream at `La8` and `LH`; each value is held for 8 output samples (check by recording the headphone output with a scope or a second input).
 4. Changing `La` or `LH`/`Lh` while running does not click (the fade covers only starts and stops; listen) and does not drop blocks. `Ps`, reboot: `LH`/`Lh` restored.
@@ -482,3 +482,68 @@ Pass criteria: the left pitch is 1000 Hz within what the ear or the plot shows (
 ### Not planned
 
 - **24 bit / 32 bit audio.** The ES8388 converts at most 24 bit, so 32 bit is padding. 24 bit would need 32-bit I2S slots on both channels, `int32` buffers, new full-scale and clip logic, 8-digit data lines and a new rounding scale. The expected gain is small because the analog front end limits the effective resolution to about 12 to 15 bits. Revisit only if a lab needs it.
+
+## Pressure Sensor Updates
+
+- [x] Set sampling rate and store in NVS. Update help text. Include recommended range. (`Qr<1-100>`, default 20, recommended 20-50, NVS key `pRate`; implemented 2026-12-01, compiles, not yet tested on hardware)
+- [x] Adjust filter range to match the sampling range. Print warning if filter frequency does not work with current sampling range (low-pass range 0.1 Hz to 0.4 x `Qr`; `Qr` lowers a too high cutoff and warns; `s` warns if a saved cutoff is too high)
+- [x] Make sure i command and s command includes pressure sensor. (`s`: rate, output rate, low-pass with range, warnings; `i`: rate and low-pass cutoff next to the driver statistics)
+
+## Predefined settings
+
+- [x] The markdown Firmware.md file should have table of contents in the beginning. (done 2026-12-01)
+- [x] Add list of commands to send to the device in the Firmware.md file which represent known configurations. (done 2026-12-01: section "Predefined settings"; every block starts with `<` and `Pr` and sets every setting, not yet run on a board)
+  - [x] Default configutation.
+  - [x] Optimal Stethsoscope Configuration with pressure and BLE on including channel substraction and ideal filters for audio. Optimal pressure settings with filters and decimation.
+  - [x] HeadPhones where audio is coming in over a microphone attached to ear plugs and played back to ear plugs. It should run at 32k SPS and have filters off and BLE off and report the microphone channel on USB serial with decimation of 4. In the configuration description in Firmware.md file it should state how to change sampling rate and how to turn on/off aliasing and which sampling rates will allow to hear aliasing. It should state how to change quantization.
+  - [x] Tone generation on headphones with aliasing filter on. It should list ideal tone frequencies with two different tones in left and right channels so that most user can hear them well. Then it should list how to change sampling rate and how to disable filters and allow aliasing to appear in one of the channels while the other remains at initial frequency.
+
+- [x] Lets add Configurations to Pr 1,2,3,4 and make Pr be the same as Pr1. (implemented 2026-12-01, compiles, not tested on hardware: `Pr`/`Pr1` = factory defaults = Default configuration, `Pr2` Stethoscope & BP, `Pr3` Listen to Mic, `Pr4` Tone Sim. They set all settings, BLE, mode and data stream and keep only the log level; `Ps` saves. The pressure zero is not repeated.)
+
+## Setup Updates Dec-1 
+- [x] When system boots and OLED or battery or MPRLs is not found it should report it. (implemented 2026-12-01, compiles, not tested on hardware)
+  - In `setup()`, after the I2C bus starts and before the drivers, an address-only transfer is sent to the OLED (0x3C), the battery gauge MAX17048 (0x36), the MPRLS (0x18) and the audio codec ES8388 (0x10). A part that does not acknowledge gives a warning with its address and what is lost:
+    - `OLED display not found at I2C address 0x3C: the firmware stops` (unchanged behavior: the firmware stops without the OLED).
+    - `Battery gauge MAX17048 not found at I2C address 0x36: no battery percentage and no low battery shutdown`.
+    - `Pressure sensor MPRLS not found at I2C address 0x18: no pressure, only the audio runs`.
+    - `Audio codec ES8388 not found at I2C address 0x10: no audio, only the pressure runs`.
+  - Why the extra check: the MPRLS was only started (and reported) when the mode includes pressure, so in audio-only mode (`m2`, Config Listen to Mic and Config Tone Sim) a missing sensor was not noticed. The codec is only started when the mode includes audio, so in pressure-only mode (`m1`) it was not noticed either. The battery gauge and OLED already logged an error from their drivers; the new warning comes first and names the address.
+  - The codec is also reported when the audio starts if it answers the address check but fails to configure ("ES8388 init failed" and the OLED message "Codec init FAILED").
+  - Test (OPEN): boot with each part (OLED, battery gauge, MPRLS, codec) disconnected in turn (the SDA/SCL pull-ups stay on the board): the matching warning appears once in the log after the 5 s wait, the other parts are not reported, and with the battery gauge or the MPRLS missing the rest of the firmware starts normally.
+
+## Test Procedure
+
+Test procedure for newly built systems inspired by Design.md file.
+
+Short acceptance test for every new board, about 10 minutes. It runs the four configurations (`Pr1` to `Pr4`, see Stethoscope_Firmware.md) and reuses the checks of T1, T4, T5, T9, T10, T14 and T16 above. Not yet run on hardware.
+
+Setup: USB to the computer with a serial terminal, headphones in the headphone jack J3, the pressure cuff connected and open to air, a BLE terminal on a phone or computer (for step 2). Keep the terminal log of every board (the boot messages and the `i` output).
+
+| Step | Do | Pass if |
+|---|---|---|
+| 0 Boot | Power on, wait for the 5 s prompt, read the log, type `i` | No "not found" warning (OLED, battery gauge, MPRLS, ES8388). "Audio subsystem ready" and "Pressure subsystem ready". The OLED shows the mode and the battery percentage. `i` lists the pressure sensor as ready with the zero "measured" |
+| 1 `Pr1` Default | Tap or speak at the two microphones, listen. Squeeze the cuff and let go. `zS` for 10 s, then `z`, then `i` | Sound in both ears. Pressure about 0 mmHg open to air and rising with the squeeze. USB lines are `left,right`, with the pressure as a third number about 20 times per second. `i`: no read/write errors, no dropped lines, input peaks below full scale |
+| 2 `Pr2` Stethoscope & BP | Connect the BLE client to `MediBrickStethoscope`. Tap only the chest piece microphone (right), then only the background microphone (left). Squeeze the cuff. `i` after 10 s | BLE connects and shows data (one number per line, pressure about 12 times per second). A tap on the chest piece microphone shows in the result, the same sound on the background microphone shows with the opposite sign. No dropped lines on USB and on BLE |
+| 3 `Pr3` Listen to Mic | Microphone or earbuds in the jack, speak, `i` after 10 s | Your voice in both ears. USB shows one number per line. `i` shows no dropped lines, and the pressure sensor is not running. (T6, the jack microphone, is still open) |
+| 4 `Pr4` Tone Sim | Listen. Then `R2`, `R1`, `R8`, then `Tl1300,0` and `N1` | Left ear 1300 Hz and right ear 700 Hz with noise. `R2`: both 700 Hz. `R1`: both 300 Hz. After `Tl1300,0` and `N1` the noise is gone and only 700 Hz is left |
+| 5 Save | `Pr2`, `Ps`, `x`, wait for the boot | After the reboot the board runs Config Stethoscope & BP (BLE on, mode both). The data stream is off until `zA` |
+| 6 Leave | `Pr1`, `Ps` | The board is in the default configuration for the user |
+
+Results, one row per board (P = pass, F = fail with the note):
+
+| Board | 0 Boot | 1 Default | 2 Stethoscope & BP | 3 Listen to Mic | 4 Tone Sim | 5 Save | Notes |
+|---|---|---|---|---|---|---|---|
+| 1 | | | | | | | |
+| 2 | | | | | | | |
+| 3 | | | | | | | |
+| 4 | | | | | | | |
+| 5 | | | | | | | |
+| 6 | | | | | | | |
+| 7 | | | | | | | |
+| 8 | | | | | | | |
+| 9 | | | | | | | |
+| 10 | | | | | | | |
+
+If a board fails: copy the log, run `i`, and check the first `i` lines for I2C failures (T12) and the warning at boot for the missing part.
+
+
