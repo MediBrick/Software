@@ -34,11 +34,14 @@ command -v git >/dev/null 2>&1 || { echo "git is required but not installed." >&
 
 # Keep in sync with README.md (duplicates removed).
 # Entries are "url" (folder = repository name), "url|folder" or "url|folder|tag".
-# With a tag the library is pinned to that release (NimBLE-Arduino master is 3.0 with an incompatible API).
+# With a tag the library is pinned: that release or a newer release of the same major version is accepted (it is never
+# replaced by an older one), a clone or an update goes to the tag. This also accepts a copy from the Arduino Library
+# Manager (not a git checkout, possibly under an old folder name, see LEGACY). NimBLE-Arduino master is 3.0 with an
+# incompatible API, so only 2.x is accepted. Raise the tag when the firmware needs a newer release.
 # Libraries developed by Urs Utzinger are installed as UUtzinger_<name>.
 REPOS=(
     "https://github.com/h2zero/NimBLE-Arduino|NimBLE-Arduino|2.5.2"
-    "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial"
+    "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial|2.0.0"
     "https://github.com/uutzinger/Arduino_RingBuffer|UUtzinger_RingBuffer"
     "https://github.com/uutzinger/SavitzkyGolayFilter|UUtzinger_SavitzkyGolayFilter"
     "https://github.com/uutzinger/logger|UUtzinger_logger"
@@ -86,6 +89,11 @@ LEGACY=(
     MAX30001:UUtzinger_MAX30001G
 )
 
+# Version of an installed library (library.properties), empty if there is none.
+lib_version() { sed -n 's/^version=//p' "$1/library.properties" 2>/dev/null | tr -d '\r ' | head -n 1; }
+# True if version $1 is $2 or newer and has the same major version.
+version_ok() { [ -n "$1" ] && [ "${1%%.*}" = "${2%%.*}" ] && [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" = "$2" ]; }
+
 n_new=0; n_ok=0; n_upd=0; n_skip=0; n_fail=0
 
 mkdir -p "$LIBDIR" || { echo "Cannot create $LIBDIR" >&2; exit 1; }
@@ -108,6 +116,18 @@ for entry in "${REPOS[@]}"; do
     [ -n "$name" ] || name="$(basename "$url")"
     dir="$LIBDIR/$name"
     cl=(--depth 1); [ -n "$tag" ] && cl+=(--branch "$tag")
+
+    # Pinned library: already installed at the tag or newer (this folder or an old folder name of the same library)?
+    if [ -n "$tag" ]; then
+        found=""
+        for cand in "$name" $(for pair in "${LEGACY[@]}"; do [ "${pair##*:}" = "$name" ] && echo "${pair%%:*}"; done); do
+            v="$(lib_version "$LIBDIR/$cand")"
+            if version_ok "$v" "$tag"; then found="$cand $v"; break; fi
+        done
+        if [ -n "$found" ]; then
+            echo "[OK]       $name is installed as $found (needs $tag or newer ${tag%%.*}.x)"; n_ok=$((n_ok+1)); continue
+        fi
+    fi
 
     if [ ! -e "$dir" ]; then
         if [ "$CHECK" -eq 1 ]; then

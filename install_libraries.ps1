@@ -67,11 +67,14 @@ $LibDir = Get-ArduinoLibDir
 
 # Keep in sync with README.md (duplicates removed).
 # Entries are "url" (folder = repository name), "url|folder" or "url|folder|tag".
-# With a tag the library is pinned to that release (NimBLE-Arduino master is 3.0 with an incompatible API).
+# With a tag the library is pinned: that release or a newer release of the same major version is accepted (it is never
+# replaced by an older one), a clone or an update goes to the tag. This also accepts a copy from the Arduino Library
+# Manager (not a git checkout, possibly under an old folder name, see $Legacy). NimBLE-Arduino master is 3.0 with an
+# incompatible API, so only 2.x is accepted. Raise the tag when the firmware needs a newer release.
 # Libraries developed by Urs Utzinger are installed as UUtzinger_<name>.
 $Repos = @(
     "https://github.com/h2zero/NimBLE-Arduino|NimBLE-Arduino|2.5.2",
-    "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial",
+    "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial|2.0.0",
     "https://github.com/uutzinger/Arduino_RingBuffer|UUtzinger_RingBuffer",
     "https://github.com/uutzinger/SavitzkyGolayFilter|UUtzinger_SavitzkyGolayFilter",
     "https://github.com/uutzinger/logger|UUtzinger_logger",
@@ -128,6 +131,13 @@ function Invoke-Git {
     if ($out) { return ($out -join "`n").Trim() } else { return "" }
 }
 
+# Version of an installed library (library.properties), $null if there is none.
+function Get-LibVersion($dir) {
+    $m = Select-String -Path (Join-Path $dir "library.properties") -Pattern '^version=(.+)$' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $m) { return $null }
+    try { return [version]($m.Matches[0].Groups[1].Value.Trim()) } catch { return $null }
+}
+
 function Install-Clone($url, $dir, $tag) {
     if ($tag) { Invoke-Git clone --quiet --depth 1 --branch $tag $url $dir | Out-Null }
     else      { Invoke-Git clone --quiet --depth 1 $url $dir | Out-Null }
@@ -155,6 +165,20 @@ foreach ($entry in $Repos) {
     $name = if ($f.Count -gt 1) { $f[1] } else { $url.TrimEnd('/').Split('/')[-1] }
     $tag  = if ($f.Count -gt 2) { $f[2] } else { "" }
     $dir  = Join-Path $LibDir $name
+
+    # Pinned library: already installed at the tag or newer (this folder or an old folder name of the same library)?
+    if ($tag) {
+        $found = $null
+        $aliases = @($name) + @($Legacy | Where-Object { $_.Split(':')[1] -eq $name } | ForEach-Object { $_.Split(':')[0] })
+        foreach ($cand in $aliases) {
+            $v = Get-LibVersion (Join-Path $LibDir $cand)
+            if ($v -and $v.Major -eq ([version]$tag).Major -and $v -ge [version]$tag) { $found = "$cand $v"; break }
+        }
+        if ($found) {
+            Write-Host "[OK]       $name is installed as $found (needs $tag or newer $(([version]$tag).Major).x)"; $ok++
+            continue
+        }
+    }
 
     if (-not (Test-Path $dir)) {
         if ($Check) { Write-Host "[MISSING]  $name"; $new++; continue }
