@@ -92,19 +92,18 @@ You can find the libraries original repository listed below. Items listed in bol
     - [↗Git 📂 AudioTools (test sketches)](https://github.com/pschatzmann/arduino-audio-tools)
 - Activity v1
     - [↗Git 📂 IMU ICM 20948](https://github.com/sparkfun/SparkFun_ICM-20948_ArduinoLibrary)
-    - [↗Git 📂 Barometric Pressure BMP581](https://github.com/sparkfun/SparkFun_BMP581_Arduino_Library)
+    - [↗Git 📂 Barometric Pressure BMP581](https://github.com/uutzinger/Arduino_BMP581)
 - Activity v2
-    - IMU Fusion, build Arduino version based on https://github.com/xioTechnologies/Fusion
-    - [↗Git 📂 IMU Bosch Sensortec BMI323](https://github.com/7semi-solutions/7Semi-BMI323)
-    - [↗Git 📂 Magnetometer Bosch Sensortec BMM350](https://github.com/CancianMatteo/BMM350-Magnetometer)
-    - [↗Git 📂 Barometric Pressure BMP581](https://github.com/sparkfun/SparkFun_BMP581_Arduino_Library)
-    - [↗Git 📂 GNSS u-blox MAX-M10S-00B](https://github.com/sparkfun/SparkFun_u-blox_MAX-M10S)
-    - [↗Git 📂 GNSS RTK u-blox ZED-F9P-05B](https://github.com/sparkfun/SparkFun_u-blox_GNSS_Arduino_Library)
+    - [↗Git 📂 IMU Fusion](https://github.com/uutzinger/UUtzinger_Fusion)
+    - [↗Git 📂 IMU Bosch Sensortec BMI323](https://github.com/uutzinger/UUtzinger_BMI323)
+    - [↗Git 📂 Magnetometer Bosch Sensortec BMM350](https://github.com/uutzinger/UUtzinger_BMM350)
+    - [↗Git 📂 Barometric Pressure BMP581](https://github.com/uutzinger/Arduino_BMP581)
+    - [↗Git 📂 SparkFun u-blox GNSS v3 for MAX-M10S and ZED-F9P](https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3)
 - Temperature
     - [↗Git 📂 AudioTools](https://github.com/pschatzmann/arduino-audio-tools)
 - Environment
     - [↗Git 📂 Neopixel](https://github.com/adafruit/Adafruit_NeoPixel)
-    - [↗Git 📂 Barometric Pressure BMP581](https://github.com/sparkfun/SparkFun_BMP581_Arduino_Library)
+    - [↗Git 📂 Barometric Pressure BMP581](https://github.com/uutzinger/Arduino_BMP581)
     - [↗Git 📂 Sensirion Core](https://github.com/Sensirion/arduino-core/)
     - [↗Git 📂 Particulate Matter SEN50](https://github.com/Sensirion/arduino-i2c-sen5x)
     - [↗Git 📂 CO2 SCD40 ](https://github.com/Sensirion/arduino-i2c-scd4x)

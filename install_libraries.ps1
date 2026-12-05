@@ -91,11 +91,13 @@ $Repos = @(
     "https://github.com/pschatzmann/arduino-audio-driver",
     "https://github.com/uutzinger/Arduino_MPR|UUtzinger_MPR",
     "https://github.com/sparkfun/SparkFun_ICM-20948_ArduinoLibrary",
-    "https://github.com/sparkfun/SparkFun_BMP581_Arduino_Library",
-    "https://github.com/7semi-solutions/7Semi-BMI323",
-    "https://github.com/CancianMatteo/BMM350-Magnetometer",
+    "https://github.com/uutzinger/Arduino_BMP581|SparkFun_BMP581_Arduino_Library",
+    "https://github.com/uutzinger/UUtzinger_BMI323",
+    "https://github.com/uutzinger/UUtzinger_BMM350",
+    "https://github.com/uutzinger/UUtzinger_Fusion",
     "https://github.com/sparkfun/SparkFun_u-blox_MAX-M10S",
     "https://github.com/sparkfun/SparkFun_u-blox_GNSS_Arduino_Library",
+    "https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3",
     "https://github.com/adafruit/Adafruit_NeoPixel",
     "https://github.com/Sensirion/arduino-core",
     "https://github.com/Sensirion/arduino-i2c-sen5x",
@@ -198,6 +200,48 @@ foreach ($entry in $Repos) {
             $skip++
         }
         continue
+    }
+
+    # The BMP581 fork exports the same Arduino header. Switch the installed checkout in place.
+    if ($name -eq "SparkFun_BMP581_Arduino_Library") {
+        $bmpOrigin = (Invoke-Git -C $dir config --get remote.origin.url) -replace '\.git$', ''
+        if ($bmpOrigin -match '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)sparkfun/SparkFun_BMP581_Arduino_Library$') {
+            $changes = Invoke-Git -C $dir status --porcelain
+            if (-not $script:GitOk -or $changes -or (Invoke-Git -C $dir branch --show-current) -cne 'main') {
+                Write-Host "[SKIP]     $name needs a clean main branch to switch to the MediBrick fork"
+                $skip++
+                continue
+            }
+            if ($Check) {
+                Write-Host "[OUTDATED] $name still uses SparkFun as origin. Run the installer to switch to the MediBrick fork."
+                $upd++
+                continue
+            }
+            Invoke-Git -C $dir fetch --quiet $url refs/heads/main | Out-Null
+            $forkRev = if ($script:GitOk) { Invoke-Git -C $dir rev-parse --verify 'FETCH_HEAD^{commit}' }
+            if (-not $forkRev) {
+                Write-Host "[FAIL]     $name could not fetch the MediBrick fork"
+                $fail++
+                continue
+            }
+            Invoke-Git -C $dir merge-base --is-ancestor HEAD $forkRev | Out-Null
+            if (-not $script:GitOk) {
+                Write-Host "[SKIP]     $name cannot fast-forward to the MediBrick fork"
+                $skip++
+                continue
+            }
+            Write-Host "[UPDATE]   $name -> MediBrick fork"
+            Invoke-Git -C $dir merge --quiet --ff-only $forkRev | Out-Null
+            if ($script:GitOk) { Invoke-Git -C $dir update-ref refs/remotes/origin/main $forkRev | Out-Null }
+            if ($script:GitOk) { Invoke-Git -C $dir remote set-url origin $url | Out-Null }
+            if ($script:GitOk) { $upd++ } else { Write-Host "[FAIL]     $name could not switch to the MediBrick fork"; $fail++ }
+            continue
+        }
+        if ($bmpOrigin -ne $url -and $bmpOrigin -notmatch '^(git@github\.com:|ssh://git@github\.com/)uutzinger/Arduino_BMP581$') {
+            Write-Host "[SKIP]     $name has a different origin. Expected $url"
+            $skip++
+            continue
+        }
     }
 
     # Pinned library: must be at the tag's commit, whatever branch or release it was cloned from.

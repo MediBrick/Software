@@ -58,11 +58,13 @@ REPOS=(
     https://github.com/pschatzmann/arduino-audio-driver
     "https://github.com/uutzinger/Arduino_MPR|UUtzinger_MPR"
     https://github.com/sparkfun/SparkFun_ICM-20948_ArduinoLibrary
-    https://github.com/sparkfun/SparkFun_BMP581_Arduino_Library
-    https://github.com/7semi-solutions/7Semi-BMI323
-    https://github.com/CancianMatteo/BMM350-Magnetometer
+    "https://github.com/uutzinger/Arduino_BMP581|SparkFun_BMP581_Arduino_Library"
+    https://github.com/uutzinger/UUtzinger_BMI323
+    https://github.com/uutzinger/UUtzinger_BMM350
+    https://github.com/uutzinger/UUtzinger_Fusion
     https://github.com/sparkfun/SparkFun_u-blox_MAX-M10S
     https://github.com/sparkfun/SparkFun_u-blox_GNSS_Arduino_Library
+    https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3
     https://github.com/adafruit/Adafruit_NeoPixel
     https://github.com/Sensirion/arduino-core
     https://github.com/Sensirion/arduino-i2c-sen5x
@@ -149,6 +151,45 @@ for entry in "${REPOS[@]}"; do
             n_skip=$((n_skip+1))
         fi
         continue
+    fi
+
+    # The BMP581 fork exports the same Arduino header. Switch the installed checkout in place.
+    if [ "$name" = "SparkFun_BMP581_Arduino_Library" ]; then
+        bmp_origin="$(git -C "$dir" config --get remote.origin.url 2>/dev/null)"
+        case "${bmp_origin%.git}" in
+            https://github.com/sparkfun/SparkFun_BMP581_Arduino_Library|git@github.com:sparkfun/SparkFun_BMP581_Arduino_Library|ssh://git@github.com/sparkfun/SparkFun_BMP581_Arduino_Library)
+                if ! changes="$(git -C "$dir" status --porcelain)" || [ -n "$changes" ] || [ "$(git -C "$dir" branch --show-current)" != main ]; then
+                    echo "[SKIP]     $name needs a clean main branch to switch to the MediBrick fork"
+                    n_skip=$((n_skip+1)); continue
+                fi
+                if [ "$CHECK" -eq 1 ]; then
+                    echo "[OUTDATED] $name still uses SparkFun as origin. Run the installer to switch to the MediBrick fork."
+                    n_upd=$((n_upd+1)); continue
+                fi
+                if ! timeout "$FETCH_TIMEOUT" git -C "$dir" fetch --quiet "$url" refs/heads/main ||
+                   ! fork_rev="$(git -C "$dir" rev-parse --verify 'FETCH_HEAD^{commit}')"; then
+                    echo "[FAIL]     $name could not fetch the MediBrick fork"
+                    n_fail=$((n_fail+1)); continue
+                fi
+                if ! git -C "$dir" merge-base --is-ancestor HEAD "$fork_rev"; then
+                    echo "[SKIP]     $name cannot fast-forward to the MediBrick fork"
+                    n_skip=$((n_skip+1)); continue
+                fi
+                echo "[UPDATE]   $name -> MediBrick fork"
+                if git -C "$dir" merge --quiet --ff-only "$fork_rev" &&
+                   git -C "$dir" update-ref refs/remotes/origin/main "$fork_rev" &&
+                   git -C "$dir" remote set-url origin "$url"; then
+                    n_upd=$((n_upd+1))
+                else
+                    echo "[FAIL]     $name could not switch to the MediBrick fork"
+                    n_fail=$((n_fail+1))
+                fi
+                continue
+                ;;
+            "$url"|git@github.com:uutzinger/Arduino_BMP581|ssh://git@github.com/uutzinger/Arduino_BMP581) ;;
+            *) echo "[SKIP]     $name has a different origin. Expected $url"
+               n_skip=$((n_skip+1)); continue ;;
+        esac
     fi
 
     # Pinned library: must be at the tag's commit, whatever branch or release it was cloned from.

@@ -1,0 +1,241 @@
+#include <SparkFun_u-blox_GNSS_v3.h>
+#include "../ActivityBrickV2Board.h"
+
+// UART setup follows SparkFun GNSS v3's Example2_PositionVelocityTime_Serial.
+// Use USB Serial at 115200. Send 'p' to toggle the Brick's GNSS supply.
+// Enable optional PPS monitoring in ActivityBrickV2Board.h if TP4 is wired.
+constexpr unsigned long kRetryMs = 1000;
+constexpr unsigned long kPvtTimeoutMs = 3000;
+constexpr uint16_t kCommandWaitMs = 500;
+
+using namespace ActivityBrickV2::Gnss;
+using namespace ActivityBrickV2::Gnss::MaxM10s;
+static_assert(kReceiver == Receiver::MaxM10s, "Select MAX-M10S in ActivityBrickV2Board.h for this sketch");
+
+enum class ReceiverState { Off, Settling, Probing, Streaming };
+ReceiverState receiverState = ReceiverState::Off;
+SFE_UBLOX_GNSS_SERIAL gnss;
+unsigned long poweredAtMs = 0;
+unsigned long lastProbeMs = 0;
+unsigned long lastPvtMs = 0;
+unsigned long lastQuietReportMs = 0;
+bool receivedPvt = false;
+
+portMUX_TYPE ppsLock = portMUX_INITIALIZER_UNLOCKED;
+volatile unsigned long ppsEdges = 0;
+volatile unsigned long lastPpsUs = 0;
+volatile unsigned long ppsPeriodUs = 0;
+
+void ARDUINO_ISR_ATTR onPps()
+{
+    const unsigned long nowUs = micros();
+    portENTER_CRITICAL_ISR(&ppsLock);
+    if (ppsEdges > 0)
+    {
+        ppsPeriodUs = nowUs - lastPpsUs;
+    }
+    ++ppsEdges;
+    lastPpsUs = nowUs;
+    portEXIT_CRITICAL_ISR(&ppsLock);
+}
+
+void printPps()
+{
+    if (!kMonitorPps)
+    {
+        return;
+    }
+    portENTER_CRITICAL(&ppsLock);
+    const unsigned long edges = ppsEdges;
+    const unsigned long periodUs = ppsPeriodUs;
+    const unsigned long edgeTimeUs = lastPpsUs;
+    portEXIT_CRITICAL(&ppsLock);
+    if (edges == 0 || micros() - edgeTimeUs > 2500000UL)
+    {
+        Serial.print(" PPS waiting");
+    }
+    else
+    {
+        Serial.printf(" PPS edges=%lu period=%lu us", edges, periodUs);
+    }
+}
+
+void onPvt(UBX_NAV_PVT_data_t* data)
+{
+    if (receiverState != ReceiverState::Streaming)
+    {
+        return;
+    }
+    const unsigned long nowMs = millis();
+    const bool validFix = data->flags.bits.gnssFixOK &&
+                          data->fixType >= 2 && data->fixType <= 4 &&
+                          !data->flags3.bits.invalidLlh;
+
+    Serial.printf("%s fix_type=%u satellites_used=%u",
+                  validFix ? "Position fix" : "Receiver responding, no position fix",
+                  data->fixType, data->numSV);
+    if (data->valid.bits.validDate && data->valid.bits.validTime)
+    {
+        Serial.printf(" UTC=%04u-%02u-%02uT%02u:%02u:%02uZ",
+                      data->year, data->month, data->day, data->hour, data->min, data->sec);
+    }
+    if (validFix)
+    {
+        Serial.printf(" lat=%.7f lon=%.7f hMSL=%.2f m hAcc=%.2f m",
+                      data->lat / 1e7, data->lon / 1e7, data->hMSL / 1000.0, data->hAcc / 1000.0);
+    }
+    if (receivedPvt && nowMs != lastPvtMs)
+    {
+        Serial.printf(" update=%.2f Hz", 1000.0 / (nowMs - lastPvtMs));
+    }
+    printPps();
+    Serial.println();
+    receivedPvt = true;
+    lastPvtMs = nowMs;
+}
+
+void releaseUartPins()
+{
+    pinMode(kUartRx, INPUT);
+    pinMode(kUartTx, INPUT);
+}
+
+void enableReceiver()
+{
+    releaseUartPins();
+    if (kMonitorPps)
+    {
+        portENTER_CRITICAL(&ppsLock);
+        ppsEdges = 0;
+        ppsPeriodUs = 0;
+        portEXIT_CRITICAL(&ppsLock);
+        attachInterrupt(digitalPinToInterrupt(kPps), onPps, RISING);
+    }
+    digitalWrite(kPowerEnable, HIGH);
+    poweredAtMs = millis();
+    receiverState = ReceiverState::Settling;
+    Serial.println("GNSS power on. Waiting for the receiver.");
+}
+
+void disableReceiver()
+{
+    if (receiverState == ReceiverState::Streaming)
+    {
+        // Request brief software backup before cutting the switched supply.
+        // A true result from SparkFun means it saw no NACK.
+        if (!gnss.powerOffWithInterrupt(1000, VAL_RXM_PMREQ_WAKEUPSOURCE_UARTRX, true, kCommandWaitMs))
+        {
+            Serial.println("Receiver rejected the backup request. Switching off GNSS power.");
+        }
+    }
+    if (receiverState != ReceiverState::Settling)
+    {
+        Serial1.flush();
+        Serial1.end();
+    }
+    releaseUartPins();
+    if (kMonitorPps)
+    {
+        detachInterrupt(digitalPinToInterrupt(kPps));
+    }
+    digitalWrite(kPowerEnable, LOW);
+    receiverState = ReceiverState::Off;
+    Serial.println("GNSS power off. Send p to restart.");
+}
+
+void probeReceiver()
+{
+    if (!gnss.begin(Serial1, kCommandWaitMs))
+    {
+        Serial.printf("No receiver response at %lu baud. Check BAT, GNSS_EN, and UART wiring.\n",
+                      static_cast<unsigned long>(kUartBaud));
+        return;
+    }
+    if (!gnss.setUART1Output(COM_TYPE_UBX, VAL_LAYER_RAM, kCommandWaitMs) ||
+        !gnss.setNavigationFrequency(kNavigationHz, VAL_LAYER_RAM, kCommandWaitMs) ||
+        !gnss.setVal16(UBLOX_CFG_RATE_NAV, 1, VAL_LAYER_RAM, kCommandWaitMs) ||
+        !gnss.setAutoPVTcallbackPtr(onPvt, VAL_LAYER_RAM, kCommandWaitMs))
+    {
+        Serial.println("Receiver responds, but UBX configuration failed. Retrying.");
+        return;
+    }
+
+    if (gnss.getModuleInfo(kCommandWaitMs))
+    {
+        Serial.printf("Receiver %s firmware %s %u.%02u\n", gnss.getModuleName(),
+                      gnss.getFirmwareType(), gnss.getFirmwareVersionHigh(),
+                      gnss.getFirmwareVersionLow());
+    }
+    else
+    {
+        Serial.println("Receiver responds. Firmware version query failed.");
+    }
+
+    gnss.checkCallbacks();
+    receivedPvt = false;
+    lastPvtMs = lastQuietReportMs = millis();
+    receiverState = ReceiverState::Streaming;
+    Serial.printf("UBX NAV-PVT enabled at %u Hz in receiver RAM.\n", kNavigationHz);
+}
+
+void setup()
+{
+    pinMode(kPowerEnable, OUTPUT);
+    digitalWrite(kPowerEnable, LOW);
+    releaseUartPins();
+    pinMode(kExternalInterrupt, INPUT);
+    pinMode(kReceiverReset, INPUT);
+    pinMode(kPps, INPUT);
+
+    Serial.begin(115200);
+    const unsigned long startMs = millis();
+    while (!Serial && millis() - startMs < 2000)
+    {
+        delay(1);
+    }
+    Serial.println("Activity Brick v2 MAX-M10S test. Send p to toggle GNSS power.");
+    enableReceiver();
+}
+
+void loop()
+{
+    if (Serial.read() == 'p')
+    {
+        if (receiverState == ReceiverState::Off)
+        {
+            enableReceiver();
+        }
+        else
+        {
+            disableReceiver();
+        }
+    }
+
+    const unsigned long nowMs = millis();
+    if (receiverState == ReceiverState::Settling && nowMs - poweredAtMs >= kPowerSettleMs)
+    {
+        Serial1.begin(kUartBaud, SERIAL_8N1, kUartRx, kUartTx);
+        receiverState = ReceiverState::Probing;
+        lastProbeMs = nowMs - kRetryMs;
+    }
+    if (receiverState == ReceiverState::Probing && nowMs - lastProbeMs >= kRetryMs)
+    {
+        lastProbeMs = nowMs;
+        probeReceiver();
+    }
+    if (receiverState == ReceiverState::Streaming)
+    {
+        gnss.checkUblox();
+        gnss.checkCallbacks();
+        const unsigned long checkedAtMs = millis();
+        if (checkedAtMs - lastPvtMs >= kPvtTimeoutMs &&
+            checkedAtMs - lastQuietReportMs >= kPvtTimeoutMs)
+        {
+            Serial.print("NAV-PVT timeout. No fresh navigation data.");
+            printPps();
+            Serial.println();
+            lastQuietReportMs = checkedAtMs;
+        }
+    }
+    delay(1);
+}
