@@ -26,13 +26,15 @@ Proposed wiring from Activity Brick J1 to the standard Adafruit Feather ESP32-S3
 | 16 | RTK | ZED RTK status output | A2 (GPIO16) | Open |
 | 17 | 3V3 | 3.3 V supply for the sensor circuitry | 3V | **Connect** |
 | 18 | BAT | Battery supply for GNSS power management | BAT | **Connect** |
-| — | Power button | ESP32-S3 deep-sleep control and wake | D12 (GPIO12) | **Connect** a momentary button to GND |
+| — | Power button | Screen select, deep-sleep control, and wake | D12 (GPIO12) | **Connect** a momentary button to GND |
+| — | Optional SSD1306 OLED | 128×32 status and battery display at I²C address `0x3C` | SDA, SCL, 3V and GND | Optional |
 | — | PPS | GNSS time pulse from TP4 on MAX-M10S or TP7 on ZED | SCK (GPIO36), input | Optional test-pad wire if SPI is unused |
 
 - Use BMI323 INT1 for the first build. If FIFO is added later, INT1 can serve as the watermark interrupt. Wire INT2 to A3 if convenient and enable it when firmware needs a separate interrupt line.
 - ZED fits on the same Feather. Use UART1 on the Feather TX/RX header and reserve A0/A1 for UART2 and A2 for RTK status. J1 pin 14 comes from the receiver's TX2, and pin 15 goes to its RX2. Wire pin 15 for corrections into ZED and pin 14 if the host also needs UART2 return data. [ESP32-S3 UART routing](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/peripherals/uart.html)
 - J1 EN uses D10 to control GNSS power. Keep the GNSS reset GPIO high-impedance except when pulling reset low. Before switching receiver power off, set the connected GNSS signal pins to high impedance with pulls disabled. Enable SAFEBOOT only for service assemblies with the recovery link populated.
-- Reserve Feather D12 for active-low RTC wake. When the button requests sleep, wait for release before entering deep sleep so the held button does not immediately wake the host. [ESP32-S3 deep-sleep wake sources](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/system/sleep_modes.html)
+- Reserve Feather D12 for active-low RTC wake. Hold for two seconds and release to enter sleep. Hold D10 low through deep sleep and keep the main GNSS rail off after wake until explicitly requested. U3 supplies `V_BACKUP` independently of D10. [ESP32-S3 deep-sleep wake sources](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/system/sleep_modes.html)
+- Use the Feather's onboard MAX17048 at `0x36` to read battery voltage and charge. The optional display shares the sensor bus. Use only its power and I²C connections so the display's own buttons do not occupy sensor or wake pins. [Feather battery monitor](https://learn.adafruit.com/adafruit-esp32-s3-feather/battery-monitor-max17048) · [128×32 OLED interface](https://learn.adafruit.com/adafruit-oled-featherwing/pinouts)
 
 ## First bring-up settings
 
@@ -40,7 +42,7 @@ Start the shared sensor I²C bus at **100 kHz**. Bring up one device at a time b
 
 | Device | Initial rate and settings | Datasheet maximum | First-build interrupt |
 |---|---|---|---|
-| BMI323 | 100 Hz accel and gyro, normal mode, ±4 g and ±500 °/s, FIFO off | 6.4 kHz each for accel and gyro (100kHz-i2c < 650Hz, 400kHz-i2c < 2,600Hz) | INT1 → D5. Map gyro data-ready only. Read all six axes in one burst after both sensors report fresh data. Keep INT2 disabled. |
+| BMI323 | 100 Hz accel and gyro, low-power mode, 4× averaging on both channels, ±4 g and ±500 °/s, FIFO off | 400 Hz in low-power mode, 6.4 kHz each for accel and gyro in normal or high-performance mode (100kHz-i2c < 650Hz, 400kHz-i2c < 2,600Hz) | INT1 → D5. Map gyro data-ready only. Read all six axes in one burst after both sensors report fresh data. Keep INT2 disabled. |
 | BMM350 | 25 Hz, normal mode, 4× averaging | 400 Hz in normal mode at 1× averaging, 100 Hz at the planned 4× | INT → D6. Latched data-ready. |
 | BMP581 | 25 Hz, normal mode, 8× pressure and 1× temperature oversampling, IIR bypass, FIFO off. Verify effective oversampling. | 480 Hz in continuous mode, 240 Hz in normal mode at 1× pressure and temperature, 140 Hz in normal mode at the planned 8×/1× | INT → D9. Data-ready only. |
 | MAX-M10S | 1 Hz navigation updates over UART1 | 25 Hz single-constellation in high-performance mode. With default GPS + Galileo + BeiDou B1I, 3 Hz in default mode or 12 Hz in high-performance mode. | No GNSS interrupt needed. PPS on SCK is optional for timing checks. |
@@ -102,7 +104,7 @@ Interrupt-driven test sketches may also use `UUtzinger_RingBuffer` to buffer sam
 
 ## GNSS receiver variants
 
-**Integration.** Use SparkFun u-blox GNSS v3 for both assembly options. Use the populated host UART and the board's `GNSS_EN` power sequence. Select the receiver in the board configuration and track fix validity and age. Follow the hardware design's shutdown sequence, including placing host interface pins in high impedance before cutting receiver power. [SparkFun u-blox GNSS v3](https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3)
+**Integration.** Use SparkFun u-blox GNSS v3 for both assembly options. Use the populated host UART and the board's `GNSS_EN` power sequence. Activity firmware starts with GNSS power off and enables it only on explicit request. Select the receiver in the board configuration and track fix validity and age. Follow the hardware design's shutdown sequence, including placing host interface pins in high impedance before cutting receiver power. [SparkFun u-blox GNSS v3](https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3)
 
 ### MAX-M10S
 
@@ -123,4 +125,5 @@ Interrupt-driven test sketches may also use `UUtzinger_RingBuffer` to buffer sam
 - Use x-io Fusion for AHRS and gyro bias estimation. Apply calibration in each sensor's native frame, then rotate BMI323 acceleration and gyro with a shared mount map and BMM350 magnetic field with its own mount map. Keep the maps in the board configuration and verify their signs on the assembled brick. Body axes are X forward, Y right, Z down. In Earth NED, gravity points along +Z. Pass accelerometer specific force in g (about −1 g on body Z when level and still), gyro in °/s, and magnetic field in µT. Use IMU acquisition timestamps and expire magnetic readings after 80 ms by default. Report body-to-NED orientation. [x-io Fusion](https://github.com/xioTechnologies/Fusion/tree/1c688c3e924e22b3173c4475b334a9f2cf48f551)
 - Port pyIMU Motion's gravity removal, stationary bias and zero-velocity handling, drift estimation, trapezoidal integration, and circular heading average. Output acceleration, velocity, and relative position in SI units. Rotate body acceleration into NED using the corrected pyIMU 1.0.5 transform. Firmware supplies the motion flag. [pyIMU Motion](https://github.com/uutzinger/pyIMU/blob/6e6b0da4ae2d96ade6a909fe6122cf6881445412/pyIMU/motion.py) · [1.0.5 regression](https://github.com/uutzinger/pyIMU/blob/6e6b0da4ae2d96ade6a909fe6122cf6881445412/tests/test_fusion.py)
 - Verify known poses, the tilted-pose global acceleration regression, integration and zero velocity at rest, timestamp gaps, and stale or disturbed magnetic data. Use the synthetic Arduino example to measure update time on Feather, then repeat orientation and disturbance checks with the assembled sensors.
+- Run the [Activity v2 Fusion test](MediBrick_Activity_Fusion_Test/MediBrick_Activity_Fusion_Test.ino) with the BMI323 and BMM350 interrupt lines connected. Check Euler angle signs on known turns, near-zero gravity-compensated acceleration at rest, and magnetic feedback during a disturbance and recovery. Check the measured sensor rates, dropped events, and optional relative motion output.
 - Bring up timestamped sensor and fusion output over USB before adding GNSS and BLE. Follow the [Stethoscope firmware](../../MediBrick_Stethoscope/Stethoscope_Firmware/Stethoscope_Firmware.ino) for command and transport conventions. Define rates and telemetry format during integration review. Confirm the three sensors can run with GNSS absent, acquiring, or receiving corrections without stalling acquisition.

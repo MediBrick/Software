@@ -1,9 +1,12 @@
+// Activity v2 BMP581 bench test for Feather ESP32-S3. Use USB Serial at 115200.
+// Send i to acquire from the pulsed data-ready interrupt on D9 or p to poll.
+// The first successful sample establishes the pressure baseline. A once-per-second
+// report shows pressure, change from baseline, die temperature, and sample timing.
+
 #include <Wire.h>
 #include <SparkFun_BMP581_Arduino_Library.h>
 #include "../ActivityBrickV2Board.h"
 
-// Activity Brick v2 on Feather ESP32-S3. Open USB Serial at 115200.
-// Send 'p' to poll for fresh data or 'i' to acquire on the data-ready interrupt.
 namespace Board = ActivityBrickV2;
 using namespace Board::Bmp581;
 constexpr unsigned long kPollIntervalMs = 5;
@@ -35,6 +38,7 @@ bmp5_sensor_data sample{};
 unsigned long sampleTimeUs = 0;
 float baselinePressurePa = 0;
 
+// Records the host timestamp and count for a BMP581 data-ready pulse.
 void ARDUINO_ISR_ATTR onDataReady()
 {
     const unsigned long nowUs = micros();
@@ -44,6 +48,7 @@ void ARDUINO_ISR_ATTR onDataReady()
     portEXIT_CRITICAL_ISR(&interruptLock);
 }
 
+// Copies the ISR count and timestamp together without accessing I2C.
 InterruptSnapshot snapshotInterrupt()
 {
     portENTER_CRITICAL(&interruptLock);
@@ -52,6 +57,7 @@ InterruptSnapshot snapshotInterrupt()
     return snapshot;
 }
 
+// Returns whether a setup operation succeeded and prints its error code on failure.
 bool checkSetup(const char* operation, int8_t status)
 {
     if (status == BMP5_OK)
@@ -62,9 +68,11 @@ bool checkSetup(const char* operation, int8_t status)
     return false;
 }
 
+// Checks the board's expected chip ID. Applies oversampling, ODR, and
+// interrupt settings in standby, then checks the effective settings in normal mode.
 bool initializeBarometer()
 {
-    // The fork's beginI2C() performs a reset but does not validate chip ID.
+    // Log and check the board's expected chip ID before the driver resets the device.
     Wire.beginTransmission(kAddress);
     Wire.write(BMP5_REG_CHIP_ID);
     if (Wire.endTransmission(false) != 0 || Wire.requestFrom(kAddress, size_t{1}) != 1)
@@ -131,6 +139,8 @@ bool initializeBarometer()
     return true;
 }
 
+// Checks the sensor's data-ready status before reading pressure and temperature.
+// Uses the edge time in interrupt mode and host read time in polling mode.
 void readWhenReady(unsigned long edgeTimeUs)
 {
     uint8_t status = 0;
@@ -155,11 +165,14 @@ void readWhenReady(unsigned long edgeTimeUs)
     sampleTimeUs = timeUs;
     if (sampleCount == 0)
     {
+        // Use the first successful pressure reading as the reference for delta.
         baselinePressurePa = sample.pressure;
     }
     ++sampleCount;
 }
 
+// Switches between polling and interrupts by attaching or detaching the GPIO handler.
+// The sensor continues to generate data-ready status in both modes.
 void handleModeCommand()
 {
     const int command = Serial.read();
@@ -178,6 +191,8 @@ void handleModeCommand()
     }
 }
 
+// Reports the measured rate and cumulative interrupt and error counts.
+// Includes pressure, change from baseline, and die temperature if a fresh sample arrived.
 void printReport(unsigned long nowMs)
 {
     const unsigned long elapsedMs = nowMs - lastReportMs;
@@ -205,6 +220,7 @@ void printReport(unsigned long nowMs)
     lastReportedSamples = sampleCount;
 }
 
+// Starts USB Serial and the shared I2C bus, then configures the barometer.
 void setup()
 {
     Serial.begin(115200);
@@ -224,6 +240,8 @@ void setup()
     lastReportMs = millis();
 }
 
+// Handles mode commands, reads after a new edge or at the polling interval,
+// and reports the latest measurements once per second.
 void loop()
 {
     if (!sensorReady)
@@ -236,11 +254,12 @@ void loop()
     const unsigned long nowMs = millis();
     if (useInterrupt)
     {
+        // Copy the interrupt record first. I2C starts only when the edge count changes.
         const InterruptSnapshot snapshot = snapshotInterrupt();
         const unsigned long pending = snapshot.count - servicedInterrupts;
         if (pending > 0)
         {
-            // The data registers hold only the latest measurement.
+            // The registers hold the latest measurement. Older edges count as missed.
             missedInterrupts += pending - 1;
             servicedInterrupts = snapshot.count;
             readWhenReady(snapshot.timeUs);

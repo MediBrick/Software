@@ -1,7 +1,11 @@
+// Activity v2 BMI323 bench test for Feather ESP32-S3. Use USB Serial at 115200.
+// The sketch starts in polling mode. Send i for gyro data-ready on D5,
+// p to return to polling, or r to reset and reapply the board profile.
+// Reads fresh accel/gyro pairs on the shared I2C bus and prints every fourth pair.
+
 #include <UUtzinger_BMI323.h>
 #include "../ActivityBrickV2Board.h"
 
-// USB Serial at 115200. Commands: p polling, i interrupt, r reset.
 namespace Board = ActivityBrickV2;
 using namespace Board::Bmi323;
 
@@ -34,6 +38,7 @@ unsigned long sampleCount = 0;
 unsigned long readErrors = 0;
 int8_t lastReadError = BMI3_OK;
 
+// Records the host timestamp and count for a gyro data-ready edge on INT1.
 void ARDUINO_ISR_ATTR onGyroReady()
 {
     const unsigned long nowUs = micros();
@@ -43,6 +48,7 @@ void ARDUINO_ISR_ATTR onGyroReady()
     portEXIT_CRITICAL_ISR(&interruptLock);
 }
 
+// Copies the ISR count and timestamp together. This only reads RAM.
 InterruptSnapshot snapshotInterrupt()
 {
     portENTER_CRITICAL(&interruptLock);
@@ -51,6 +57,7 @@ InterruptSnapshot snapshotInterrupt()
     return snapshot;
 }
 
+// Returns whether a setup operation succeeded and prints its error code on failure.
 bool checkSetup(const char* operation, int8_t status)
 {
     if (status == BMI3_OK)
@@ -61,11 +68,20 @@ bool checkSetup(const char* operation, int8_t status)
     return false;
 }
 
+// Starts or resets the sensor, applies the shared sampling profile,
+// and checks the configuration readback before acquiring samples.
 bool initializeSensor(bool reset)
 {
+    auto expected = UUtzinger_BMI323::defaultSampling();
+    expected.accel.odr = expected.gyro.odr = kOdrSetting;
+    expected.accel.range = kAccelRangeSetting;
+    expected.gyro.range = kGyroRangeSetting;
+    expected.accel.acc_mode = expected.gyro.gyr_mode = kModeSetting;
+    expected.accel.avg_num = expected.gyro.avg_num = kAveragingSetting;
+
     const int8_t status = reset ? imu.reset() : imu.begin(Wire, kAddress);
     if (!checkSetup(reset ? "Reset BMI323" : "Initialize BMI323", status) ||
-        !checkSetup("Configure sampling", imu.setSampling(kOdrSetting, kAccelRangeSetting, kGyroRangeSetting)) ||
+        !checkSetup("Configure sampling", imu.setSampling(expected)) ||
         !checkSetup("Configure INT1", imu.setDataReadyOutput(useInterrupt)))
     {
         return false;
@@ -76,20 +92,22 @@ bool initializeSensor(bool reset)
     {
         return false;
     }
-    if (settings.accel.odr != kOdrSetting || settings.gyro.odr != kOdrSetting ||
-        settings.accel.range != kAccelRangeSetting || settings.gyro.range != kGyroRangeSetting ||
-        settings.accel.bwp != BMI3_ACC_BW_ODR_QUARTER || settings.gyro.bwp != BMI3_GYR_BW_ODR_QUARTER ||
-        settings.accel.acc_mode != BMI3_ACC_MODE_NORMAL || settings.gyro.gyr_mode != BMI3_GYR_MODE_NORMAL)
+    if (settings.accel.odr != expected.accel.odr || settings.gyro.odr != expected.gyro.odr ||
+        settings.accel.range != expected.accel.range || settings.gyro.range != expected.gyro.range ||
+        settings.accel.acc_mode != expected.accel.acc_mode || settings.gyro.gyr_mode != expected.gyro.gyr_mode ||
+        settings.accel.avg_num != expected.accel.avg_num || settings.gyro.avg_num != expected.gyro.avg_num)
     {
         Serial.println("Effective sampling settings differ from the board profile.");
         return false;
     }
-    Serial.printf("BMI323 address=0x%02X chip_id=0x%02X rate=%u Hz accel=+/- %u g gyro=+/- %u dps filter=ODR/4\n",
-                  kAddress, imu.chipId(), kSampleRateHz, kAccelRangeG, kGyroRangeDps);
+    Serial.printf("BMI323 address=0x%02X chip_id=0x%02X rate=%u Hz accel=+/- %u g gyro=+/- %u dps low_power averaging=%ux\n",
+                  kAddress, imu.chipId(), kSampleRateHz, kAccelRangeG, kGyroRangeDps, 1U << kAveragingSetting);
     Serial.println("record,time_us,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps");
     return true;
 }
 
+// Reads a fresh accel/gyro pair and prints every fourth success.
+// Returns false while either channel is still waiting for a new conversion.
 bool captureSample(unsigned long eventTimeUs)
 {
     UUtzinger_BMI323::Sample sample{};
@@ -115,6 +133,8 @@ bool captureSample(unsigned long eventTimeUs)
     return true;
 }
 
+// Handles polling, interrupt mode, and reset commands from USB Serial.
+// When switching to interrupt mode, attaches the handler before enabling INT1.
 void handleCommand(int command)
 {
     if (command == 'r' && busReady)
@@ -151,20 +171,24 @@ void handleCommand(int command)
     }
 }
 
+// Runs each pass in interrupt mode. Only a new gyro edge or a pending
+// accel/gyro pair can trigger an I2C read. Retries a pending pair for one sample period.
 void serviceInterrupt()
 {
+    // A counter change means at least one gyro edge arrived since the last snapshot we serviced.
     const InterruptSnapshot snapshot = snapshotInterrupt();
     const unsigned long pendingEdges = snapshot.count - servicedInterrupts;
     if (pendingEdges > 0)
     {
+        // Keep the newest timestamp. Any earlier edges or unfinished pair are superseded.
         missedPairs += pairPending ? pendingEdges : pendingEdges - 1;
         servicedInterrupts = snapshot.count;
         pairTimeUs = snapshot.timeUs;
         pairPending = true;
     }
 
-    // Gyro data-ready can arrive first. Keep the event pending while the
-    // accelerometer finishes and abandon it after one nominal sample period.
+    // The gyro can signal first. Retain the edge timestamp while the accel
+    // finishes and abandon the pair after one nominal sample period.
     if (pairPending)
     {
         if (micros() - pairTimeUs >= kPairTimeoutUs)
@@ -179,6 +203,7 @@ void serviceInterrupt()
     }
 }
 
+// Prints acquisition rate and cumulative interrupt, missed-pair, and error counts.
 void report(unsigned long nowMs)
 {
     const unsigned long elapsedMs = nowMs - lastReportMs;
@@ -195,6 +220,7 @@ void report(unsigned long nowMs)
     lastReportedSamples = sampleCount;
 }
 
+// Starts USB Serial and the board's shared I2C bus, then configures the BMI323.
 void setup()
 {
     Serial.begin(115200);
@@ -215,6 +241,8 @@ void setup()
     lastReportMs = millis();
 }
 
+// Handles commands and either services a pending interrupt or polls on schedule.
+// Prints timing and errors once a second.
 void loop()
 {
     handleCommand(Serial.read());

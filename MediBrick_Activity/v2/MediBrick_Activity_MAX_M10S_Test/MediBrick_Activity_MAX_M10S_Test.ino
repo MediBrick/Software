@@ -1,9 +1,11 @@
+// Activity v2 MAX-M10S bench test for Feather ESP32-S3. Use USB Serial at 115200.
+// The sketch sequences the switched supply, starts UART1, and configures UBX
+// NAV-PVT in receiver RAM. Send p to toggle receiver power.
+// Enable PPS monitoring in ActivityBrickV2Board.h if TP4 is wired.
+
 #include <SparkFun_u-blox_GNSS_v3.h>
 #include "../ActivityBrickV2Board.h"
 
-// UART setup follows SparkFun GNSS v3's Example2_PositionVelocityTime_Serial.
-// Use USB Serial at 115200. Send 'p' to toggle the Brick's GNSS supply.
-// Enable optional PPS monitoring in ActivityBrickV2Board.h if TP4 is wired.
 constexpr unsigned long kRetryMs = 1000;
 constexpr unsigned long kPvtTimeoutMs = 3000;
 constexpr uint16_t kCommandWaitMs = 500;
@@ -26,6 +28,7 @@ volatile unsigned long ppsEdges = 0;
 volatile unsigned long lastPpsUs = 0;
 volatile unsigned long ppsPeriodUs = 0;
 
+// Records the PPS edge count, time, and period using the Feather clock.
 void ARDUINO_ISR_ATTR onPps()
 {
     const unsigned long nowUs = micros();
@@ -39,6 +42,8 @@ void ARDUINO_ISR_ATTR onPps()
     portEXIT_CRITICAL_ISR(&ppsLock);
 }
 
+// Copies the PPS count, time, and period under the interrupt lock.
+// Prints their values or a waiting message if PPS has gone quiet.
 void printPps()
 {
     if (!kMonitorPps)
@@ -60,6 +65,8 @@ void printPps()
     }
 }
 
+// Runs from the GNSS library's foreground callback dispatcher.
+// Prints receiver status, valid UTC and position fields, and the observed update rate.
 void onPvt(UBX_NAV_PVT_data_t* data)
 {
     if (receiverState != ReceiverState::Streaming)
@@ -67,6 +74,7 @@ void onPvt(UBX_NAV_PVT_data_t* data)
         return;
     }
     const unsigned long nowMs = millis();
+    // NAV-PVT can arrive while the receiver is still acquiring satellites.
     const bool validFix = data->flags.bits.gnssFixOK &&
                           data->fixType >= 2 && data->fixType <= 4 &&
                           !data->flags3.bits.invalidLlh;
@@ -94,12 +102,15 @@ void onPvt(UBX_NAV_PVT_data_t* data)
     lastPvtMs = nowMs;
 }
 
+// Puts both Feather UART pins in high impedance around GNSS power changes.
 void releaseUartPins()
 {
     pinMode(kUartRx, INPUT);
     pinMode(kUartTx, INPUT);
 }
 
+// Releases UART pins, starts optional PPS monitoring, and powers the GNSS rail.
+// Leaves the settle interval to loop() before it starts UART1.
 void enableReceiver()
 {
     releaseUartPins();
@@ -117,6 +128,8 @@ void enableReceiver()
     Serial.println("GNSS power on. Waiting for the receiver.");
 }
 
+// Requests software backup if streaming, releases UART and PPS,
+// and turns off the switched GNSS supply.
 void disableReceiver()
 {
     if (receiverState == ReceiverState::Streaming)
@@ -143,6 +156,8 @@ void disableReceiver()
     Serial.println("GNSS power off. Send p to restart.");
 }
 
+// Probes UART1 and configures NAV-PVT streaming in receiver RAM.
+// Keeps the receiver in the probing state on failure so loop() can retry.
 void probeReceiver()
 {
     if (!gnss.begin(Serial1, kCommandWaitMs))
@@ -178,6 +193,7 @@ void probeReceiver()
     Serial.printf("UBX NAV-PVT enabled at %u Hz in receiver RAM.\n", kNavigationHz);
 }
 
+// Sets known power and signal pin states, starts USB Serial, and turns on the receiver.
 void setup()
 {
     pinMode(kPowerEnable, OUTPUT);
@@ -197,6 +213,8 @@ void setup()
     enableReceiver();
 }
 
+// Handles power toggles, advances power-up through settling and probing,
+// and dispatches navigation messages or reports that they have timed out.
 void loop()
 {
     if (Serial.read() == 'p')
@@ -214,6 +232,7 @@ void loop()
     const unsigned long nowMs = millis();
     if (receiverState == ReceiverState::Settling && nowMs - poweredAtMs >= kPowerSettleMs)
     {
+        // Wait for the supply to settle before driving UART pins. Probe immediately afterward.
         Serial1.begin(kUartBaud, SERIAL_8N1, kUartRx, kUartTx);
         receiverState = ReceiverState::Probing;
         lastProbeMs = nowMs - kRetryMs;
@@ -225,6 +244,8 @@ void loop()
     }
     if (receiverState == ReceiverState::Streaming)
     {
+        // Read UART bytes and run queued callbacks in loop(). Watch NAV-PVT
+        // arrival time regardless of whether the receiver has a position fix.
         gnss.checkUblox();
         gnss.checkCallbacks();
         const unsigned long checkedAtMs = millis();

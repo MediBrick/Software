@@ -1,8 +1,12 @@
+// Activity v2 BMM350 bench test for Feather ESP32-S3. Use USB Serial at 115200.
+// The sketch starts in polling mode. Send i for latched data-ready on D6,
+// p to return to polling, or r to reinitialize the sensor with the board settings.
+// Prints factory-compensated field and die temperature in native sensor axes.
+
 #include <math.h>
 #include <UUtzinger_BMM350.h>
 #include "../ActivityBrickV2Board.h"
 
-// USB Serial at 115200. Commands: p polling, i interrupt, r reset.
 namespace Board = ActivityBrickV2;
 using namespace Board::Bmm350;
 
@@ -32,6 +36,7 @@ unsigned long sampleCount = 0;
 unsigned long readErrors = 0;
 int8_t lastReadError = BMM350_OK;
 
+// Records the host timestamp and count for a BMM350 data-ready edge.
 void ARDUINO_ISR_ATTR onDataReady()
 {
     const unsigned long nowUs = micros();
@@ -41,6 +46,7 @@ void ARDUINO_ISR_ATTR onDataReady()
     portEXIT_CRITICAL_ISR(&interruptLock);
 }
 
+// Copies the ISR count and timestamp together without accessing the sensor.
 InterruptSnapshot snapshotInterrupt()
 {
     portENTER_CRITICAL(&interruptLock);
@@ -49,6 +55,7 @@ InterruptSnapshot snapshotInterrupt()
     return snapshot;
 }
 
+// Returns whether a setup operation succeeded and prints its error code on failure.
 bool checkSetup(const char* operation, int8_t status)
 {
     if (status == BMM350_OK)
@@ -59,6 +66,8 @@ bool checkSetup(const char* operation, int8_t status)
     return false;
 }
 
+// Initializes the magnetometer, sets the sampling rate and averaging,
+// and checks the effective settings before accepting samples.
 bool initializeSensor()
 {
     const auto expectedRate = static_cast<bmm350_data_rates>(kOdrSetting);
@@ -86,6 +95,8 @@ bool initializeSensor()
     return true;
 }
 
+// Checks and acknowledges data-ready through the driver. On success,
+// prints factory-compensated XYZ, field magnitude, and die temperature.
 void captureSample(unsigned long eventTimeUs)
 {
     Sample sample{};
@@ -107,6 +118,8 @@ void captureSample(unsigned long eventTimeUs)
                   eventTimeUs, sample.x_uT, sample.y_uT, sample.z_uT, magnitude, sample.temperature_C);
 }
 
+// Handles sensor reinitialization and switches between polling and the latched INT signal.
+// In interrupt mode the GPIO callback is attached before the sensor output is enabled.
 void handleCommand(int command)
 {
     if (command == 'r' && busReady)
@@ -140,6 +153,7 @@ void handleCommand(int command)
     }
 }
 
+// Prints the measured sample rate, edge count, coalesced edges, and read errors.
 void report(unsigned long nowMs)
 {
     const unsigned long elapsedMs = nowMs - lastReportMs;
@@ -156,6 +170,7 @@ void report(unsigned long nowMs)
     lastReportedSamples = sampleCount;
 }
 
+// Starts USB Serial and the shared I2C bus, then configures the BMM350.
 void setup()
 {
     Serial.begin(115200);
@@ -176,6 +191,8 @@ void setup()
     lastReportMs = millis();
 }
 
+// Handles commands and reads on a new interrupt edge or the polling schedule.
+// In interrupt mode, several edges between loop passes trigger one read of the latest sample.
 void loop()
 {
     handleCommand(Serial.read());
@@ -188,10 +205,12 @@ void loop()
     const unsigned long nowMs = millis();
     if (useInterrupt)
     {
+        // Check the ISR record on every pass. Only a counter change starts an I2C read.
         const InterruptSnapshot snapshot = snapshotInterrupt();
         const unsigned long pending = snapshot.count - servicedInterrupts;
         if (pending > 0)
         {
+            // The timestamp belongs to the newest edge. Count the earlier edges as coalesced.
             coalescedEdges += pending - 1;
             servicedInterrupts = snapshot.count;
             captureSample(snapshot.timeUs);
@@ -199,6 +218,7 @@ void loop()
     }
     else if (nowMs - lastPollMs >= kPollIntervalMs)
     {
+        // Polling checks the same data-ready flag and uses host read time.
         lastPollMs = nowMs;
         captureSample(micros());
     }
