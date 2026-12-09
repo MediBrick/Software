@@ -38,7 +38,10 @@ MediBrick Firmware is optimized for ESP32 micro controllers.
     - [🔌 Current Firmware with BLESerial, Display & Sleep](/MediBrick_ECG_BIOZ/MAX30001G_Firmware/MAX30001G_Firmware.ino)
     - [📖 Instructions for ECG & BIOZ Firmware](/MediBrick_ECG_BIOZ/MAX30001G_Firmware/MAX30001G_Firmware.md)
 - Spirometer
-    - Not available yet
+    - [🔌 Bring-up firmware with BLESerial, display, and sleep](/MediBrick_Spirometer/Spirometer_Firmware/Spirometer_Firmware.ino)
+    - [📖 Instructions for Spirometer Firmware](/MediBrick_Spirometer/Spirometer_Firmware/Spirometer_Firmware.md)
+    - [📋 SFM3300-D bench test](/MediBrick_Spirometer/MediBrick_Spirometer_SFM3300D_Test/)
+    - [📋 ELVH pressure bench test](/MediBrick_Spirometer/Design.md#elvh-pressure-bench-test)
 - Pulse Oximeter
     - [🔌 Current Firmware with BLESerial, Display & Sleep](/MediBrick_SpO2/AFE44XX_Firmware/AFE44XX_Firmware.ino)
     - [📖 Instructions for Pulse Oximeter Firmware](/MediBrick_SpO2/AFE44XX_Firmware/AFE44XX_Firmware.md)
@@ -81,9 +84,9 @@ You can find the libraries original repository listed below. Items listed in bol
 - ECG & BIOZ
     - [↗Git 📂 **MAX30001G**](https://github.com/uutzinger/Arduino_MAX30001G)
 - Spirometer
-    - [↗Git 📂 Flow Sensirion SFM3505](https://github.com/Sensirion/arduino-i2c-sfm3505)
-    - [↗Git 📂 Flow Sensirion SFM3300](https://github.com/TronixLab/SFM3300)
-    - Pressure, Amphenol ELVH-M100D-HRND-I-N2A4, create your own simple driver
+    - [↗Git 📂 SFM3300-D driver (UUtzinger fork)](https://github.com/uutzinger/arduino-i2c-sfm3000)
+    - [↗Git 📂 Sensirion Core](https://github.com/Sensirion/arduino-core)
+    - [↗Git 📂 **ELVH pressure driver**](https://github.com/uutzinger/UUtzinger_ELVH)
 - Pulse Oximeter
     - [↗Git 📂 **AFE44XX**](https://github.com/uutzinger/Arduino_AFE44XX)
 - Stethoscope

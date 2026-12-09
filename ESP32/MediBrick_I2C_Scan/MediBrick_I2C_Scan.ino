@@ -1,90 +1,99 @@
 /**
- * MediBrick2000 Airquality i2c scan 
+ * MediBrick I2C scanner for the Adafruit Feather ESP32-S3.
  * Urs Utzinger, 2024
- **/
+ *
+ * Open USB Serial at 115200. Send s with a Spirometer Brick attached to
+ * enable its 5 V boost on A5 and scan the flow sensor side of the bus.
+ */
 
-// I2C device found at address 0x36 // battery monitor MAX17048, LC is at 0x0B
-// I2C device found at address 0x44 // ASHT45
-// I2C device found at address 0x47 // BMP581
-// I2C device found at address 0x59 // SGP41
-// I2C device found at address 0x62 // SCD41
-// I2C device found at address 0x69 // SEN5X
-// I2C device found at address 0x7E // is reserved address, not sure what this is
+#include <Arduino.h>
+#include <Wire.h>
 
-#include "Wire.h"
+constexpr uint32_t kI2cClockHz = 100000;
+constexpr uint16_t kI2cTimeoutMs = 50;
+constexpr uint32_t kScanIntervalMs = 5000;
 
-// I2C speed
-#define I2C_FAST           400000                          // Fast   400,000
-#define I2C_REGULAR        100000                          // Normal 100,000
-#define I2C_SLOW            50000                          // Slow    50,000
+struct KnownDevice {
+  uint8_t address;
+  const char *name;
+};
 
-// I2C clock stretch limit
-#define I2C_DEFAULTSTRETCH     50                          // 50ms , typical is 230 micro seconds
-#define I2C_LONGSTRETCH       200                          // 200ms
+// Labels are based on address. Some MediBrick devices share the same address.
+constexpr KnownDevice kKnownDevices[] = {
+    {0x0B, "LC709203F battery gauge"},
+    {0x10, "ES8388 audio codec"},
+    {0x14, "BMM350 magnetometer (Activity v2)"},
+    {0x15, "BMM350 magnetometer (alternate address)"},
+    {0x18, "MPRLS pressure sensor"},
+    {0x28, "ELVH pressure sensor (Spirometer)"},
+    {0x36, "MAX1704x battery gauge"},
+    {0x3C, "OLED display"},
+    {0x40, "SFM3300-D flow sensor (Spirometer)"},
+    {0x44, "SHT45 humidity and temperature sensor"},
+    {0x46, "BMP581 pressure sensor (Activity v2)"},
+    {0x47, "BMP581 pressure sensor (alternate address)"},
+    {0x59, "SGP41 eVOC/eNOx sensor"},
+    {0x62, "SCD41 CO2 sensor"},
+    {0x68, "BMI323 IMU (Activity v2 address)"},
+    {0x69, "SEN5x particulate matter sensor or BMI323 IMU (alternate address)"},
+};
 
-// Define I2C pins for ESP32-S3 Feather if not predefined
-#ifndef SDA
-#define SDA 3
-#endif
+bool busReady = false;
+uint32_t lastScanMs = 0;
 
-#ifndef SCL
-  #define SCL 4
-#endif
-
-TwoWire myWire = TwoWire(0); // Create a TwoWire instance
-
-void setup() {
-  Serial.begin(115200); // Corrected baud rate for Serial communication
-  delay(2000);
-  myWire.begin(SDA, SCL);                          // SDA, SCL
-  myWire.setClock(I2C_REGULAR);                           // 100kHz or 400kHz speed, we need to use slowest of all sensors
-  myWire.setTimeOut(I2C_DEFAULTSTRETCH);        // We need to use largest of all sensors
-  Serial.println("Setup complete for I2C scan");
+const char *deviceName(uint8_t address) {
+  for (const KnownDevice &device : kKnownDevices) {
+    if (device.address == address) return device.name;
+  }
+  return "unknown device";
 }
 
-void loop() {
-  byte error, address;
-  int nDevices = 0;
+void scanBus() {
+  if (!busReady) {
+    busReady = Wire.begin(SDA, SCL, kI2cClockHz);
+    if (!busReady) {
+      Serial.println("I2C initialization failed.");
+      return;
+    }
+    Wire.setTimeOut(kI2cTimeoutMs);
+  }
 
-  delay(5000);
-
-  Serial.println("Scanning for I2C devices ...");
-  for (address = 0x01; address < 0x7F; address++) {
-    myWire.beginTransmission(address);
-    error = myWire.endTransmission();
+  Serial.println("Scanning for I2C devices at 100 kHz ...");
+  unsigned devices = 0;
+  for (uint8_t address = 0x08; address <= 0x77; ++address) {
+    // Probe the write address only. Leave sensor commands and data untouched.
+    Wire.beginTransmission(address);
+    const uint8_t error = Wire.endTransmission();
     if (error == 0) {
-      if (address ==  0x44){
-        Serial.println("MAX17048 Battery Monitor found");
-      } else if (address ==  0x36) {
-        Serial.println("MAX17043 Battery Monitor found");
-      } else if (address ==  0x47) {
-        Serial.println("BMP581 pressure sensor found");
-      } else if (address ==  0x59) {
-        Serial.println("SGP41 eVOC eNOx sensor found");
-      } else if (address ==  0x62) {
-        Serial.println("SCD41 CO2 sensor found");
-      } else if (address ==  0x69) {
-        Serial.println("SEN5X particulate matter sensor found");
-      } else if (address ==  0x44) {
-        Serial.println("SHT45 humidity and temperature sensor found");
-      } else if (address ==  0x10) {
-        Serial.println("ES8388 sound codec found");
-      } else if (address ==  0x18) {
-        Serial.println("MPRLS pressure found");
-      } else if (address ==  0x3C) {
-        Serial.println("OLED display found");
-      } else {
-        Serial.printf("I2C device found at address 0x%02X\n", address);
-      }
-      nDevices++;
+      Serial.printf("0x%02X  %s\n", static_cast<unsigned>(address), deviceName(address));
+      ++devices;
     } else if (error != 2) {
-      Serial.printf("Error %d at address 0x%02X\n", error, address);
+      Serial.printf("I2C error %u at 0x%02X\n", static_cast<unsigned>(error), static_cast<unsigned>(address));
     }
     delay(5);
   }
+  if (devices == 0) Serial.println("No I2C devices found.");
+}
 
-  if (nDevices == 0) {
-    Serial.println("No I2C devices found");
+void setup() {
+  Serial.begin(115200);
+  delay(2000);
+  Serial.println("MediBrick I2C scanner. Device names are based on address.");
+  Serial.println("Send r to scan now or s to enable A5 boost and scan the Spirometer.");
+  lastScanMs = millis() - kScanIntervalMs;
+}
+
+void loop() {
+  const int command = Serial.read();
+  if (command == 's') {
+    pinMode(A5, OUTPUT);
+    digitalWrite(A5, HIGH);
+    delay(100); // Give the boost supply and SFM3300-D time to start.
+    Serial.println("Spirometer 5 V boost enabled on A5.");
   }
-
+  if (command == 'r' || command == 's' || millis() - lastScanMs >= kScanIntervalMs) {
+    scanBus();
+    lastScanMs = millis();
+  }
+  delay(10);
 }

@@ -74,7 +74,7 @@ $LibDir = Get-ArduinoLibDir
 # Libraries developed by Urs Utzinger are installed as UUtzinger_<name>.
 $Repos = @(
     "https://github.com/h2zero/NimBLE-Arduino|NimBLE-Arduino|2.5.2",
-    "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial|2.0.0",
+    "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial|2.0.1",
     "https://github.com/uutzinger/Arduino_RingBuffer|UUtzinger_RingBuffer",
     "https://github.com/uutzinger/SavitzkyGolayFilter|UUtzinger_SavitzkyGolayFilter",
     "https://github.com/uutzinger/logger|UUtzinger_logger",
@@ -85,7 +85,8 @@ $Repos = @(
     "https://github.com/adafruit/Adafruit_LC709203F",
     "https://github.com/uutzinger/Arduino_MAX30001G|UUtzinger_MAX30001G",
     "https://github.com/Sensirion/arduino-i2c-sfm3505",
-    "https://github.com/TronixLab/SFM3300",
+    "https://github.com/uutzinger/arduino-i2c-sfm3000",
+    "https://github.com/uutzinger/UUtzinger_ELVH",
     "https://github.com/uutzinger/Arduino_AFE44XX|UUtzinger_AFE44XX",
     "https://github.com/pschatzmann/arduino-audio-tools",
     "https://github.com/pschatzmann/arduino-audio-driver",
@@ -202,10 +203,16 @@ foreach ($entry in $Repos) {
         continue
     }
 
-    # The BMP581 fork exports the same Arduino header. Switch the installed checkout in place.
-    if ($name -eq "SparkFun_BMP581_Arduino_Library") {
-        $bmpOrigin = (Invoke-Git -C $dir config --get remote.origin.url) -replace '\.git$', ''
-        if ($bmpOrigin -match '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)sparkfun/SparkFun_BMP581_Arduino_Library$') {
+    # These forks share an Arduino library with upstream. Migrate existing checkouts in place.
+    $upstreamRepo = switch ($name) {
+        'SparkFun_BMP581_Arduino_Library' { 'sparkfun/SparkFun_BMP581_Arduino_Library' }
+        'arduino-i2c-sfm3000' { 'Sensirion/arduino-i2c-sfm3000' }
+    }
+    if ($upstreamRepo) {
+        $forkRepo = $url -replace '^https://github\.com/', ''
+        $installedOrigin = (Invoke-Git -C $dir config --get remote.origin.url) -replace '\.git$', ''
+        $githubPrefix = '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)'
+        if ($installedOrigin -match ($githubPrefix + [regex]::Escape($upstreamRepo) + '$')) {
             $changes = Invoke-Git -C $dir status --porcelain
             if (-not $script:GitOk -or $changes -or (Invoke-Git -C $dir branch --show-current) -cne 'main') {
                 Write-Host "[SKIP]     $name needs a clean main branch to switch to the MediBrick fork"
@@ -213,7 +220,7 @@ foreach ($entry in $Repos) {
                 continue
             }
             if ($Check) {
-                Write-Host "[OUTDATED] $name still uses SparkFun as origin. Run the installer to switch to the MediBrick fork."
+                Write-Host "[OUTDATED] $name still uses $upstreamRepo as origin. Run the installer to switch to the MediBrick fork."
                 $upd++
                 continue
             }
@@ -237,7 +244,7 @@ foreach ($entry in $Repos) {
             if ($script:GitOk) { $upd++ } else { Write-Host "[FAIL]     $name could not switch to the MediBrick fork"; $fail++ }
             continue
         }
-        if ($bmpOrigin -ne $url -and $bmpOrigin -notmatch '^(git@github\.com:|ssh://git@github\.com/)uutzinger/Arduino_BMP581$') {
+        if ($installedOrigin -notmatch ($githubPrefix + [regex]::Escape($forkRepo) + '$')) {
             Write-Host "[SKIP]     $name has a different origin. Expected $url"
             $skip++
             continue

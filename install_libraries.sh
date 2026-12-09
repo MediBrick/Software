@@ -41,7 +41,7 @@ command -v git >/dev/null 2>&1 || { echo "git is required but not installed." >&
 # Libraries developed by Urs Utzinger are installed as UUtzinger_<name>.
 REPOS=(
     "https://github.com/h2zero/NimBLE-Arduino|NimBLE-Arduino|2.5.2"
-    "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial|2.0.0"
+    "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial|2.0.1"
     "https://github.com/uutzinger/Arduino_RingBuffer|UUtzinger_RingBuffer"
     "https://github.com/uutzinger/SavitzkyGolayFilter|UUtzinger_SavitzkyGolayFilter"
     "https://github.com/uutzinger/logger|UUtzinger_logger"
@@ -52,7 +52,8 @@ REPOS=(
     https://github.com/adafruit/Adafruit_LC709203F
     "https://github.com/uutzinger/Arduino_MAX30001G|UUtzinger_MAX30001G"
     https://github.com/Sensirion/arduino-i2c-sfm3505
-    https://github.com/TronixLab/SFM3300
+    https://github.com/uutzinger/arduino-i2c-sfm3000
+    https://github.com/uutzinger/UUtzinger_ELVH
     "https://github.com/uutzinger/Arduino_AFE44XX|UUtzinger_AFE44XX"
     https://github.com/pschatzmann/arduino-audio-tools
     https://github.com/pschatzmann/arduino-audio-driver
@@ -153,17 +154,25 @@ for entry in "${REPOS[@]}"; do
         continue
     fi
 
-    # The BMP581 fork exports the same Arduino header. Switch the installed checkout in place.
-    if [ "$name" = "SparkFun_BMP581_Arduino_Library" ]; then
-        bmp_origin="$(git -C "$dir" config --get remote.origin.url 2>/dev/null)"
-        case "${bmp_origin%.git}" in
-            https://github.com/sparkfun/SparkFun_BMP581_Arduino_Library|git@github.com:sparkfun/SparkFun_BMP581_Arduino_Library|ssh://git@github.com/sparkfun/SparkFun_BMP581_Arduino_Library)
+    # These forks share an Arduino library with upstream. Migrate existing checkouts in place.
+    case "$name" in
+        SparkFun_BMP581_Arduino_Library)
+            upstream_repo=sparkfun/SparkFun_BMP581_Arduino_Library ;;
+        arduino-i2c-sfm3000)
+            upstream_repo=Sensirion/arduino-i2c-sfm3000 ;;
+        *) upstream_repo="" ;;
+    esac
+    if [ -n "$upstream_repo" ]; then
+        fork_repo="${url#https://github.com/}"
+        installed_origin="$(git -C "$dir" config --get remote.origin.url 2>/dev/null)"
+        case "${installed_origin%.git}" in
+            "https://github.com/$upstream_repo"|"git@github.com:$upstream_repo"|"ssh://git@github.com/$upstream_repo")
                 if ! changes="$(git -C "$dir" status --porcelain)" || [ -n "$changes" ] || [ "$(git -C "$dir" branch --show-current)" != main ]; then
                     echo "[SKIP]     $name needs a clean main branch to switch to the MediBrick fork"
                     n_skip=$((n_skip+1)); continue
                 fi
                 if [ "$CHECK" -eq 1 ]; then
-                    echo "[OUTDATED] $name still uses SparkFun as origin. Run the installer to switch to the MediBrick fork."
+                    echo "[OUTDATED] $name still uses $upstream_repo as origin. Run the installer to switch to the MediBrick fork."
                     n_upd=$((n_upd+1)); continue
                 fi
                 if ! timeout "$FETCH_TIMEOUT" git -C "$dir" fetch --quiet "$url" refs/heads/main ||
@@ -186,7 +195,7 @@ for entry in "${REPOS[@]}"; do
                 fi
                 continue
                 ;;
-            "$url"|git@github.com:uutzinger/Arduino_BMP581|ssh://git@github.com/uutzinger/Arduino_BMP581) ;;
+            "$url"|"git@github.com:$fork_repo"|"ssh://git@github.com/$fork_repo") ;;
             *) echo "[SKIP]     $name has a different origin. Expected $url"
                n_skip=$((n_skip+1)); continue ;;
         esac
