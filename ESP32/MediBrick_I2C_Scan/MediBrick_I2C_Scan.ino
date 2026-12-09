@@ -3,7 +3,7 @@
  * Urs Utzinger, 2024
  *
  * Open USB Serial at 115200. Send s with a Spirometer Brick attached to
- * enable its 5 V boost on A5 and scan the flow sensor side of the bus.
+ * enable its 5 V boost on D6 and scan the flow sensor side of the bus.
  */
 
 #include <Arduino.h>
@@ -12,6 +12,7 @@
 constexpr uint32_t kI2cClockHz = 100000;
 constexpr uint16_t kI2cTimeoutMs = 50;
 constexpr uint32_t kScanIntervalMs = 5000;
+constexpr int kSpirometerBoostEnablePin = 6; // Feather D6
 
 struct KnownDevice {
   uint8_t address;
@@ -79,17 +80,17 @@ void setup() {
   Serial.begin(115200);
   delay(2000);
   Serial.println("MediBrick I2C scanner. Device names are based on address.");
-  Serial.println("Send r to scan now or s to enable A5 boost and scan the Spirometer.");
+  Serial.println("Send r to scan now or s to enable D6 boost and scan the Spirometer.");
   lastScanMs = millis() - kScanIntervalMs;
 }
 
 void loop() {
   const int command = Serial.read();
   if (command == 's') {
-    pinMode(A5, OUTPUT);
-    digitalWrite(A5, HIGH);
+    pinMode(kSpirometerBoostEnablePin, OUTPUT);
+    digitalWrite(kSpirometerBoostEnablePin, HIGH);
     delay(100); // Give the boost supply and SFM3300-D time to start.
-    Serial.println("Spirometer 5 V boost enabled on A5.");
+    Serial.println("Spirometer 5 V boost enabled on D6.");
   }
   if (command == 'r' || command == 's' || millis() - lastScanMs >= kScanIntervalMs) {
     scanBus();

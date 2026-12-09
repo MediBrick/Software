@@ -6,13 +6,13 @@ The firmware uses the Activity v2 controls for startup, battery and OLED service
 
 1. Run the MediBrick library installer to get the SFM3300-D driver fork and Sensirion Core, UUtzinger_ELVH, BLESerial 2.0.1 or later in the 2.x series, NimBLE-Arduino 2.x, RingBuffer, logger, and Adafruit SSD1306 with GFX and BusIO. [Bash installer](../../install_libraries.sh) · [PowerShell installer](../../install_libraries.ps1)
 2. In the Arduino IDE, open [Spirometer_Firmware.ino](Spirometer_Firmware.ino) and select **Adafruit Feather ESP32-S3 2MB PSRAM**. Under **Tools**, select **Hardware CDC and JTAG** for USB Mode, **Enabled** for USB CDC On Boot, and **UART0 / Hardware CDC** for Upload Mode.
-3. Connect the Feather to the Spirometer board on SDA and SCL with a common ground. Connect the active-low button to **D9** and the board's boost enable to **A5**. Connect the SFM3300-D at `0x40` to the 5 V sensor side and the `ELVH-M100D-HRND-I-N2A4` at `0x28` to the **3.3 V pressure socket**. The optional 128×32 SSD1306 OLED is at `0x3C` and the Feather's MAX17048 is at `0x36`.
+3. Connect the Feather to the Spirometer board on SDA and SCL with a common ground. Connect the active-low button to **D12** and the board's boost enable to **D6**. Connect the SFM3300-D at `0x40` to the 5 V sensor side and the `ELVH-M100D-HRND-I-N2A4` at `0x28` to the **3.3 V pressure socket**. The optional 128×32 SSD1306 OLED is at `0x3C` and the Feather's MAX17048 is at `0x36`.
 
 ```sh
 arduino-cli compile --fqbn esp32:esp32:adafruit_feather_esp32s3:USBMode=hwcdc,CDCOnBoot=cdc,UploadMode=default MediBrick_Spirometer/Spirometer_Firmware
 ```
 
-Startup loads the Spirometer's flash settings, enables the boost rail, and starts the shared I²C bus. In a flow-enabled mode it reads and caches the flow sensor's serial number, article number, and factory scale and offset before starting flow. The active conversion uses the SFM3300-D air constants of 120 counts/slm and an offset of 32768 counts. USB and BLE commands remain available if an I²C device is missing. The firmware queues a boot report for USB. Use `i` on either link to see the report, cached sensor information, and live status without interrupting acquisition. For a bench pause at startup, set `kSerialTriggerSeconds` in the sketch. [SFM3300-D driver API](https://github.com/uutzinger/arduino-i2c-sfm3000/blob/main/API.md)
+Startup loads the Spirometer's flash settings, enables the D6 flow supply, and starts the shared I²C bus. The ELVH uses the always-powered 3.3 V socket. In a flow-enabled mode it reads and caches the flow sensor's serial number, article number, and factory scale and offset before starting flow. The active conversion uses the SFM3300-D air constants of 120 counts/slm and an offset of 32768 counts. USB and BLE commands remain available if an I²C device is missing. The firmware queues a boot report for USB. Use `i` on either link to see the report, cached sensor information, and live status without interrupting acquisition. For a bench pause at startup, set `kSerialTriggerSeconds` in the sketch. [SFM3300-D driver API](https://github.com/uutzinger/arduino-i2c-sfm3000/blob/main/API.md)
 
 ## USB and BLE commands
 
@@ -23,6 +23,7 @@ Use **New Line** in the Arduino Serial Monitor. The default UART rate is 500000 
 | `?` / `s` / `i` | Show help, current settings, or startup and live status with sensor identification. |
 | `m` / `m1` / `m2` / `m3` | Show the mode or select and start pressure only, flow only, or flow and pressure. `m3` is the default. |
 | `>` / `<` / `.` | Start, pause, or toggle acquisition in the selected mode. Send `>` to retry a failed start or an unresponsive sensor. Battery polling and commands continue while paused. |
+| `B` / `B0` / `B1` | Show, turn off, or turn on the D6 flow supply. |
 | `A` / `A0` / `A1` | Show the current state or select whether acquisition starts at next boot. Save with `Ps`. |
 | `z` | Toggle CSV reporting on the selected links. Reporting starts off at every boot. |
 | `zS` / `zs`, `zB` / `zb`, `zA` / `za` | Enable or disable USB, BLE, or both for CSV reporting. |
@@ -44,6 +45,8 @@ Use **New Line** in the Arduino Serial Monitor. The default UART rate is 500000 
 | `l<0–5>` | Set the diagnostic log level from debug through none. |
 | `x` | Reboot. |
 
+`B0` stops flow polling and interrupts an active volume capture. Pressure can continue on its own 3.3 V supply. `B1` restarts flow if acquisition is active in `m2` or `m3`. The firmware turns the flow supply on again at the next boot or wake.
+
 The pressure defaults are address `0x28`, transfer function A (10–90%), and −100 to +100 mbar. `Qa` and `Qt` change which address the firmware reads and how it converts the result. These commands apply to the firmware's configuration. They leave the factory-programmed sensor settings and calibrated range as supplied. In an active pressure mode, an unsuccessful probe leaves the previous pressure configuration in use. You can pause with `<` to stage the settings before connecting a sensor. Use `Ps` to save, `Pd` to inspect the saved settings, and `Pr` to load the defaults. Older saved settings retain their existing values and start with `m3` and volume correction factor `1.0`. [ELVH ordering codes and transfer curves](https://github.com/uutzinger/UUtzinger_ELVH/blob/main/API.md#elvh-part-number-lookup)
 
 With the defaults, send `zS` for USB CSV. Send `zA` after subscribing on BLE to stream to both links. Each link receives the header when reporting starts and keeps its own queue and drop count. Battery readings update about every five seconds. A disabled or unavailable sensor produces a `0` in its validity field and blank measurement values. If acquisition is requested and neither selected sensor has fresh samples, the base rate falls to one row per second.
@@ -64,4 +67,4 @@ The firmware integrates each valid, timestamped flow sample using trapezoids, sp
 
 ## Display and sleep
 
-Tap D9 to switch between the measurement and battery pages. The measurement page shows the selected mode or the live or held volume result. The battery page shows charge, voltage, and charge or discharge trend. Hold the button for two seconds and release to sleep. Press D9 again to wake. Sleep shuts down BLE and the OLED and holds boost enable low. Wake runs the startup sequence and restores saved settings. [ESP32-S3 external wakeup](https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/api-reference/system/sleep_modes.html#external-wakeup-ext0)
+Tap D12 to switch between the measurement and battery pages. The measurement page shows the selected mode or the live or held volume result. The battery page shows charge, voltage, and charge or discharge trend. Hold the button for two seconds and release to sleep. Press D12 again to wake. Sleep shuts down BLE and the OLED and holds boost enable low. Wake runs the startup sequence and restores saved settings. [ESP32-S3 external wakeup](https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/api-reference/system/sleep_modes.html#external-wakeup-ext0)

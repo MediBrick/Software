@@ -23,8 +23,8 @@
 #include "SpirometerPressure.h"
 #include "SpirometerVolume.h"
 
-constexpr auto kWakeButton = GPIO_NUM_9;
-constexpr auto kBoostEnable = static_cast<gpio_num_t>(A5);
+constexpr auto kWakeButton = GPIO_NUM_12;
+constexpr auto kBoostEnable = GPIO_NUM_6;
 constexpr uint32_t kDefaultSerialBaud = 500000;
 constexpr uint32_t kMinSerialBaud = 9600;
 constexpr uint32_t kMaxSerialBaud = 2000000;
@@ -97,6 +97,7 @@ uint16_t flowStartError = NoError;
 int8_t pressureStartError = UUtzinger_ELVH::kOk;
 bool busReady = false;
 bool measurementRequested = false;
+bool flowPowerEnabled = true;
 uint32_t lastStatusMs = 0;
 uint8_t statusTicks = 0;
 
@@ -209,9 +210,10 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "| s: show current settings               | zS / zs: USB reporting on / off        |",
     "| i: startup report and diagnostics      | zB / zb: BLE reporting on / off        |",
     "| x: reboot                              | zA / za: both links on / off           |",
-    "| D9: tap for status or battery          | > / < / .: start, stop, toggle         |",
-    "| D9: hold 2 s, release to sleep         | A: show acquisition status             |",
-    "| D9: press to wake                      | A0 / A1: autostart off / on            |",
+    "| D12: tap for status or battery         | > / < / .: start, stop, toggle         |",
+    "| D12: hold 2 s, release to sleep        | A: show acquisition status             |",
+    "| D12: press to wake                     | A0 / A1: autostart off / on            |",
+    "| B / B0 / B1: flow 5 V status/off/on    |                                        |",
     "|========================================|========================================|",
     "| PERSISTENCE                            | MEASUREMENT MODES                      |",
     "|----------------------------------------|----------------------------------------|",
@@ -585,6 +587,7 @@ const char *bleState() {
 
 const char *flowState() {
   if (!hasFlow(settings.mode)) return "off";
+  if (!flowPowerEnabled) return "power off";
   if (!measurementRequested) return "paused";
   if (!busReady) return "I2C unavailable";
   if (!flowSensor.running()) return "start failed";
@@ -680,7 +683,7 @@ void printBootReport(Print &output) {
                         bootReport.settingsSource == SettingsRead::Invalid ? "defaults (invalid saved settings)" :
                         "defaults";
   output.printf("# Spirometer %s startup from %s using %s.\n", kFirmwareVersion,
-                bootReport.wokeFromButton ? "D9 wake" : "reset", profile);
+                bootReport.wokeFromButton ? "D12 wake" : "reset", profile);
   if (bootReport.clockHz) {
     output.printf("# I2C %lu kHz. OLED %s. MAX17048 %s.\n",
                   static_cast<unsigned long>(bootReport.clockHz / 1000),
@@ -701,6 +704,7 @@ void printBootReport(Print &output) {
 void printSystemInfo(Print &output) {
   printBootReport(output);
   printFlowIdentity(output);
+  output.printf("# D6 flow supply %s.\n", flowPowerEnabled ? "on" : "off");
   output.printf("# Uptime %lu ms. USB %s. BLE %s. I2C %lu kHz.\n",
                 static_cast<unsigned long>(millis()), Serial ? "ready" : "closed", bleState(),
                 static_cast<unsigned long>(busReady ? Wire.getClock() / 1000 : 0));
@@ -742,6 +746,7 @@ bool configureBus(uint32_t clockHz) {
 }
 
 void startFlowAcquisition() {
+  if (!flowPowerEnabled) return;
   if (!busReady && !configureBus(i2cClockHz(settings))) return;
   flowStartError = flowSensor.start(Wire);
   if (flowStartError) {
@@ -760,7 +765,7 @@ void startPressureAcquisition() {
 }
 
 void applyAcquisition(bool retryStale) {
-  if (!measurementRequested || !hasFlow(settings.mode)) {
+  if (!measurementRequested || !hasFlow(settings.mode) || !flowPowerEnabled) {
     volumeCapture.interrupt();
     flowSensor.stop();
   } else if (!flowSensor.running() || (retryStale && !flowSensor.freshSample(micros()))) {
@@ -1043,6 +1048,10 @@ void handleVolumeCommand(const char *command, Print &output) {
       output.println("# Volume needs flow. Select m2 or m3 first.");
       return;
     }
+    if (!flowPowerEnabled) {
+      output.println("# Volume needs flow power. Send B1 first.");
+      return;
+    }
     measurementRequested = true;
     applyAcquisition(true);
     if (!flowSensor.running()) {
@@ -1073,6 +1082,24 @@ void handleVolumeCommand(const char *command, Print &output) {
   printVolumeStatus(output);
 }
 
+void handleFlowPowerCommand(const char *command, Print &output) {
+  if (strcmp(command, "B0") == 0 && flowPowerEnabled) {
+    volumeCapture.interrupt();
+    flowSensor.powerLost();
+    flowStartError = NoError;
+    flowPowerEnabled = false;
+    digitalWrite(kBoostEnable, LOW);
+  } else if (strcmp(command, "B1") == 0 && !flowPowerEnabled) {
+    digitalWrite(kBoostEnable, HIGH);
+    flowPowerEnabled = true;
+    if (measurementRequested && hasFlow(settings.mode)) startFlowAcquisition();
+  } else if (strcmp(command, "B") != 0 && strcmp(command, "B0") != 0 && strcmp(command, "B1") != 0) {
+    output.println("# Use B for flow power status, B0 for off, or B1 for on.");
+    return;
+  }
+  output.printf("# D6 flow supply %s. Flow %s.\n", flowPowerEnabled ? "on" : "off", flowState());
+}
+
 void processCommand(const char *input, CommandReply &output, CommandSource source);
 void processCommand(const char *input, CommandReply &output, CommandSource source) {
   while (*input == ' ' || *input == '\t') ++input;
@@ -1098,6 +1125,7 @@ void processCommand(const char *input, CommandReply &output, CommandSource sourc
   }
   switch (*input) {
     case 'A': handleAcquisitionCommand(input, output); return;
+    case 'B': handleFlowPowerCommand(input, output); return;
     case 'm': handleModeCommand(input, output); return;
     case 'V': handleVolumeCommand(input, output); return;
     case 'Q': handlePressureCommand(input, output); return;
@@ -1189,7 +1217,7 @@ void refreshPanelText(uint32_t now) {
   const auto &battery = panel.battery();
   if (sleepPending) {
     snprintf(lines[0], sizeof(lines[0]), "Going to sleep");
-    snprintf(lines[1], sizeof(lines[1]), "Press D9 to wake");
+    snprintf(lines[1], sizeof(lines[1]), "Press D12 to wake");
   } else if (buttonPressed && buttonRawPressed && !ignoreButtonRelease &&
              now - buttonPressedMs >= kSleepHoldMs) {
     snprintf(lines[0], sizeof(lines[0]), "Release button");
@@ -1220,7 +1248,8 @@ void refreshPanelText(uint32_t now) {
       snprintf(lines[1], sizeof(lines[1]), "Flow %+.1f slm", flow->slm);
     } else {
       snprintf(lines[1], sizeof(lines[1]), "Flow %s",
-               !hasFlow(settings.mode) ? "OFF" : measurementRequested ? (flowSensor.running() ? "WAIT" : "ERR") : "PAUSED");
+               !hasFlow(settings.mode) || !flowPowerEnabled ? "OFF" :
+               measurementRequested ? (flowSensor.running() ? "WAIT" : "ERR") : "PAUSED");
     }
     const auto *pressure = pressureSensor.freshSample(micros());
     if (pressure) {
@@ -1252,11 +1281,11 @@ void servicePanel() {
 
 void restoreAwakePins() {
   // Set the digital latch before switching the held RTC pin back to GPIO.
-  gpio_set_level(kBoostEnable, 1);
+  gpio_set_level(kBoostEnable, flowPowerEnabled);
   rtc_gpio_hold_dis(kBoostEnable);
   rtc_gpio_deinit(kBoostEnable);
   pinMode(kBoostEnable, OUTPUT);
-  digitalWrite(kBoostEnable, HIGH);
+  digitalWrite(kBoostEnable, flowPowerEnabled ? HIGH : LOW);
   rtc_gpio_deinit(kWakeButton);
   pinMode(kWakeButton, INPUT_PULLUP);
 }
@@ -1269,7 +1298,7 @@ void requestSleep() {
   reportingBeforeSleep = dataReporting;
   dataReporting = false;
   if (bleOn || bleChangePending) scheduleBleChange(CommandSource::Usb);
-  constexpr char message[] = "# Entering deep sleep. Press D9 to wake.\n";
+  constexpr char message[] = "# Entering deep sleep. Press D12 to wake.\n";
   if (outputRoom(usbOutput) >= sizeof(message) - 1) usbOutput.push(message, sizeof(message) - 1);
 }
 
@@ -1331,7 +1360,7 @@ void serviceSleepShutdown() {
   sleepPending = false;
   panelTextDirty = true;
   dataReporting = reportingBeforeSleep;
-  if (busReady && hasFlow(settings.mode) && !flowSensor.identity().attempted) {
+  if (busReady && flowPowerEnabled && hasFlow(settings.mode) && !flowSensor.identity().attempted) {
     if (measurementRequested) startFlowAcquisition();
     else flowSensor.readIdentity(Wire);
   }

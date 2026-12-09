@@ -1,11 +1,11 @@
 // Spirometer flow sensor bench test for the Adafruit Feather ESP32-S3.
-// Open USB Serial at 115200. Send r to repeat sensor initialization.
+// Open USB Serial at 115200. Send 1 for power only and r to start readings.
 
 #include <Arduino.h>
 #include <SensirionI2CSfm3300D.h>
 #include <Wire.h>
 
-constexpr int kBoostEnablePin = A5;
+constexpr int kBoostEnablePin = 6; // Feather D6
 constexpr uint32_t kI2cClockHz = 400000;
 constexpr uint32_t kPollIntervalUs = 500;
 constexpr uint32_t kPlotIntervalUs = 50000;
@@ -14,6 +14,7 @@ constexpr uint32_t kReportIntervalUs = 1000000;
 SensirionI2CSfm3300D flowSensor;
 bool busReady = false;
 bool sensorReady = false;
+bool flowPowerEnabled = false;
 uint32_t lastPollUs = 0;
 uint32_t lastPlotUs = 0;
 uint32_t lastReportUs = 0;
@@ -22,8 +23,19 @@ uint32_t readErrors = 0;
 uint32_t maxPollGapUs = 0;
 uint16_t lastReadError = 0;
 
+void printHelp()
+{
+    Serial.printf("D6 flow supply %s. Send 1 for power only, 0 for off, r to start readings, or ? for help.\n",
+                  flowPowerEnabled ? "on" : "off");
+}
+
 void initializeSensor()
 {
+    if (!flowPowerEnabled)
+    {
+        Serial.println("Flow supply is off. Send 1 to power on, then r to start readings.");
+        return;
+    }
     if (!busReady)
     {
         busReady = Wire.begin(SDA, SCL, kI2cClockHz);
@@ -56,15 +68,34 @@ void setup()
 {
     Serial.begin(115200);
     pinMode(kBoostEnablePin, OUTPUT);
-    digitalWrite(kBoostEnablePin, HIGH);
-    initializeSensor();
+    digitalWrite(kBoostEnablePin, LOW);
+    printHelp();
 }
 
 void loop()
 {
-    if (Serial.available() && Serial.read() == 'r')
+    switch (Serial.read())
     {
-        initializeSensor();
+        case '1':
+            if (!flowPowerEnabled)
+            {
+                digitalWrite(kBoostEnablePin, HIGH);
+                flowPowerEnabled = true;
+                Serial.println("D6 flow supply on. Send r to start readings after connecting the sensor.");
+            }
+            break;
+        case '0':
+            sensorReady = false;
+            digitalWrite(kBoostEnablePin, LOW);
+            flowPowerEnabled = false;
+            Serial.println("D6 flow supply off.");
+            break;
+        case 'r':
+            initializeSensor();
+            break;
+        case '?':
+            printHelp();
+            break;
     }
     if (!sensorReady)
     {

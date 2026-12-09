@@ -24,9 +24,11 @@ A full 128×32 OLED refresh sends 512 data bytes and takes at least 11.5 ms at 4
 
 ### SFM3300-D bench test
 
-Open [MediBrick_Spirometer_SFM3300D_Test](MediBrick_Spirometer_SFM3300D_Test/MediBrick_Spirometer_SFM3300D_Test.ino) on the Adafruit Feather ESP32-S3. It enables the board’s 5 V boost regulator on A5 and uses the Feather’s SDA and SCL pins through the Spirometer PCB’s level shifter.
+Open [MediBrick_Spirometer_SFM3300D_Test](MediBrick_Spirometer_SFM3300D_Test/MediBrick_Spirometer_SFM3300D_Test.ino) on the Adafruit Feather ESP32-S3. The board’s 5 V flow regulator on D6 starts off. The sketch uses the Feather’s SDA and SCL pins through the Spirometer PCB’s level shifter.
 
-Open USB Serial at 115200 baud. The sketch prints up to 20 timestamped flow samples per second and one statistics line per second with the measurement window, successful reads, read errors, longest interval between polls, and last error code. Send `r` to repeat initialization. If the sensor locks up, power-cycle the sensor before retrying.
+Open USB Serial at 115200 baud. With the sensor disconnected, send `1` to enable the supply without starting I²C. Measure DC voltage between VDD and GND at the flow sensor connector. Sensirion's datasheet specifies 5.0 V ±5% (4.75–5.25 V) at the sensor. Send `0` and verify the rail is off before connecting the sensor. [SFM3300-D datasheet, section 2.1](https://sensirion.com/media/documents/8ECF0D28/62D13110/Sensirion_Datasheet_SFM3300-AW_SFM3300-D.pdf#page=3)
+
+With the sensor connected, send `1` to enable power, then `r` to initialize the sensor and start readings. The sketch prints up to 20 timestamped flow samples and one statistics line per second. Send `?` for status and help. To recover from a sensor lockup, send `0`, wait for the rail to discharge, then send `1` and `r`.
 
 ### Task List Flow Driver
 
@@ -43,7 +45,7 @@ The `UUtzinger_ELVH` Arduino library uses the caller's `TwoWire` bus and returns
 
 ### ELVH pressure bench test
 
-With power off, fit the `ELVH-M100D-HRND-I-N2A4` in the **3.3 V pressure socket**. Install `UUtzinger_ELVH` with the MediBrick library installer and upload [MediBrick_Spirometer_Pressure_Test](MediBrick_Spirometer_Pressure_Test/MediBrick_Spirometer_Pressure_Test.ino) to the Adafruit Feather ESP32-S3. The sketch configures address `0x28` and a range of −100 to +100 mbar automatically. It runs `Wire` at 100 kHz and enables the 5 V rail on A5 to power the high side of the PCB's I²C level shifter. The pressure socket supplies the ELVH with 3.3 V.ELVH-M100D-HRND-I-N2A4
+With power off, fit the `ELVH-M100D-HRND-I-N2A4` in the **3.3 V pressure socket**. Install `UUtzinger_ELVH` with the MediBrick library installer and upload [MediBrick_Spirometer_Pressure_Test](MediBrick_Spirometer_Pressure_Test/MediBrick_Spirometer_Pressure_Test.ino) to the Adafruit Feather ESP32-S3. The sketch configures address `0x28` and a range of −100 to +100 mbar automatically. It runs `Wire` at 100 kHz. The pressure socket supplies 3.3 V by default. The sketch keeps the separate D6 flow regulator off.
 
 Open USB Serial at 115200 baud. Send `?` for commands or `r` to retry initialization. The test prints pressure in mbar, internal sensor temperature in °C, and the raw counts at 10 readings per second. The once-per-second statistics report successful reads, stale frames, errors, and the most recent driver error in the interval. [Driver return codes](https://github.com/uutzinger/UUtzinger_ELVH/blob/main/API.md#return-codes)
 
@@ -60,7 +62,7 @@ Open USB Serial at 115200 baud. Send `?` for commands or `r` to retry initializa
 ## Spirometer Firmware
 
 - [x] Create the [Spirometer firmware skeleton](Spirometer_Firmware/Spirometer_Firmware.md) using Activity v2 startup, OLED and battery service, sleep, flash settings, and USB and BLE commands and queues. Use uptime and battery CSV to check both links.
-    - [ ] Verify boot, OLED, battery, USB and BLE reporting, settings persistence, and D9 sleep and wake on the Spirometer hardware.
+    - [ ] Verify boot, OLED, battery, USB and BLE reporting, settings persistence, and D12 sleep and wake on the Spirometer hardware.
 - [x] Wire the SFM3300-D driver into the firmware, report flow over USB and BLE, and show cached serial number, article number, and factory calibration in system information.
     - [ ] Verify the sensor identity, signed flow, and shared-bus poll timing in the firmware on the physical Spirometer.
 - [x] Wire the pressure driver with defaults for `ELVH-M100D-HRND-I-N2A4` and add saved address (`Qa`) and transfer function (`Qt`) settings.
@@ -79,4 +81,4 @@ The standard tidal volume is the larger of the inhale and exhale totals. `Vc<fac
 
 ## Cleanup
 
-- [x] Label BMI323, BMM350, BMP581, ELVH, and SFM3300-D in the [ESP32 I²C scan](../ESP32/MediBrick_I2C_Scan/MediBrick_I2C_Scan.ino). For the Spirometer, send `s` at 115200 baud to enable the A5 boost rail before scanning. Expect `0x28` for the ELVH and `0x40` for the SFM3300-D. The scan checks for an address response. Use the pressure and flow bench sketches to verify measurements.
+- [x] Label BMI323, BMM350, BMP581, ELVH, and SFM3300-D in the [ESP32 I²C scan](../ESP32/MediBrick_I2C_Scan/MediBrick_I2C_Scan.ino). For the Spirometer, send `s` at 115200 baud to enable the D6 boost rail before scanning. Expect `0x28` for the ELVH and `0x40` for the SFM3300-D. The scan checks for an address response. Use the pressure and flow bench sketches to verify measurements.

@@ -5,7 +5,7 @@
 #include <UUtzinger_ELVH.h>
 #include <Wire.h>
 
-constexpr int kBoostEnablePin = A5;
+constexpr int kBoostEnablePin = 6; // Feather D6
 constexpr uint32_t kI2cClockHz = 100000;
 constexpr uint32_t kSampleIntervalMs = 100;
 constexpr uint32_t kReportIntervalMs = 1000;
@@ -67,10 +67,10 @@ void initializeSensor()
 void setup()
 {
     Serial.begin(115200);
-    // Power the high side of the PCB's I2C level shifter. The ELVH uses the 3.3 V socket.
+    // The ELVH is on the always-powered 3.3 V socket. Keep the flow supply off.
     pinMode(kBoostEnablePin, OUTPUT);
-    digitalWrite(kBoostEnablePin, HIGH);
-    delay(100); // Allow the boost rail and pressure sensor to settle.
+    digitalWrite(kBoostEnablePin, LOW);
+    delay(100); // Allow the pressure sensor to settle.
 
     printHelp();
     initializeSensor();
