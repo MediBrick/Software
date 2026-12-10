@@ -7,11 +7,14 @@
  */
 
 #include <Arduino.h>
+#include <Ticker.h>
 #include <Wire.h>
 
 constexpr uint32_t kI2cClockHz = 100000;
 constexpr uint16_t kI2cTimeoutMs = 50;
 constexpr uint32_t kScanIntervalMs = 5000;
+constexpr uint32_t kLedOnMs = 200;
+constexpr uint32_t kLedCycleMs = 1000;
 constexpr int kSpirometerBoostEnablePin = 6; // Feather D6
 
 struct KnownDevice {
@@ -41,6 +44,13 @@ constexpr KnownDevice kKnownDevices[] = {
 
 bool busReady = false;
 uint32_t lastScanMs = 0;
+Ticker statusLed;
+
+void updateStatusLed() {
+  static uint32_t elapsedMs = 0;
+  elapsedMs = (elapsedMs + kLedOnMs) % kLedCycleMs;
+  digitalWrite(LED_BUILTIN, elapsedMs < kLedOnMs ? HIGH : LOW);
+}
 
 const char *deviceName(uint8_t address) {
   for (const KnownDevice &device : kKnownDevices) {
@@ -77,6 +87,9 @@ void scanBus() {
 }
 
 void setup() {
+  pinMode(LED_BUILTIN, OUTPUT);
+  digitalWrite(LED_BUILTIN, HIGH);
+  statusLed.attach_ms(kLedOnMs, updateStatusLed); // Keep blinking during I2C scans.
   Serial.begin(115200);
   delay(2000);
   Serial.println("MediBrick I2C scanner. Device names are based on address.");

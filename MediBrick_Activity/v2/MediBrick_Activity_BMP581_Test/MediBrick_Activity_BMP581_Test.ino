@@ -1,5 +1,5 @@
 // Activity v2 BMP581 bench test for Feather ESP32-S3. Use USB Serial at 115200.
-// Send i to acquire from the pulsed data-ready interrupt on D9 or p to poll.
+// Starts in polling mode. Send ? for serial commands.
 // The first successful sample establishes the pressure baseline. A once-per-second
 // report shows pressure, change from baseline, die temperature, and sample timing.
 
@@ -13,8 +13,10 @@ constexpr unsigned long kPollIntervalMs = 5;
 constexpr unsigned long kReportIntervalMs = 1000;
 
 BMP581 barometer;
+bool busReady = false;
 bool sensorReady = false;
 bool useInterrupt = false;
+bool streaming = true;
 
 struct InterruptSnapshot
 {
@@ -31,6 +33,7 @@ unsigned long lastPollMs = 0;
 unsigned long lastReportMs = 0;
 unsigned long lastReportedSamples = 0;
 unsigned long sampleCount = 0;
+float sampleRateHz = 0;
 unsigned long readErrors = 0;
 int8_t lastReadError = BMP5_OK;
 
@@ -171,13 +174,69 @@ void readWhenReady(unsigned long edgeTimeUs)
     ++sampleCount;
 }
 
-// Switches between polling and interrupts by attaching or detaching the GPIO handler.
-// The sensor continues to generate data-ready status in both modes.
-void handleModeCommand()
+void printHelp()
 {
-    const int command = Serial.read();
-    if (command == 'i' && !useInterrupt)
+    Serial.println("Activity Brick v2 BMP581 test");
+    Serial.println("  ?  Show this help");
+    Serial.println("  i  Switch to interrupt acquisition using data-ready on D9");
+    Serial.println("  p  Switch to polling acquisition");
+    Serial.println("  z  Toggle streaming. Acquisition continues.");
+    Serial.println("  s  Print one status line with the latest pressure and temperature");
+    Serial.println("  r  Reinitialize the BMP581 with the board settings");
+}
+
+void printStatus(bool showMeasurement)
+{
+    Serial.printf("%-9s samples=%10lu rate=%6.1f Hz edges=%10lu missed_edges=%10lu errors=%8lu last_error=%4d",
+                  useInterrupt ? "interrupt" : "polling", sampleCount, sampleRateHz,
+                  snapshotInterrupt().count, missedInterrupts, readErrors, lastReadError);
+    if (showMeasurement)
     {
+        Serial.printf(" t_us=%10lu pressure=%10.2f Pa delta=%9.2f Pa die_temp=%7.2f C\n",
+                      sampleTimeUs, sample.pressure, sample.pressure - baselinePressurePa,
+                      sample.temperature);
+    }
+    else
+    {
+        Serial.println(" (no fresh sample)");
+    }
+}
+
+// Switches acquisition mode without changing the sensor's data-ready output.
+// The sensor continues to generate data-ready status in both modes.
+void handleCommand(int command)
+{
+    if (command == '?')
+    {
+        printHelp();
+    }
+    else if (command == 'z')
+    {
+        streaming = !streaming;
+        Serial.printf("BMP581 streaming %s.\n", streaming ? "on" : "off");
+    }
+    else if (command == 's')
+    {
+        if (sensorReady) printStatus(sampleCount != 0);
+        else Serial.println("BMP581 unavailable.");
+    }
+    else if (command == 'r' && busReady)
+    {
+        sensorReady = initializeBarometer();
+        servicedInterrupts = snapshotInterrupt().count;
+    }
+    else if (command == 'i')
+    {
+        if (!sensorReady)
+        {
+            Serial.println("BMP581 unavailable. Send r to retry sensor setup.");
+            return;
+        }
+        if (useInterrupt)
+        {
+            Serial.printf("Interrupt mode already active on GPIO%u.\n", kDataReady);
+            return;
+        }
         servicedInterrupts = snapshotInterrupt().count;
         attachInterrupt(digitalPinToInterrupt(kDataReady), onDataReady, RISING);
         useInterrupt = true;
@@ -202,22 +261,10 @@ void printReport(unsigned long nowMs)
     }
 
     const unsigned long freshSamples = sampleCount - lastReportedSamples;
-    Serial.printf("%s samples=%lu rate=%.1f Hz edges=%lu missed_edges=%lu errors=%lu last_error=%d",
-                  useInterrupt ? "interrupt" : "polling", sampleCount,
-                  freshSamples * 1000.0 / elapsedMs, snapshotInterrupt().count,
-                  missedInterrupts, readErrors, lastReadError);
-    if (freshSamples > 0)
-    {
-        Serial.printf(" t_us=%lu pressure=%.2f Pa delta=%.2f Pa die_temp=%.2f C\n",
-                      sampleTimeUs, sample.pressure, sample.pressure - baselinePressurePa,
-                      sample.temperature);
-    }
-    else
-    {
-        Serial.println(" (no fresh sample)");
-    }
+    sampleRateHz = freshSamples * 1000.0 / elapsedMs;
     lastReportMs = nowMs;
     lastReportedSamples = sampleCount;
+    if (streaming) printStatus(freshSamples > 0);
 }
 
 // Starts USB Serial and the shared I2C bus, then configures the barometer.
@@ -229,9 +276,10 @@ void setup()
     {
         delay(1);
     }
-    Serial.println("Activity Brick v2 BMP581 test. Send p for polling or i for interrupt.");
+    printHelp();
     pinMode(kDataReady, INPUT);
-    if (!Wire.begin(Board::I2c::kSda, Board::I2c::kScl, Board::I2c::kClockHz))
+    busReady = Wire.begin(Board::I2c::kSda, Board::I2c::kScl, Board::I2c::kClockHz);
+    if (!busReady)
     {
         Serial.println("I2C initialization failed.");
         return;
@@ -244,13 +292,13 @@ void setup()
 // and reports the latest measurements once per second.
 void loop()
 {
+    handleCommand(Serial.read());
     if (!sensorReady)
     {
-        delay(1000);
+        delay(5);
         return;
     }
 
-    handleModeCommand();
     const unsigned long nowMs = millis();
     if (useInterrupt)
     {

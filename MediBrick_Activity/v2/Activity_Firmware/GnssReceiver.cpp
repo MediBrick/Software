@@ -29,6 +29,11 @@ bool GnssReceiver::requestPower(bool on)
 bool GnssReceiver::requestedOn() const
 { return (powerCommand & 1U) != 0; }
 
+void GnssReceiver::requestRate(uint8_t hz)
+{
+    if (hz >= 1 && hz <= kMaxRateHz) requestedRateHz_.store(hz);
+}
+
 bool GnssReceiver::powerIsOff()
 {
     const Status current = status();
@@ -92,6 +97,10 @@ void GnssReceiver::changeState(State state, const char *errorOperation)
     if (state == State::Off || state == State::Settling) {
         status_.havePvt = false;
         status_.versionKnown = false;
+        status_.sampleIntervalUs = 0;
+        status_.configuredRateHz = 0;
+        rateSampleReady = false;
+        failedRateHz = 0;
     }
     portEXIT_CRITICAL(&statusLock);
 }
@@ -129,8 +138,7 @@ void GnssReceiver::configure()
             break;
         case ConfigStep::Rate:
             operation = "set navigation frequency";
-            ok = receiver.setNavigationFrequency(GnssBoard::MaxM10s::kNavigationHz,
-                                                 VAL_LAYER_RAM, kCommandWaitMs);
+            ok = applyRate(requestedRateHz_.load());
             configStep = ConfigStep::Divider;
             break;
         case ConfigStep::Divider:
@@ -170,6 +178,18 @@ void GnssReceiver::configure()
     }
 }
 
+bool GnssReceiver::applyRate(uint8_t hz)
+{
+    if (!receiver.setNavigationFrequency(hz, VAL_LAYER_RAM, kCommandWaitMs)) return false;
+    portENTER_CRITICAL(&statusLock);
+    status_.configuredRateHz = hz;
+    status_.sampleIntervalUs = 0;
+    portEXIT_CRITICAL(&statusLock);
+    rateSampleReady = false;
+    failedRateHz = 0;
+    return true;
+}
+
 void GnssReceiver::service()
 {
     const uint32_t now = millis();
@@ -201,10 +221,20 @@ void GnssReceiver::service()
         case State::Configuring:
             configure();
             break;
-        case State::Receiving:
+        case State::Receiving: {
+            const uint8_t requested = requestedRateHz_.load();
+            if (requested != status_.configuredRateHz &&
+                (requested != failedRateHz || now - rateFailedMs >= kRetryMs) && !applyRate(requested)) {
+                failedRateHz = requested;
+                rateFailedMs = millis();
+                portENTER_CRITICAL(&statusLock);
+                status_.lastErrorOperation = "change navigation frequency";
+                portEXIT_CRITICAL(&statusLock);
+            }
             receiver.checkUblox();
             receiver.checkCallbacks();
             break;
+        }
     }
 }
 
@@ -215,6 +245,13 @@ void GnssReceiver::savePvt(const UBX_NAV_PVT_data_t &pvt)
     const uint32_t receivedUs = micros();
     const uint32_t receivedMs = millis();
     portENTER_CRITICAL(&statusLock);
+    const uint32_t intervalUs = receivedUs - status_.receivedUs;
+    if (rateSampleReady && intervalUs > 0 && intervalUs < kPvtTimeoutMs * 1000UL) {
+        status_.sampleIntervalUs = intervalUs;
+    } else {
+        status_.sampleIntervalUs = 0;
+    }
+    rateSampleReady = true;
     status_.pvt = pvt;
     status_.receivedUs = receivedUs;
     status_.receivedMs = receivedMs;

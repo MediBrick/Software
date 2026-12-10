@@ -15,11 +15,12 @@
  * Open USB Serial at the configured baud (115200 by default) and keep the
  * brick still during startup.
  * CSV rows report samples. Lines prefixed with # report setup and timing.
- * Send v to toggle velocity/position columns or z to zero relative position.
+ * Send ? for the serial commands.
  * Confirm the rates, axis signs, and stillness on the assembled board.
  */
 
 #include <Arduino.h>
+#include <cmath>
 #include <UUtzinger_BMI323.h>
 #include <UUtzinger_BMM350.h>
 #include <UUtzinger_Fusion.h>
@@ -47,7 +48,8 @@ constexpr uint32_t kPrintEvery = 4; // Print one row per N IMU samples.
 constexpr bool kShowMotionAtStartup = false;
 
 // Replace the default identity calibrations with measurements in native sensor axes.
-// Inertial order is offset, sensitivity, misalignment. Magnetic order is hard iron, soft iron.
+// Inertial fields are offset and sensitivity. Magnetic fields are hardIron,
+// softIron, sensitivity, and the residual body-frame misalignment rotation.
 const FusionSettings kFusionSettings{
     2,         // Maximum magnetic age in sample periods (80 ms at 25 Hz).
     250000,    // If gyr and acc are below threshold for 250ms device is still (us).
@@ -91,6 +93,16 @@ public:
         FusionVector gyroDps{};
         FusionVector accelG{};
         bool moving = false;
+    };
+
+    struct TurnMeasurement
+    {
+        bool active = false;
+        uint32_t previousUs = 0;
+        float previousGyroZDps = 0;
+        float startYawDeg = 0;
+        float gyroTurnDeg = 0;
+        uint32_t gaps = 0;
     };
 
     // Configure and verify both sensors before turning on their interrupt outputs.
@@ -150,8 +162,23 @@ public:
     uint8_t magChipId() const { return magnetometer.chipId(); }
     const Stats& stats() const { return stats_; }
     const Sample& lastSample() const { return lastSample_; }
+    bool lastSampleReady() const { return lastSampleReady_; }
     const UUtzinger_Fusion& filter() const { return fusion; }
     void resetPosition() { fusion.motion().resetPosition(); }
+    const TurnMeasurement& turn() const { return turn_; }
+    void startTurn()
+    {
+        turn_ = {true, lastSample_.timestampUs, lastSample_.gyroDps.axis.z, fusion.eulerDegrees().angle.yaw};
+    }
+    void stopTurn() { turn_.active = false; }
+
+    bool latestMagneticField(FusionVector& native, FusionVector& body) const
+    {
+        if (!latestMag.valid) return false;
+        native = latestNativeField_;
+        body = latestMag.sample.field;
+        return true;
+    }
 
 private:
     static constexpr uint32_t kPairTimeoutUs = 1000000UL / Board::Bmi323::kSampleRateHz;
@@ -328,10 +355,10 @@ private:
             return;
         }
 
-        // Calibrate in sensor axes, then map the field into body axes.
-        const FusionVector nativeField{{sample.x_uT, sample.y_uT, sample.z_uT}};
+        // Apply native correction, nominal mount, and residual magnetic alignment.
+        latestNativeField_ = {{sample.x_uT, sample.y_uT, sample.z_uT}};
         previousMag = latestMag;
-        latestMag.sample = {magToBody.apply(settings_.magCalibration.apply(nativeField)), magTimeUs};
+        latestMag.sample = {settings_.magCalibration.apply(latestNativeField_, magToBody), magTimeUs};
         latestMag.valid = true;
         ++stats_.magSamples;
     }
@@ -438,6 +465,14 @@ private:
         const FusionVector nativeGyro{{sample.gx_dps, sample.gy_dps, sample.gz_dps}};
         const FusionVector accel = imuToBody.apply(settings_.accelCalibration.apply(nativeAccel));
         const FusionVector gyro = imuToBody.apply(settings_.gyroCalibration.apply(nativeGyro));
+        if (turn_.active)
+        {
+            const uint32_t elapsedUs = imuTimeUs - turn_.previousUs;
+            if (elapsedUs > kPairTimeoutUs * 3 / 2) ++turn_.gaps;
+            else turn_.gyroTurnDeg += (turn_.previousGyroZDps + gyro.axis.z) * (0.5e-6f * elapsedUs);
+            turn_.previousUs = imuTimeUs;
+            turn_.previousGyroZDps = gyro.axis.z;
+        }
         const bool sampleMoving = detectMotion(imuTimeUs, gyro, accel);
         lastSample_ = {imuTimeUs, gyro, accel, sampleMoving};
         // Choose a mag sample no newer than this IMU pair, or continue without mag feedback.
@@ -451,12 +486,15 @@ private:
         {
             ++stats_.fusionSkipped;
         }
-        return result == UUtzinger_Fusion::UpdateResult::Updated;
+        lastSampleReady_ = result == UUtzinger_Fusion::UpdateResult::Updated;
+        return lastSampleReady_;
     }
 
     FusionSettings settings_{};
     Stats stats_{};
     Sample lastSample_{};
+    bool lastSampleReady_ = false;
+    TurnMeasurement turn_{};
     UUtzinger_BMI323 imu;
     UUtzinger_BMM350 magnetometer;
     UUtzinger_Fusion fusion;
@@ -477,20 +515,27 @@ private:
     uint32_t magLastAttemptUs = 0;
     MagneticReading latestMag;
     MagneticReading previousMag;
+    FusionVector latestNativeField_{};
     uint32_t lastMovingUs = 0;
     bool moving = false;
 };
 
 FusionAcquisition acquisition;
 bool showMotionEstimates = kShowMotionAtStartup;
+bool streaming = true;
+float imuRateHz = 0;
+float magRateHz = 0;
 
 // Prints the CSV column names for the current output mode.
 void printHeader()
 {
-    Serial.print("time_us,roll_deg,pitch_deg,yaw_deg,moving,startup,mag_fresh,mag_used,an_mps2,ae_mps2,ad_mps2");
+    Serial.printf("%10s,%9s,%9s,%9s,%6s,%7s,%9s,%8s,%10s,%10s,%10s",
+                  "time_us", "roll_deg", "pitch_deg", "yaw_deg", "moving", "startup",
+                  "mag_fresh", "mag_used", "an_mps2", "ae_mps2", "ad_mps2");
     if (showMotionEstimates)
     {
-        Serial.print(",vn_mps,ve_mps,vd_mps,pn_m,pe_m,pd_m");
+        Serial.printf(",%12s,%12s,%12s,%12s,%12s,%12s",
+                      "vn_mps", "ve_mps", "vd_mps", "pn_m", "pe_m", "pd_m");
     }
     Serial.println();
 }
@@ -504,7 +549,7 @@ void printSample(uint32_t timeUs, bool moving)
     const auto acceleration = state.earthAccelerationMps2.axis;
     const bool freshMag = fusion.hasFreshMagnetometer();
     const bool magUsed = freshMag && !fusion.diagnostics().magnetometerIgnored;
-    Serial.printf("%lu,%.2f,%.2f,%.2f,%u,%u,%u,%u,%.4f,%.4f,%.4f",
+    Serial.printf("%10lu,%9.2f,%9.2f,%9.2f,%6u,%7u,%9u,%8u,%10.4f,%10.4f,%10.4f",
                   static_cast<unsigned long>(timeUs), angles.roll, angles.pitch, angles.yaw,
                   static_cast<unsigned>(moving), static_cast<unsigned>(fusion.flags().startup),
                   static_cast<unsigned>(freshMag), static_cast<unsigned>(magUsed),
@@ -513,13 +558,50 @@ void printSample(uint32_t timeUs, bool moving)
     {
         const auto velocity = state.velocityMps.axis;
         const auto position = state.positionM.axis;
-        Serial.printf(",%.4f,%.4f,%.4f,%.4f,%.4f,%.4f",
+        Serial.printf(",%12.4f,%12.4f,%12.4f,%12.4f,%12.4f,%12.4f",
                       velocity.x, velocity.y, velocity.z, position.x, position.y, position.z);
     }
     Serial.println();
 }
 
-// Reports measured sensor rates and cumulative acquisition errors once per second.
+void printHelp()
+{
+    Serial.println("# Activity Brick v2 Fusion test");
+    Serial.println("#   ?  Show this help");
+    Serial.println("#   z  Pause or resume serial streaming. Acquisition and Fusion continue.");
+    Serial.println("#   s  Show sensor rates, counters, and the latest Fusion sample");
+    Serial.println("#   v  Toggle velocity and relative position columns");
+    Serial.println("#   Z  Zero relative position");
+    Serial.println("#   d  Start or finish a level turn comparison");
+    Serial.println("# Keep the brick still until startup=0.");
+}
+
+void printTurnField()
+{
+    FusionVector native{}, body{};
+    if (acquisition.latestMagneticField(native, body))
+    {
+        Serial.printf("# Field uT native=(%+.2f,%+.2f,%+.2f) body=(%+.2f,%+.2f,%+.2f) magnitude=%.2f\n",
+                      native.axis.x, native.axis.y, native.axis.z, body.axis.x, body.axis.y, body.axis.z,
+                      std::sqrt(FusionVectorNormSquared(native)));
+    }
+    else Serial.println("# No recent magnetic field sample.");
+}
+
+void printStatus()
+{
+    const auto& stats = acquisition.stats();
+    Serial.printf("# imu_hz=%.1f mag_hz=%.1f imu_edges=%lu mag_edges=%lu imu_missed=%lu mag_missed=%lu "
+                  "imu_errors=%lu mag_errors=%lu imu_last=%d mag_last=%d fusion_skipped=%lu fusion_gaps=%lu\n",
+                  imuRateHz, magRateHz,
+                  static_cast<unsigned long>(stats.imuEdges), static_cast<unsigned long>(stats.magEdges),
+                  static_cast<unsigned long>(stats.imuMissed), static_cast<unsigned long>(stats.magMissed),
+                  static_cast<unsigned long>(stats.imuErrors), static_cast<unsigned long>(stats.magErrors),
+                  stats.lastImuError, stats.lastMagError, static_cast<unsigned long>(stats.fusionSkipped),
+                  static_cast<unsigned long>(stats.fusionGaps));
+}
+
+// Update rates every second even while automatic reports are muted.
 void reportRates()
 {
     static uint32_t previousMs = millis();
@@ -527,23 +609,79 @@ void reportRates()
     static uint32_t previousMagSamples = 0;
     const uint32_t nowMs = millis();
     const uint32_t elapsedMs = nowMs - previousMs;
-    if (elapsedMs < 1000)
-    {
-        return;
-    }
+    if (elapsedMs < 1000) return;
+
     const auto& stats = acquisition.stats();
-    Serial.printf("# imu_hz=%.1f mag_hz=%.1f imu_edges=%lu mag_edges=%lu imu_missed=%lu mag_missed=%lu "
-                  "imu_errors=%lu mag_errors=%lu imu_last=%d mag_last=%d fusion_skipped=%lu fusion_gaps=%lu\n",
-                  (stats.imuSamples - previousImuSamples) * 1000.0 / elapsedMs,
-                  (stats.magSamples - previousMagSamples) * 1000.0 / elapsedMs,
-                  static_cast<unsigned long>(stats.imuEdges), static_cast<unsigned long>(stats.magEdges),
-                  static_cast<unsigned long>(stats.imuMissed), static_cast<unsigned long>(stats.magMissed),
-                  static_cast<unsigned long>(stats.imuErrors), static_cast<unsigned long>(stats.magErrors),
-                  stats.lastImuError, stats.lastMagError, static_cast<unsigned long>(stats.fusionSkipped),
-                  static_cast<unsigned long>(stats.fusionGaps));
+    imuRateHz = (stats.imuSamples - previousImuSamples) * 1000.0f / elapsedMs;
+    magRateHz = (stats.magSamples - previousMagSamples) * 1000.0f / elapsedMs;
     previousMs = nowMs;
     previousImuSamples = stats.imuSamples;
     previousMagSamples = stats.magSamples;
+    if (streaming && Serial) printStatus();
+}
+
+void handleCommand(int command)
+{
+    switch (command)
+    {
+        case '?':
+            printHelp();
+            break;
+        case 'z':
+            streaming = !streaming;
+            Serial.printf("# Fusion streaming %s.\n", streaming ? "on" : "off");
+            if (streaming && acquisition.isReady()) printHeader();
+            break;
+        case 's':
+            if (!acquisition.isReady())
+            {
+                Serial.println("# Fusion acquisition unavailable.");
+                break;
+            }
+            printStatus();
+            if (acquisition.lastSampleReady())
+            {
+                const auto& sample = acquisition.lastSample();
+                if (!streaming) printHeader();
+                printSample(sample.timestampUs, sample.moving);
+            }
+            break;
+        case 'v':
+            showMotionEstimates = !showMotionEstimates;
+            Serial.printf("# Velocity and position columns %s.\n", showMotionEstimates ? "on" : "off");
+            if (streaming && acquisition.isReady()) printHeader();
+            break;
+        case 'Z':
+            if (acquisition.isReady())
+            {
+                acquisition.resetPosition();
+                Serial.println("# Relative position zeroed.");
+            }
+            break;
+        case 'd':
+            if (acquisition.turn().active)
+            {
+                acquisition.stopTurn();
+                const auto& turn = acquisition.turn();
+                const float yaw = acquisition.filter().eulerDegrees().angle.yaw;
+                Serial.printf("# Turn start=%.2f end=%.2f fused=%+.2f deg gyro_z=%+.2f deg gyro_gaps=%lu\n",
+                              turn.startYawDeg, yaw, std::remainder(yaw - turn.startYawDeg, 360.0f),
+                              turn.gyroTurnDeg, static_cast<unsigned long>(turn.gaps));
+            }
+            else
+            {
+                if (!acquisition.lastSampleReady() || acquisition.filter().flags().startup)
+                {
+                    Serial.println("# Wait for a Fusion sample with startup=0.");
+                    break;
+                }
+                acquisition.startTurn();
+                Serial.printf("# Turn start yaw=%.2f deg. Keep the brick level, then send d again.\n",
+                              acquisition.turn().startYawDeg);
+            }
+            printTurnField();
+            break;
+    }
 }
 
 // Starts USB and sensor acquisition, then prints the active bench profile.
@@ -555,7 +693,7 @@ void setup()
     {
         delay(1);
     }
-    Serial.println("# Keep the brick still during startup. v toggles velocity and position. z zeros position.");
+    printHelp();
     if (!Wire.begin(Board::I2c::kSda, Board::I2c::kScl, Board::I2c::kClockHz))
     {
         Serial.println("# I2C initialization failed.");
@@ -578,27 +716,17 @@ void setup()
 // Services sensor events, decimates bench CSV rows, and handles local test commands.
 void loop()
 {
+    handleCommand(Serial.read());
     if (!acquisition.isReady())
     {
         delay(10);
         return;
     }
 
-    if (acquisition.service() && acquisition.stats().imuSamples % kPrintEvery == 0 && Serial)
+    if (acquisition.service() && streaming && acquisition.stats().imuSamples % kPrintEvery == 0 && Serial)
     {
         const auto& sample = acquisition.lastSample();
         printSample(sample.timestampUs, sample.moving);
-    }
-    const int command = Serial.read();
-    if (command == 'v')
-    {
-        showMotionEstimates = !showMotionEstimates;
-        printHeader();
-    }
-    else if (command == 'z')
-    {
-        acquisition.resetPosition();
-        Serial.println("# Relative position zeroed.");
     }
     reportRates();
     delay(1);

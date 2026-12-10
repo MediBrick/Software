@@ -21,6 +21,7 @@
 #include <esp_sleep.h>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
 
 #include "../ActivityBrickV2Board.h"
 #include "ActivityPanel.h"
@@ -55,13 +56,8 @@ constexpr uint32_t kButtonDebounceMs = 50;
 constexpr uint32_t kSleepHoldMs = 2000;
 constexpr double kStandardSeaLevelMbar = 1013.25;
 
-// The default calibration is identity. Enter measured coefficients in native sensor axes.
-const SensorCalibration kSensorCalibration{};
-// Still (not moving) Settings
 constexpr uint32_t kMaxMagAgePeriods = 2; // Accept magnetic readings up to two BMM350 periods old.
-constexpr uint32_t kStillTimeUs = 250000; // Stay within both thresholds for 250 ms before declaring stillness.
-constexpr float    kStillGyroDps = 3.0f;  // Angular rate magnitude threshold in degrees per second.
-constexpr float    kStillAccelG = 0.06f;  // Acceleration magnitude threshold after removing gravity, in g.
+constexpr uint32_t kMaxStillQuietMs = (UINT32_MAX / 2) / 1000; // Within half the microsecond counter range.
 
 struct LinkSettings {
   uint8_t bleEnabled = 0;
@@ -74,11 +70,25 @@ struct LinkSettings {
 };
 
 enum class CommandSource { Usb, Ble };
-enum class MeasurementMode : uint8_t { Off, Ahrs, AhrsBarometer, Gnss, All };
+enum class MeasurementMode : uint8_t { Off, Ahrs, AhrsBarometer, Gnss, All, Fusion, FusionBarometer, FusionAll };
+
+struct FusionSettings {
+  uint8_t useMagnetometer = 1;
+  uint8_t useCalibration = 1;
+  uint8_t motionOutput = 0;
+  uint8_t reserved = 0;
+  SensorCalibration calibration{};
+};
+
+struct StillnessSettings {
+  float accelG = 0.06f;
+  float gyroDps = 3.0f;
+  uint32_t quietMs = 250;
+};
 
 // Persist one versioned record for sensor, link, and measurement settings.
 struct Settings {
-  uint8_t version = 4;
+  uint8_t version = 9;
   uint8_t imuOdr = Board::Bmi323::kOdrSetting;
   uint8_t accelRange = Board::Bmi323::kAccelRangeSetting;
   uint8_t gyroRange = Board::Bmi323::kGyroRangeSetting;
@@ -94,8 +104,11 @@ struct Settings {
   MeasurementMode mode = MeasurementMode::AhrsBarometer;
   uint8_t autostart = 1;
   uint8_t fastI2c = 0;
-  uint8_t reserved[2]{}; // Keep the saved byte layout independent of compiler padding.
+  uint8_t gnssRateHz = GnssBoard::MaxM10s::kNavigationHz;
+  uint8_t reserved = 0; // Preserve the flash record layout.
   uint32_t hostSerialBaud = kDefaultSerialBaud;
+  FusionSettings fusion{};
+  StillnessSettings stillness{};
 };
 
 constexpr Settings kDefaultSettings{};
@@ -105,33 +118,61 @@ constexpr uint16_t kGyroRanges[] = {125, 250, 500, 1000, 2000};
 constexpr size_t kV1SettingsBytes = 12;
 constexpr size_t kV2SettingsBytes = 43;
 constexpr size_t kV3SettingsBytes = 45;
+constexpr size_t kV4SettingsBytes = 52;
+constexpr size_t kV5SettingsBytes = 236;
+constexpr size_t kV6ToV8SettingsBytes = 200;
+struct LegacyV5Calibration {
+  FusionVector offset;
+  FusionVector sensitivity;
+  FusionMatrix matrix;
+};
+struct LegacyV5Fusion {
+  uint8_t useMagnetometer;
+  uint8_t useCalibration;
+  uint8_t reserved[2];
+  LegacyV5Calibration accel;
+  LegacyV5Calibration gyro;
+  LegacyV5Calibration mag;
+};
 static_assert(offsetof(Settings, links) == kV1SettingsBytes &&
               offsetof(Settings, mode) == kV2SettingsBytes &&
               offsetof(Settings, fastI2c) == kV3SettingsBytes &&
-              offsetof(Settings, hostSerialBaud) == 48 && sizeof(Settings) == 52,
+              offsetof(Settings, hostSerialBaud) == 48 &&
+              offsetof(Settings, fusion) == kV4SettingsBytes &&
+              offsetof(FusionSettings, calibration) == 4 &&
+              offsetof(Settings, stillness) == kV6ToV8SettingsBytes && sizeof(Settings) == 212 &&
+              offsetof(LegacyV5Fusion, accel) == 4 && sizeof(LegacyV5Fusion) == kV5SettingsBytes - kV4SettingsBytes,
               "Update the NVS schema when the settings layout changes.");
 
 enum class SettingsRead { Loaded, Missing, Invalid };
 
 const char *measurementModeName(MeasurementMode mode);
 const char *measurementModeName(MeasurementMode mode) {
-  static constexpr const char *names[] = {"Off", "AHRS", "AHRS + Barometer", "GNSS", "AHRS + Barometer + GNSS"};
+  static constexpr const char *names[] = {"Off", "AHRS", "AHRS + Barometer", "GNSS", "AHRS + Barometer + GNSS",
+                                         "Fusion", "Fusion + Barometer", "Fusion + Barometer + GNSS"};
   return names[static_cast<uint8_t>(mode)];
+}
+
+bool modeUsesFusionOutput(MeasurementMode mode);
+bool modeUsesFusionOutput(MeasurementMode mode) {
+  return mode >= MeasurementMode::Fusion;
 }
 
 bool modeHasAhrs(MeasurementMode mode);
 bool modeHasAhrs(MeasurementMode mode) {
-  return mode == MeasurementMode::Ahrs || mode == MeasurementMode::AhrsBarometer || mode == MeasurementMode::All;
+  return mode == MeasurementMode::Ahrs || mode == MeasurementMode::AhrsBarometer ||
+         mode == MeasurementMode::All || modeUsesFusionOutput(mode);
 }
 
 bool modeHasBarometer(MeasurementMode mode);
 bool modeHasBarometer(MeasurementMode mode) {
-  return mode == MeasurementMode::AhrsBarometer || mode == MeasurementMode::All;
+  return mode == MeasurementMode::AhrsBarometer || mode == MeasurementMode::All ||
+         mode == MeasurementMode::FusionBarometer || mode == MeasurementMode::FusionAll;
 }
 
 bool modeHasGnss(MeasurementMode mode);
 bool modeHasGnss(MeasurementMode mode) {
-  return mode == MeasurementMode::Gnss || mode == MeasurementMode::All;
+  return mode == MeasurementMode::Gnss || mode == MeasurementMode::All || mode == MeasurementMode::FusionAll;
 }
 
 uint32_t imuRateHz(const Settings &s) {
@@ -155,11 +196,67 @@ bool validBleName(const char *name) {
   return true;
 }
 
+bool validOffsetAndSensitivity(FusionVector offsets, FusionVector sensitivities) {
+  for (float offset : offsets.array) {
+    if (!std::isfinite(offset)) return false;
+  }
+  for (float sensitivity : sensitivities.array) {
+    if (!std::isfinite(sensitivity) || sensitivity <= 0) return false;
+  }
+  return true;
+}
+
+double matrixDeterminant(const FusionMatrix &matrix) {
+  const auto &m = matrix.array;
+  const double a = m[0], b = m[1], c = m[2];
+  const double d = m[3], e = m[4], f = m[5];
+  const double g = m[6], h = m[7], i = m[8];
+  return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+}
+
+bool validMagAlignment(const FusionMatrix &rotation) {
+  // Allow for roundoff in printed rotation coefficients.
+  constexpr double tolerance = 0.001;
+  for (size_t row = 0; row < 3; ++row) {
+    for (size_t other = row; other < 3; ++other) {
+      double dot = 0;
+      for (size_t axis = 0; axis < 3; ++axis) {
+        dot += static_cast<double>(rotation.array[3 * row + axis]) * rotation.array[3 * other + axis];
+      }
+      if (!(std::fabs(dot - (row == other ? 1.0 : 0.0)) <= tolerance)) return false;
+    }
+  }
+  return matrixDeterminant(rotation) > 0;
+}
+
+bool validFusionSettings(const FusionSettings &config) {
+  const auto &accel = config.calibration.accelCalibration;
+  const auto &gyro = config.calibration.gyroCalibration;
+  const auto &mag = config.calibration.magCalibration;
+  if (config.useMagnetometer > 1 || config.useCalibration > 1 || config.motionOutput > 1 ||
+      !validOffsetAndSensitivity(accel.offset, accel.sensitivity) ||
+      !validOffsetAndSensitivity(gyro.offset, gyro.sensitivity) ||
+      !validOffsetAndSensitivity(mag.hardIron, mag.sensitivity)) return false;
+  for (float value : mag.softIron.array) {
+    if (!std::isfinite(value)) return false;
+  }
+  return matrixDeterminant(mag.softIron) != 0 && validMagAlignment(mag.misalignment);
+}
+
+bool validStillness(const StillnessSettings &s) {
+  const float accelSquared = s.accelG * s.accelG;
+  const float gyroSquared = s.gyroDps * s.gyroDps;
+  return s.accelG > 0 && accelSquared > 0 && std::isfinite(accelSquared) &&
+         s.gyroDps > 0 && gyroSquared > 0 && std::isfinite(gyroSquared) &&
+         s.quietMs <= kMaxStillQuietMs;
+}
+
 // Keep both IMU channels active for paired Fusion input. Check the low-power
 // averaging limit and reject BMM350 combinations Bosch would silently reduce.
 bool validSettings(const Settings &s) {
   if (s.version != kDefaultSettings.version ||
-      s.mode > MeasurementMode::All || s.autostart > 1 ||
+      s.mode > MeasurementMode::FusionAll || s.autostart > 1 ||
+      s.gnssRateHz < 1 || s.gnssRateHz > GnssReceiver::kMaxRateHz ||
       s.fastI2c > 1 || s.hostSerialBaud < kMinSerialBaud || s.hostSerialBaud > kMaxSerialBaud ||
       s.imuOdr < BMI3_ACC_ODR_25HZ || s.imuOdr > BMI3_ACC_ODR_400HZ ||
       s.accelRange > BMI3_ACC_RANGE_16G || s.gyroRange > BMI3_GYR_RANGE_2000DPS ||
@@ -170,7 +267,7 @@ bool validSettings(const Settings &s) {
       s.links.bleEnabled > 1 || s.links.bleMode > 3 ||
       (s.links.blePower != kBlePowerAuto && (s.links.blePower < kBlePowerMin || s.links.blePower > kBlePowerMax)) ||
       (s.links.dataLinks & ~kDataAll) != 0 || s.links.decimation == 0 || s.links.logLevel > LOG_LEVEL_NONE ||
-      !validBleName(s.links.bleName)) return false;
+      !validBleName(s.links.bleName) || !validFusionSettings(s.fusion) || !validStillness(s.stillness)) return false;
 
   const auto validMode = [odr = s.imuOdr](uint8_t mode, uint8_t avg) {
     return mode == BMI3_ACC_MODE_NORMAL || mode == BMI3_ACC_MODE_HIGH_PERF ||
@@ -188,12 +285,43 @@ SettingsRead readSettings(Settings &result) {
   if (!prefs.begin(kSettingsNamespace, true) || !prefs.isKey(kSettingsKey)) return SettingsRead::Missing;
   Settings stored = kDefaultSettings;
   const size_t length = prefs.getBytesLength(kSettingsKey);
-  if ((length != sizeof(stored) && length != kV1SettingsBytes && length != kV2SettingsBytes &&
-       length != kV3SettingsBytes) ||
-      prefs.getBytes(kSettingsKey, &stored, length) != length) return SettingsRead::Invalid;
+  if (length != sizeof(stored) && length != kV1SettingsBytes && length != kV2SettingsBytes &&
+      length != kV3SettingsBytes && length != kV4SettingsBytes && length != kV5SettingsBytes &&
+      length != kV6ToV8SettingsBytes) {
+    return SettingsRead::Invalid;
+  }
   const uint8_t recordVersion = length == kV1SettingsBytes ? 1 : length == kV2SettingsBytes ? 2 :
-                                length == kV3SettingsBytes ? 3 : kDefaultSettings.version;
-  if (stored.version != recordVersion) return SettingsRead::Invalid;
+                                length == kV3SettingsBytes ? 3 : length == kV4SettingsBytes ? 4 :
+                                length == kV5SettingsBytes ? 5 :
+                                kDefaultSettings.version;
+  if (recordVersion == 5) {
+    uint8_t bytes[kV5SettingsBytes];
+    if (prefs.getBytes(kSettingsKey, bytes, length) != length) return SettingsRead::Invalid;
+    std::memcpy(reinterpret_cast<uint8_t *>(&stored), bytes, kV4SettingsBytes);
+    LegacyV5Fusion legacy;
+    std::memcpy(&legacy, bytes + kV4SettingsBytes, sizeof(legacy));
+    stored.fusion.useMagnetometer = legacy.useMagnetometer;
+    stored.fusion.useCalibration = legacy.useCalibration;
+    auto &calibration = stored.fusion.calibration;
+    calibration.accelCalibration = {legacy.accel.offset, legacy.accel.sensitivity};
+    calibration.gyroCalibration = {legacy.gyro.offset, legacy.gyro.sensitivity};
+    calibration.magCalibration.hardIron = legacy.mag.offset;
+    calibration.magCalibration.sensitivity = legacy.mag.sensitivity;
+    // V5 Fmm was the native magnetic correction. Keep it as soft iron.
+    calibration.magCalibration.softIron = legacy.mag.matrix;
+  } else if (prefs.getBytes(kSettingsKey, &stored, length) != length) {
+    return SettingsRead::Invalid;
+  }
+  if (length == kV6ToV8SettingsBytes) {
+    if (stored.version < 6 || stored.version > 8) return SettingsRead::Invalid;
+    if (stored.version == 6) {
+      if (stored.mode > MeasurementMode::All) return SettingsRead::Invalid;
+      stored.fusion.motionOutput = kDefaultSettings.fusion.motionOutput;
+    }
+  } else if (stored.version != recordVersion) {
+    return SettingsRead::Invalid;
+  }
+  if (stored.version < 8) stored.gnssRateHz = kDefaultSettings.gnssRateHz;
   stored.version = kDefaultSettings.version;
   if (!validSettings(stored)) return SettingsRead::Invalid;
   result = stored;
@@ -216,9 +344,11 @@ bool clearSettings() {
 SensorAcquisition acquisition;
 ActivityPanel panel(Wire);
 Settings settings = kDefaultSettings;
+uint8_t panelTimeoutOverrideMs = 0; // Default until explicitly overridden for a bench comparison.
 UUtzinger_Fusion fusion;
 bool measurementRunning = false;
 bool fusionReady = false;
+bool fusionMoving = false;
 uint32_t fusionSkipped = 0;
 uint32_t fusionGaps = 0;
 uint32_t fusionDuplicateTimestamps = 0;
@@ -271,6 +401,7 @@ struct SensorHealth {
 SensorHealth imuHealth, magHealth, baroHealth;
 constexpr uint32_t kDiagnosticWarningIntervalMs = 5000;
 constexpr uint32_t kDiagnosticRecoveryMs = 1000;
+constexpr uint32_t kOledRecoveryLogIntervalMs = 30000;
 constexpr uint32_t kMinimumSampleTimeoutMs = 250;
 
 SensorCounts imuCounts(const SensorAcquisition::Stats &stats);
@@ -323,30 +454,42 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "| PERSISTENCE                            | MEASUREMENT MODES                      |",
     "|----------------------------------------|----------------------------------------|",
     "| Ps: save NVS settings                  | m0: acquisition off                    |",
-    "| Pl: load NVS settings                  | m1: AHRS                               |",
-    "| Pd: print NVS settings                 | m2: AHRS + Barometer                   |",
-    "| Pc: clear NVS settings                 | m3: GNSS                               |",
-    "| Pr, Pr1: default configuration         | m4: AHRS + Barometer + GNSS            |",
+    "| Pl: load NVS settings                  | m1: AHRS, m2: AHRS + Barometer         |",
+    "| Pd: print NVS settings                 | m3: GNSS, m4: AHRS + Barometer + GNSS  |",
+    "| Pc: clear NVS settings                 | m5: Fusion, m6: Fusion + Barometer     |",
+    "| Pr, Pr1: default configuration         | m7: Fusion + Barometer + GNSS          |",
     "|========================================|========================================|",
     "| ENGINEERING: BMI323 IMU                | ENGINEERING: BMM350 MAGNETOMETER       |",
     "|----------------------------------------|----------------------------------------|",
-    "| R<Hz> (Ir<Hz>): paired output rate     | Mr<Hz>,<avg>: rate and averaging       |",
-    "|   25, 50, 100, 200, 400 Hz             |   1.5625 to 400 Hz in powers of two    |",
-    "| Ia<g>,<avg>,<mode>,<bw>: accel         |   avg: 1, 2, 4, 8                      |",
-    "|   range: 2, 4, 8, 16 g                 |   400/200/100 Hz: max avg 1/2/4        |",
-    "| Ig<dps>,<avg>,<mode>,<bw>: gyro        |                                        |",
-    "|   range: 125, 250, 500, 1000, 2000 dps |                                        |",
-    "| avg: powers of two, 1 to 64            |                                        |",
+    "| I: show accel XYZ and gyro XYZ         | M: show magnetic XYZ in uT             |",
+    "| R / Ir<Hz>: 25/50/100/200/400 Hz       | Mr<Hz>,<avg>: rate and averaging       |",
+    "| Ia<g>,<avg>,<mode>,<bw>: accel         | 1.5625 to 400 Hz in powers of two      |",
+    "| Ig<dps>,<avg>,<mode>,<bw>: gyro        | avg: 1, 2, 4, 8                        |",
+    "| g: 2/4/8/16  dps:125/250/500/1000/2000 | 400/200/100/<=50 Hz: max avg 1/2/4/8   |",
+    "| avg: 1/2/4/8/16/32/64  bw: ODR/(2|4)   |                                        |",
     "| mode: 3 low, 4 normal, 7 high          |                                        |",
-    "|   low power: rate x avg < 6400         |                                        |",
-    "| bw: 2 = ODR/2, 4 = ODR/4               |                                        |",
+    "| low mode: rate x avg < 6400            |                                        |",
     "|========================================|========================================|",
     "| ENGINEERING: BMP581 BAROMETER          | ENGINEERING: MAX-M10S GNSS             |",
     "|----------------------------------------|----------------------------------------|",
-    "| Q: show pressure, altitude, temp       | G: GNSS power, fix, and data age       |",
-    "| Qz: zero pressure and altitude         | G1 / G0: GNSS power on / off           |",
-    "| Qa: return to absolute readings        | UART1 at 9600 baud, NAV-PVT at 1 Hz    |",
-    "| Qp<mbar>: set sea-level reference      | GNSS power defaults to off             |",
+    "| Q: show pressure, altitude, temp       | G: show latest GNSS CSV record         |",
+    "| Qz: zero pressure and altitude         | Gs: power, fix, data age, sample rate  |",
+    "| Qa: return to absolute readings        | G1 / G0: power on / off (boot off)     |",
+    "| Qp<mbar>: set sea-level reference      | Gr<1-3>: NAV-PVT Hz (default 1)        |",
+    "|========================================|========================================|",
+    "| ENGINEERING: FUSION                    | Fs: show Fusion settings               |",
+    "|----------------------------------------|----------------------------------------|",
+    "| F: Euler + residual NED acceleration   | Fao/Fas<x,y,z>: accel offset, scale    |",
+    "| Fm / FM: magnetic feedback off / on    | Fgo/Fgs<x,y,z>: gyro offset, scale     |",
+    "| Fc / FC: calibration off / on          | Fmo/Fms<x,y,z>: mag offset, scale      |",
+    "| Fmr<3x3>: mag alignment rotation       | Fmm<3x3>: soft iron                    |",
+    "|========================================|========================================|",
+    "| ENGINEERING: MOTION                                                             |",
+    "|----------------------------------------|----------------------------------------|",
+    "| T: show pose and motion state          | NED accel, gyro, velocity, position    |",
+    "| T0 / T1: motion output off / on        | Adds motion fields to AHRS or Fusion   |",
+    "| Tz: zero velocity and position         | Uses the current orientation           |",
+    "| Ts<g>,<deg/s>,<ms>: stillness          | Ts: show thresholds                    |",
     "|========================================|========================================|",
     "| ENGINEERING: LINKS AND LOG             | ENGINEERING: BLUETOOTH SERIAL          |",
     "|----------------------------------------|----------------------------------------|",
@@ -355,8 +498,8 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "| La<n>: output decimation               | Lm<0-3>: BLE link mode                 |",
     "| Ls<baud>: host UART rate at boot       | Lt<dBm> / Lta: BLE power / auto        |",
     "| l<0-5>: log level, debug to none       | Lbs: BLE library status                |",
-    "| Li / LI: I2C 100 / 400 kHz             | Lm0 Fast, Lm1 LowPower                 |",
-    "|                                        | Lm2 LongRange, Lm3 Balanced            |",
+    "| Li / LI: I2C 100 / 400 kHz             | Lm0 Fast, Lm1 LowPower,                |",
+    "| Lw<0-2>: panel timeout default/1/2 ms  | Lm2 LongRange, Lm3 Balanced            |",
     "===================================================================================",
     "| Save settings with Ps to restore them at boot.                                  |",
 };
@@ -389,8 +532,12 @@ uint32_t usbGnssDropped = 0;
 
 constexpr char kUsbCsvHeader[] =
     "# time_us,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,mag_time_us,mx_ut,my_ut,mz_ut,"
-    "mag_present,roll_deg,pitch_deg,yaw_deg,moving,startup,mag_used,an_mps2,ae_mps2,ad_mps2,"
-    "baro_time_us,baro_present,pressure_abs_mbar,pressure_mbar,altitude_m,baro_temp_c,baro_zeroed";
+    "mag_present,roll_deg,pitch_deg,yaw_deg,moving,startup,mag_used,an_mps2,ae_mps2,ad_mps2";
+constexpr char kFusionCsvHeader[] =
+    "# time_us,roll_deg,pitch_deg,yaw_deg,moving,startup,mag_used,an_mps2,ae_mps2,ad_mps2,gn_dps,ge_dps,gd_dps";
+constexpr char kBarometerCsvFields[] =
+    ",baro_time_us,baro_present,pressure_abs_mbar,pressure_mbar,altitude_m,baro_temp_c,baro_zeroed";
+constexpr char kMotionCsvFields[] = ",vn_mps,ve_mps,vd_mps,pn_m,pe_m,pd_m";
 constexpr char kUsbGnssHeader[] =
     "# GNSS_FIELDS,rx_us,fix_valid,fix_type,satellites,utc,lat_deg,lon_deg,msl_m,speed_mps,hacc_m,vacc_m";
 
@@ -434,41 +581,76 @@ void serviceHeaders(OutputQueue &queue, bool enabled, bool &sent) {
     return;
   }
   if (sent) return;
-  const size_t sensorLength = sizeof(kUsbCsvHeader) - 1;
+  const bool compact = modeUsesFusionOutput(settings.mode);
+  const char *sensorHeader = compact ? kFusionCsvHeader : kUsbCsvHeader;
+  const size_t sensorLength = strlen(sensorHeader);
+  const size_t barometerLength = !compact || modeHasBarometer(settings.mode) ? sizeof(kBarometerCsvFields) - 1 : 0;
+  const size_t motionLength = settings.fusion.motionOutput ? sizeof(kMotionCsvFields) - 1 : 0;
   const size_t gnssLength = sizeof(kUsbGnssHeader) - 1;
-  if (outputRoom(queue) < kUsbReplyBytes + sensorLength + gnssLength + 2) return;
-  queue.push(kUsbCsvHeader, sensorLength);
+  if (outputRoom(queue) < kUsbReplyBytes + sensorLength + barometerLength +
+                          motionLength + gnssLength + 2) return;
+  queue.push(sensorHeader, sensorLength);
+  if (barometerLength) queue.push(kBarometerCsvFields, barometerLength);
+  if (motionLength) queue.push(kMotionCsvFields, motionLength);
   queue.push('\n');
   queue.push(kUsbGnssHeader, gnssLength);
   queue.push('\n');
   sent = true;
 }
 
+FusionVector gyroInNed(FusionVector bodyGyro) {
+  const FusionQuaternion pose = fusion.quaternion();
+  // Remove the scale error from Fusion's approximate quaternion normalisation.
+  const FusionQuaternion unitPose = FusionQuaternionScale(pose, 1.0f / std::sqrt(FusionQuaternionNormSquared(pose)));
+  return FusionMatrixMultiply(FusionQuaternionToMatrix(unitPose), bodyGyro);
+}
+
 // Queue one snapshot after Fusion updates. A full queue drops the entire newest row.
 // The magnetometer columns carry the time-matched field, even if Fusion rejects it.
 void queueSensorOutput(const UUtzinger_Fusion::MagneticSample *magnetic, bool moving) {
   const auto &sample = acquisition.lastImuSample();
-  const auto &accel = sample.accelG.axis;
-  const auto &gyro = sample.gyroDps.axis;
-  const FusionVector field = magnetic ? magnetic->field : FUSION_VECTOR_ZERO;
   const auto angles = fusion.eulerDegrees().angle;
-  const auto &linear = fusion.motion().state().earthAccelerationMps2.axis;
+  const auto &motion = fusion.motion().state();
+  const auto &linear = motion.earthAccelerationMps2.axis;
   const bool magUsed = fusion.hasFreshMagnetometer() && !fusion.diagnostics().magnetometerIgnored;
-  const auto *baro = acquisition.recentBarometer();
-  const auto pressure = baro ? barometerReadout(baro->pressurePa) : BarometerReadout{};
+  const bool compact = modeUsesFusionOutput(settings.mode);
   char row[kUsbRowBytes];
-  const int length = snprintf(
-      row, sizeof(row),
-      "%lu,%.5f,%.5f,%.5f,%.3f,%.3f,%.3f,%lu,%.3f,%.3f,%.3f,%u,"
-      "%.3f,%.3f,%.3f,%u,%u,%u,%.5f,%.5f,%.5f,%lu,%u,%.3f,%.3f,%.2f,%.2f,%u\n",
-      static_cast<unsigned long>(sample.timestampUs), accel.x, accel.y, accel.z, gyro.x, gyro.y, gyro.z,
-      magnetic ? static_cast<unsigned long>(magnetic->timestampUs) : 0UL,
-      field.axis.x, field.axis.y, field.axis.z, static_cast<unsigned>(magnetic != nullptr),
-      angles.roll, angles.pitch, angles.yaw, static_cast<unsigned>(moving),
-      static_cast<unsigned>(fusion.flags().startup), static_cast<unsigned>(magUsed),
-      linear.x, linear.y, linear.z, baro ? static_cast<unsigned long>(baro->timestampUs) : 0UL,
-      static_cast<unsigned>(baro != nullptr), pressure.absoluteMbar, pressure.pressureMbar,
-      pressure.altitudeM, baro ? baro->temperatureC : 0.0, static_cast<unsigned>(zeroPressureMbar > 0));
+  int length = 0;
+  const auto append = [&](const char *format, auto... values) {
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(row)) return;
+    const int written = snprintf(row + length, sizeof(row) - length, format, values...);
+    length = written < 0 ? -1 : length + written;
+  };
+  append("%lu", static_cast<unsigned long>(sample.timestampUs));
+  if (!compact) {
+    const auto &accel = sample.accelG.axis;
+    const auto &gyro = sample.gyroDps.axis;
+    const FusionVector field = magnetic ? magnetic->field : FUSION_VECTOR_ZERO;
+    append(",%.5f,%.5f,%.5f,%.3f,%.3f,%.3f,%lu,%.3f,%.3f,%.3f,%u",
+           accel.x, accel.y, accel.z, gyro.x, gyro.y, gyro.z,
+           magnetic ? static_cast<unsigned long>(magnetic->timestampUs) : 0UL,
+           field.axis.x, field.axis.y, field.axis.z, static_cast<unsigned>(magnetic != nullptr));
+  }
+  append(",%.3f,%.3f,%.3f,%u,%u,%u", angles.roll, angles.pitch, angles.yaw,
+         static_cast<unsigned>(moving), static_cast<unsigned>(fusion.flags().startup), static_cast<unsigned>(magUsed));
+  append(",%.5f,%.5f,%.5f", linear.x, linear.y, linear.z);
+  if (compact) {
+    const auto gyro = gyroInNed(sample.gyroDps).axis;
+    append(",%.3f,%.3f,%.3f", gyro.x, gyro.y, gyro.z);
+  }
+  if (!compact || modeHasBarometer(settings.mode)) {
+    const auto *baro = acquisition.recentBarometer();
+    const auto pressure = baro ? barometerReadout(baro->pressurePa) : BarometerReadout{};
+    append(",%lu,%u,%.3f,%.3f,%.2f,%.2f,%u", baro ? static_cast<unsigned long>(baro->timestampUs) : 0UL,
+           static_cast<unsigned>(baro != nullptr), pressure.absoluteMbar, pressure.pressureMbar,
+           pressure.altitudeM, baro ? baro->temperatureC : 0.0, static_cast<unsigned>(zeroPressureMbar > 0));
+  }
+  if (settings.fusion.motionOutput) {
+    const auto &velocity = motion.velocityMps.axis;
+    const auto &position = motion.positionM.axis;
+    append(",%.6g,%.6g,%.6g,%.6g,%.6g,%.6g", velocity.x, velocity.y, velocity.z, position.x, position.y, position.z);
+  }
+  append("%c", '\n');
   queueTelemetry(row, sizeof(row), length, usbRowsDropped, bleRowsDropped);
 }
 
@@ -481,8 +663,23 @@ void formatGnssUtc(const UBX_NAV_PVT_data_t &pvt, char *utc, size_t size) {
   }
 }
 
-// GNSS records are independent of IMU rows. Keep position fields empty until
-// there is a valid fix, and leave UTC empty until the receiver validates it.
+// Keep position fields empty until a valid fix and UTC empty until validated.
+int formatGnssRecord(const GnssReceiver::Status &status, char *row, size_t size) {
+  const auto &pvt = status.pvt;
+  const bool fix = GnssReceiver::validPosition(pvt);
+  char utc[32];
+  formatGnssUtc(pvt, utc, sizeof(utc));
+  char position[112] = ",,,,,";
+  if (fix) {
+    snprintf(position, sizeof(position), "%.7f,%.7f,%.3f,%.3f,%.3f,%.3f", pvt.lat / 1e7,
+             pvt.lon / 1e7, pvt.hMSL / 1000.0, pvt.gSpeed / 1000.0, pvt.hAcc / 1000.0, pvt.vAcc / 1000.0);
+  }
+  return snprintf(row, size, "# GNSS,%lu,%u,%u,%u,%s,%s\n",
+                  static_cast<unsigned long>(status.receivedUs), static_cast<unsigned>(fix),
+                  static_cast<unsigned>(pvt.fixType), static_cast<unsigned>(pvt.numSV), utc, position);
+}
+
+// GNSS records are independent of IMU rows.
 void serviceGnssOutput() {
   if ((!usbDataEnabled() && !bleDataEnabled()) || !gnss.requestedOn()) return;
   static uint32_t lastCheckMs = 0;
@@ -494,20 +691,8 @@ void serviceGnssOutput() {
   if (!status.havePvt || status.sequence == lastSequence ||
       millis() - status.receivedMs >= GnssReceiver::kPvtTimeoutMs) return;
   lastSequence = status.sequence;
-
-  const auto &pvt = status.pvt;
-  const bool fix = GnssReceiver::validPosition(pvt);
-  char utc[32];
-  formatGnssUtc(pvt, utc, sizeof(utc));
-  char position[112] = ",,,,,";
-  if (fix) {
-    snprintf(position, sizeof(position), "%.7f,%.7f,%.3f,%.3f,%.3f,%.3f", pvt.lat / 1e7,
-             pvt.lon / 1e7, pvt.hMSL / 1000.0, pvt.gSpeed / 1000.0, pvt.hAcc / 1000.0, pvt.vAcc / 1000.0);
-  }
   char row[192];
-  const int length = snprintf(row, sizeof(row), "# GNSS,%lu,%u,%u,%u,%s,%s\n",
-                              static_cast<unsigned long>(status.receivedUs), static_cast<unsigned>(fix),
-                              static_cast<unsigned>(pvt.fixType), static_cast<unsigned>(pvt.numSV), utc, position);
+  const int length = formatGnssRecord(status, row, sizeof(row));
   queueTelemetry(row, sizeof(row), length, usbGnssDropped, bleGnssDropped);
 }
 
@@ -520,6 +705,7 @@ bool startAhrs(const Settings &requested) {
   imuHealth.previous = imuCounts(acquisition.stats());
   magHealth.previous = magCounts(acquisition.stats());
   fusionReady = false;
+  fusionMoving = false;
   const uint32_t imuHz = imuRateHz(requested);
   const uint32_t magneticPeriodUs = magPeriodUs(requested);
   auto imu = UUtzinger_BMI323::defaultSampling();
@@ -540,7 +726,9 @@ bool startAhrs(const Settings &requested) {
     magneticPeriodUs,
     kMaxMagAgePeriods * magneticPeriodUs
   };
-  if (!acquisition.begin(Wire, kSensorCalibration, sampling)) return false;
+  const SensorCalibration calibration = requested.fusion.useCalibration ?
+                                        requested.fusion.calibration : SensorCalibration{};
+  if (!acquisition.begin(Wire, calibration, sampling)) return false;
 
   UUtzinger_Fusion::Settings config;
   config.sampleRateHz = imuHz;
@@ -578,6 +766,11 @@ bool applySettings(const Settings &requested, Print &output, SetupFailure *rejec
     }
     return false;
   }
+  // A learned offset from the old gyro calibration is in a different frame or scale.
+  const UUtzinger_InertialCalibration identity{};
+  const auto &currentGyro = settings.fusion.useCalibration ? settings.fusion.calibration.gyroCalibration : identity;
+  const auto &requestedGyro = requested.fusion.useCalibration ? requested.fusion.calibration.gyroCalibration : identity;
+  if (std::memcmp(&currentGyro, &requestedGyro, sizeof(currentGyro)) != 0) fusion.resetGyroBias();
   settings = requested;
   return true;
 }
@@ -637,36 +830,39 @@ bool detectMotion(uint32_t timeUs, FusionVector gyroDps, FusionVector accelG) {
   const FusionMatrix bodyToNed = FusionQuaternionToMatrix(fusion.quaternion());
   const FusionVector downInBody{{bodyToNed.element.zx, bodyToNed.element.zy, bodyToNed.element.zz}};
   const FusionVector linearG = FusionVectorAdd(accelG, downInBody);
-  if (FusionVectorNormSquared(gyroDps) > kStillGyroDps * kStillGyroDps ||
-      FusionVectorNormSquared(linearG) > kStillAccelG * kStillAccelG) {
+  const auto &limits = settings.stillness;
+  if (FusionVectorNormSquared(gyroDps) > limits.gyroDps * limits.gyroDps ||
+      FusionVectorNormSquared(linearG) > limits.accelG * limits.accelG) {
     lastMovingUs = timeUs;
     moving = true;
-  } else if (moving && timeUs - lastMovingUs >= kStillTimeUs) {
+  } else if (moving && timeUs - lastMovingUs >= limits.quietMs * 1000UL) {
     moving = false;
   }
   return moving;
 }
 
 // Update attitude and motion once for each fresh paired IMU sample.
-bool updateFusion(bool &moving) {
+bool updateFusion() {
   const auto &sample = acquisition.lastImuSample();
-  moving = detectMotion(sample.timestampUs, sample.gyroDps, sample.accelG);
-  const auto *magnetic = acquisition.magneticAt(sample.timestampUs);
+  const bool moving = detectMotion(sample.timestampUs, sample.gyroDps, sample.accelG);
+  const auto *magnetic = settings.fusion.useMagnetometer ? acquisition.magneticAt(sample.timestampUs) : nullptr;
   const auto result = fusion.update(sample.timestampUs, sample.gyroDps, sample.accelG, moving, magnetic);
   if (result == UUtzinger_Fusion::UpdateResult::ResumedAfterGap) {
+    fusionMoving = moving;
     ++fusionGaps;
   } else if (result != UUtzinger_Fusion::UpdateResult::Updated) {
     ++fusionSkipped;
     if (result == UUtzinger_Fusion::UpdateResult::DuplicateTimestamp) ++fusionDuplicateTimestamps;
     else ++fusionInvalidSamples;
-  } else if (!fusion.hasFreshMagnetometer()) {
-    ++fusionMagMissing;
+  } else {
+    fusionMoving = moving;
+    if (settings.fusion.useMagnetometer && !fusion.hasFreshMagnetometer()) ++fusionMagMissing;
   }
   return result == UUtzinger_Fusion::UpdateResult::Updated;
 }
 
 // Each transport keeps its own partial command and a bounded read budget.
-constexpr size_t kCommandBufferSize = 128;
+constexpr size_t kCommandBufferSize = 192;
 constexpr size_t kCommandBytesPerPass = 64;
 
 using CommandReader = LineReader<kCommandBufferSize>;
@@ -971,6 +1167,35 @@ void printHelp() {
   for (const auto &line : kHelpRows) LOGln("%s", line);
 }
 
+void printCoefficients(Print &output, const char *command, const float *values, size_t count) {
+  output.printf("# %s", command);
+  for (size_t i = 0; i < count; ++i) {
+    output.printf(i == 0 ? "%.9g" : ",%.9g", values[i]);
+  }
+  output.println();
+}
+
+void printFusionSettings(const FusionSettings &config, Print &output) {
+  const auto &calibration = config.calibration;
+  output.printf("# Fusion magnetic input %s (%s). Sensor calibration %s (%s). Motion output %s (T%u).\n",
+                config.useMagnetometer ? "on" : "off", config.useMagnetometer ? "FM" : "Fm",
+                config.useCalibration ? "on" : "off", config.useCalibration ? "FC" : "Fc",
+                config.motionOutput ? "on" : "off", static_cast<unsigned>(config.motionOutput));
+  printCoefficients(output, "Fao", calibration.accelCalibration.offset.array, 3);
+  printCoefficients(output, "Fas", calibration.accelCalibration.sensitivity.array, 3);
+  printCoefficients(output, "Fgo", calibration.gyroCalibration.offset.array, 3);
+  printCoefficients(output, "Fgs", calibration.gyroCalibration.sensitivity.array, 3);
+  printCoefficients(output, "Fmo", calibration.magCalibration.hardIron.array, 3);
+  printCoefficients(output, "Fms", calibration.magCalibration.sensitivity.array, 3);
+  printCoefficients(output, "Fmm", calibration.magCalibration.softIron.array, 9);
+  printCoefficients(output, "Fmr", calibration.magCalibration.misalignment.array, 9);
+}
+
+void printStillnessSettings(const StillnessSettings &s, Print &output) {
+  output.printf("# Stillness residual g, gyro deg/s, quiet ms. Ts%.6g,%.6g,%lu\n",
+                s.accelG, s.gyroDps, static_cast<unsigned long>(s.quietMs));
+}
+
 void printSettings(const Settings &s, Print &output) {
   output.printf("# Measurement m%u %s. Autostart A%u.\n", static_cast<unsigned>(s.mode),
                 measurementModeName(s.mode), static_cast<unsigned>(s.autostart));
@@ -986,6 +1211,10 @@ void printSettings(const Settings &s, Print &output) {
                 static_cast<unsigned>(kGyroRanges[s.gyroRange]), 1U << s.gyroAverage,
                 static_cast<unsigned>(s.gyroMode), 2U << s.gyroBandwidth);
   output.printf("# BMM350 Hz, average. Mr%.6g,%u\n", 1000000.0 / magPeriodUs(s), 1U << s.magAverage);
+  output.printf("# GNSS requested update rate %u Hz. Gr%u\n", static_cast<unsigned>(s.gnssRateHz),
+                static_cast<unsigned>(s.gnssRateHz));
+  printFusionSettings(s.fusion, output);
+  printStillnessSettings(s.stillness, output);
   output.printf("# Data links USB %s, BLE %s. La%u, nominal sensor rate %.2f rows/s\n",
                 s.links.dataLinks & kDataUsb ? "on" : "off", s.links.dataLinks & kDataBle ? "on" : "off",
                 static_cast<unsigned>(s.links.decimation), static_cast<double>(imuRateHz(s)) / s.links.decimation);
@@ -1008,6 +1237,47 @@ bool parseSettingsValues(const char *input, double *values, size_t count) {
     input = end + 1;
   }
   return false;
+}
+
+bool editFusionSettings(const char *command, FusionSettings &next) {
+  if (strcmp(command, "FM") == 0 || strcmp(command, "Fm1") == 0 ||
+      strcmp(command, "Fm") == 0 || strcmp(command, "Fm0") == 0) {
+    next.useMagnetometer = command[1] == 'M' || command[2] == '1';
+    return true;
+  }
+  if (strcmp(command, "FC") == 0 || strcmp(command, "Fc1") == 0 ||
+      strcmp(command, "Fc") == 0 || strcmp(command, "Fc0") == 0) {
+    next.useCalibration = command[1] == 'C' || command[2] == '1';
+    return true;
+  }
+  if (command[1] == '\0' || command[2] == '\0') return false;
+  float *destination;
+  size_t count = 3;
+  if (command[1] == 'm') {
+    auto &mag = next.calibration.magCalibration;
+    switch (command[2]) {
+      case 'o': destination = mag.hardIron.array; break;
+      case 's': destination = mag.sensitivity.array; break;
+      case 'm': destination = mag.softIron.array; count = 9; break;
+      case 'r': destination = mag.misalignment.array; count = 9; break;
+      default: return false;
+    }
+  } else {
+    if (command[1] != 'a' && command[1] != 'g') return false;
+    auto &inertial = command[1] == 'a' ? next.calibration.accelCalibration : next.calibration.gyroCalibration;
+    switch (command[2]) {
+      case 'o': destination = inertial.offset.array; break;
+      case 's': destination = inertial.sensitivity.array; break;
+      default: return false;
+    }
+  }
+  double values[9];
+  if (!parseSettingsValues(command + 3, values, count)) return false;
+  for (size_t i = 0; i < count; ++i) {
+    if (!std::isfinite(values[i]) || std::fabs(values[i]) > FLT_MAX) return false;
+    destination[i] = static_cast<float>(values[i]);
+  }
+  return validFusionSettings(next);
 }
 
 bool doublingCode(double value, unsigned first, uint8_t lastCode, uint8_t &code) {
@@ -1069,6 +1339,8 @@ bool applyProfile(const Settings &next, Print &output, CommandSource source,
   settings.autostart = next.autostart;
   settings.links = next.links;
   settings.hostSerialBaud = next.hostSerialBaud;
+  settings.gnssRateHz = next.gnssRateHz;
+  gnss.requestRate(settings.gnssRateHz);
   applyLocalMeasurement(output, false);
   resetMeasurementHeaders();
   applyLinkSettings(previous, source);
@@ -1178,31 +1450,57 @@ void printGnssStatus(Print &output, bool details) {
                 static_cast<unsigned long>(usbGnssDropped));
   output.printf("# GNSS last receiver error: %s\n",
                 status.lastErrorOperation ? status.lastErrorOperation : "none");
-  if (!details || !gnss.requestedOn()) return;
+  if (!details) return;
+  output.printf("# GNSS power %s (requested %s)\n", status.state == State::Off ? "off" : "on",
+                gnss.requestedOn() ? "on" : "off");
   if (status.versionKnown) {
     output.printf("# Receiver firmware %u.%02u\n", static_cast<unsigned>(status.firmwareMajor),
                   static_cast<unsigned>(status.firmwareMinor));
   }
   if (status.havePvt) {
     output.printf("# NAV-PVT age %lu ms\n", static_cast<unsigned long>(age));
+  } else {
+    output.println("# NAV-PVT age unavailable");
   }
-  if (!fresh) return;
-  const auto &pvt = status.pvt;
-  output.printf("# Fix type %u, %u satellites used\n", static_cast<unsigned>(pvt.fixType),
-                static_cast<unsigned>(pvt.numSV));
-  char utc[32];
-  formatGnssUtc(pvt, utc, sizeof(utc));
-  if (utc[0] != '\0') output.printf("# UTC %s\n", utc);
-  if (fix) {
-    output.printf("# Lat %.7f deg, lon %.7f deg, MSL %.3f m, speed %.3f m/s, hAcc %.3f m, vAcc %.3f m\n",
-                  pvt.lat / 1e7, pvt.lon / 1e7, pvt.hMSL / 1000.0, pvt.gSpeed / 1000.0,
-                  pvt.hAcc / 1000.0, pvt.vAcc / 1000.0);
+  output.printf("# NAV-PVT rate requested %u Hz", static_cast<unsigned>(settings.gnssRateHz));
+  if (status.configuredRateHz > 0) {
+    output.printf(", configured %u Hz", static_cast<unsigned>(status.configuredRateHz));
+  }
+  if (fresh && status.sampleIntervalUs > 0) {
+    output.printf(", observed %.2f samples/s\n", 1.0e6 / status.sampleIntervalUs);
+  } else {
+    output.println(", observed rate unavailable");
+  }
+  if (fresh) {
+    output.printf("# Fix type %u, %u satellites used\n", static_cast<unsigned>(status.pvt.fixType),
+                  static_cast<unsigned>(status.pvt.numSV));
   }
 }
 
 void handleGnssCommand(const char *command, Print &output) {
   if (strcmp(command, "G") == 0) {
+    const auto status = gnss.status();
+    output.println(kUsbGnssHeader);
+    if (!gnss.requestedOn() || !status.havePvt || millis() - status.receivedMs >= GnssReceiver::kPvtTimeoutMs) {
+      output.println("# No fresh GNSS record. Send Gs for status.");
+      return;
+    }
+    char row[192];
+    const int length = formatGnssRecord(status, row, sizeof(row));
+    if (length > 0 && static_cast<size_t>(length) < sizeof(row)) output.print(row);
+  } else if (strcmp(command, "Gs") == 0) {
     printGnssStatus(output, true);
+  } else if (strncmp(command, "Gr", 2) == 0) {
+    double value;
+    if (!parseSettingsValues(command + 2, &value, 1) || !(value >= 1 && value <= GnssReceiver::kMaxRateHz) ||
+        std::floor(value) != value) {
+      output.println("# Use Gr1, Gr2, or Gr3 for NAV-PVT updates per second.");
+      return;
+    }
+    settings.gnssRateHz = static_cast<uint8_t>(value);
+    gnss.requestRate(settings.gnssRateHz);
+    output.printf("# GNSS requested %u Hz. Send Gs for status or Ps to save.\n",
+                  static_cast<unsigned>(settings.gnssRateHz));
   } else if (strcmp(command, "G1") == 0) {
     if (GnssBoard::kReceiver != GnssBoard::Receiver::MaxM10s) {
       output.println("# MAX-M10S is not selected in the board profile.");
@@ -1218,7 +1516,7 @@ void handleGnssCommand(const char *command, Print &output) {
       output.println("# GNSS power-off requested.");
     }
   } else {
-    output.println("# Use G for status, G1 for on or G0 for off.");
+    output.println("# Use G for CSV, Gs for status, G1/G0 for power or Gr<Hz> for update rate.");
   }
 }
 
@@ -1255,8 +1553,8 @@ void handleMeasurementCommand(const char *command, Print &output) {
     }
     double value;
     if (!parseSettingsValues(command + 1, &value, 1) || value < 0 ||
-        value > static_cast<uint8_t>(MeasurementMode::All) || std::floor(value) != value) {
-      output.println("# Use m0 off, m1 AHRS, m2 AHRS + barometer, m3 GNSS, or m4 all.");
+        value > static_cast<uint8_t>(MeasurementMode::FusionAll) || std::floor(value) != value) {
+      output.println("# Use m0 off, m1-m4 AHRS/GNSS, or m5-m7 Fusion. Send ? for modes.");
       return;
     }
     mode = static_cast<MeasurementMode>(static_cast<uint8_t>(value));
@@ -1265,7 +1563,7 @@ void handleMeasurementCommand(const char *command, Print &output) {
   const bool active = measurementRunning || gnss.requestedOn();
   const bool start = selecting ? mode != MeasurementMode::Off : action == '>' || (action == '.' && !active);
   if (start && mode == MeasurementMode::Off) {
-    output.println("# Nothing to start in m0. Select m1, m2, m3, or m4.");
+    output.println("# Nothing to start in m0. Select m1 through m7.");
     return;
   }
   if (!selecting && !start && !active) {
@@ -1351,6 +1649,10 @@ void printSensorStatus(Print &output, const char *name, const SensorHealth &heal
   else output.print(", last error none\n");
 }
 
+bool useShortPanelTimeout() {
+  return panelTimeoutOverrideMs == 1;
+}
+
 // Report the retained boot result and the live state of each subsystem.
 void printSystemInfo(Print &output) {
   output.printf("# MediBrick Activity v2 firmware %s\n", kFirmwareVersion);
@@ -1410,17 +1712,23 @@ void printSystemInfo(Print &output) {
                 static_cast<unsigned long>(panel.displayErrors()),
                 static_cast<unsigned long>(panel.batteryErrors()),
                 static_cast<unsigned long>(panel.maxServiceUs()));
+  output.printf("# OLED 0x%02X probe failures %lu, last probe Wire status %u\n", Board::Panel::kOledAddress,
+                static_cast<unsigned long>(panel.displayProbeFailures()), panel.displayProbeStatus());
+  output.printf("# Panel/gauge I2C timeout %u ms (%s)\n", useShortPanelTimeout() ? 1U : 2U,
+                panelTimeoutOverrideMs ? "bench override" : "default");
   output.printf("# Fusion %s, %lu skipped (%lu duplicate, %lu invalid), %lu timing gaps\n",
                 !ahrsExpected ? "idle" : !fusionReady ? "unavailable" : fusion.flags().startup ? "converging" : "running",
                 static_cast<unsigned long>(fusionSkipped),
                 static_cast<unsigned long>(fusionDuplicateTimestamps), static_cast<unsigned long>(fusionInvalidSamples),
                 static_cast<unsigned long>(fusionGaps));
-  if (fusionReady) {
-    const char *magnetic = !fusion.hasFreshMagnetometer() ? "unavailable" :
-                           fusion.diagnostics().magnetometerIgnored ? "rejected" : "used";
-    output.printf("# Fusion magnetic feedback %s, %lu updates without a fresh field\n", magnetic,
-                  static_cast<unsigned long>(fusionMagMissing));
-  }
+  output.printf("# Fusion sensor calibration %s (%s). Motion output %s.\n",
+                settings.fusion.useCalibration ? "on" : "off", settings.fusion.useCalibration ? "FC" : "Fc",
+                settings.fusion.motionOutput ? "on" : "off");
+  const char *magnetic = !settings.fusion.useMagnetometer ? "disabled" :
+                         !fusionReady || !fusion.hasFreshMagnetometer() ? "unavailable" :
+                         fusion.diagnostics().magnetometerIgnored ? "rejected" : "used";
+  output.printf("# Fusion magnetic feedback %s, %lu updates without a fresh field\n", magnetic,
+                static_cast<unsigned long>(fusionMagMissing));
 }
 
 // Stethoscope link commands. A new device name is staged until the next
@@ -1503,8 +1811,16 @@ void handleLinkCommand(const char *command, CommandReply &output, CommandSource 
     }
     settings.fastI2c = fast;
     output.printf("# I2C clock set to %lu kHz. Save with Ps.\n", static_cast<unsigned long>(clockHz / 1000));
+  } else if (strncmp(command, "Lw", 2) == 0) {
+    if (!parseSettingsValues(command + 2, &value, 1) || (value != 0 && value != 1 && value != 2)) {
+      output.println("# Use Lw0 for the default, Lw1 for 1 ms, or Lw2 for 2 ms.");
+      return;
+    }
+    panelTimeoutOverrideMs = static_cast<uint8_t>(value);
+    output.printf("# Panel/gauge I2C timeout %u ms (%s, current session).\n",
+                  useShortPanelTimeout() ? 1U : 2U, panelTimeoutOverrideMs ? "bench override" : "default");
   } else {
-    output.println("# Use LB, Lb, Lbs, Ln<name>, Lm<0..3>, Lt<dBm>, Lta, La<n>, Ls<baud>, Li or LI.");
+    output.println("# Use LB, Lb, Lbs, Ln<name>, Lm<0..3>, Lt<dBm>, Lta, La<n>, Ls<baud>, Li, LI or Lw<0..2>.");
   }
 }
 
@@ -1535,6 +1851,99 @@ void handleDataCommand(const char *command, Print &output) {
                 dataReporting && (mask & kDataBle) ? "on" : "off");
 }
 
+bool haveRecentImuSample() {
+  return acquisition.isReady() && imuHealth.haveSample &&
+         millis() - imuHealth.lastSampleMs < kMinimumSampleTimeoutMs;
+}
+
+void printImuSample(Print &output) {
+  if (!haveRecentImuSample()) {
+    output.println("# No fresh BMI323 sample.");
+    return;
+  }
+  const auto &sample = acquisition.lastImuSample();
+  const auto &accel = sample.accelG.axis;
+  const auto &gyro = sample.gyroDps.axis;
+  output.printf("# BMI323 body XYZ accel %.5f, %.5f, %.5f g | gyro %.3f, %.3f, %.3f deg/s\n",
+                accel.x, accel.y, accel.z, gyro.x, gyro.y, gyro.z);
+}
+
+void printMagneticSample(Print &output) {
+  const auto *magnetic = acquisition.magneticAt(micros());
+  if (!magnetic) {
+    output.println("# No fresh BMM350 sample.");
+    return;
+  }
+  const auto &field = magnetic->field.axis;
+  output.printf("# BMM350 body XYZ %.3f, %.3f, %.3f uT\n", field.x, field.y, field.z);
+}
+
+void printEulerSample(Print &output) {
+  if (!fusionReady || !haveRecentImuSample()) {
+    output.println("# No fresh Fusion attitude.");
+    return;
+  }
+  const auto angles = fusion.eulerDegrees().angle;
+  output.printf("# Fusion Euler roll %.2f, pitch %.2f, yaw %.2f deg%s\n",
+                angles.roll, angles.pitch, angles.yaw, fusion.flags().startup ? " (converging)" : "");
+  const auto &accel = fusion.motion().state().earthAccelerationMps2.axis;
+  output.printf("# Fusion residual acceleration NED (m/s^2) N %.5f, E %.5f, D %.5f\n", accel.x, accel.y, accel.z);
+}
+
+void handleMotionCommand(const char *command, Print &output) {
+  if (strcmp(command, "T") == 0) {
+    output.printf("# Motion output %s.\n", settings.fusion.motionOutput ? "on" : "off");
+    if (!fusionReady || !haveRecentImuSample()) {
+      output.println("# No fresh motion data.");
+      return;
+    }
+    const auto &motion = fusion.motion().state();
+    const auto angles = fusion.eulerDegrees().angle;
+    const auto gyro = gyroInNed(acquisition.lastImuSample().gyroDps).axis;
+    const auto &accel = motion.earthAccelerationMps2.axis;
+    const auto &velocity = motion.velocityMps.axis;
+    const auto &position = motion.positionM.axis;
+    output.printf("# Motion pose roll %.2f, pitch %.2f, yaw %.2f deg\n", angles.roll, angles.pitch, angles.yaw);
+    output.printf("# Motion NED acceleration %.4f, %.4f, %.4f m/s^2\n", accel.x, accel.y, accel.z);
+    output.printf("# Motion NED angular rate %.4f, %.4f, %.4f deg/s\n", gyro.x, gyro.y, gyro.z);
+    output.printf("# Motion NED velocity %.4f, %.4f, %.4f m/s\n", velocity.x, velocity.y, velocity.z);
+    output.printf("# Motion NED position %.4f, %.4f, %.4f m\n", position.x, position.y, position.z);
+    output.printf("# Motion state %s%s\n", fusionMoving ? "moving" : "not moving",
+                  fusion.flags().startup ? " (Fusion converging)" : "");
+  } else if (strcmp(command, "T0") == 0 || strcmp(command, "T1") == 0) {
+    const bool enabled = command[1] == '1';
+    if (settings.fusion.motionOutput != enabled) {
+      settings.fusion.motionOutput = enabled;
+      resetMeasurementHeaders();
+    }
+    output.printf("# Motion output %s. Send Ps to save.\n", enabled ? "on" : "off");
+  } else if (strcmp(command, "Tz") == 0) {
+    fusion.motion().reset();
+    output.println("# Motion velocity and position zeroed.");
+  } else if (strcmp(command, "Ts") == 0) {
+    printStillnessSettings(settings.stillness, output);
+  } else if (strncmp(command, "Ts", 2) == 0) {
+    double values[3];
+    if (!parseSettingsValues(command + 2, values, 3) ||
+        !(values[0] > 0 && values[0] <= FLT_MAX && values[1] > 0 && values[1] <= FLT_MAX &&
+          values[2] >= 0 && values[2] <= kMaxStillQuietMs && std::floor(values[2]) == values[2])) {
+      output.println("# Invalid stillness settings. Use Ts<g>,<deg/s>,<quiet ms>.");
+      return;
+    }
+    const StillnessSettings next{static_cast<float>(values[0]), static_cast<float>(values[1]),
+                                 static_cast<uint32_t>(values[2])};
+    if (!validStillness(next)) {
+      output.println("# Stillness thresholds are outside the numeric range.");
+      return;
+    }
+    settings.stillness = next;
+    printStillnessSettings(settings.stillness, output);
+    output.println("# Save with Ps.");
+  } else {
+    output.println("# Use T for motion, T0/T1 for output, Tz to zero, or Ts for stillness settings.");
+  }
+}
+
 // Trim spaces and tabs and send the reply to the transport that supplied the command.
 void processCommand(const char *input, CommandReply &output, CommandSource source);
 void processCommand(const char *input, CommandReply &output, CommandSource source) {
@@ -1546,6 +1955,9 @@ void processCommand(const char *input, CommandReply &output, CommandSource sourc
       case '?': printHelp(); return;
       case 'i': printSystemInfo(output); return;
       case 's': printSettings(settings, output); return;
+      case 'I': printImuSample(output); return;
+      case 'M': printMagneticSample(output); return;
+      case 'F': printEulerSample(output); return;
       case '.':
       case '>':
       case '<': handleMeasurementCommand(input, output); return;
@@ -1593,6 +2005,24 @@ void processCommand(const char *input, CommandReply &output, CommandSource sourc
   }
   if (*input == 'G') {
     handleGnssCommand(input, output);
+    return;
+  }
+  if (*input == 'T') {
+    handleMotionCommand(input, output);
+    return;
+  }
+  if (*input == 'F') {
+    if (strcmp(input, "Fs") == 0) {
+      printFusionSettings(settings.fusion, output);
+      return;
+    }
+    Settings next = settings;
+    if (!editFusionSettings(input, next.fusion)) {
+      output.println("# Invalid Fusion setting. Send ? for choices.");
+    } else if (applySettings(next, output)) {
+      output.println("# Fusion settings applied. Send Ps to save.");
+      printFusionSettings(settings.fusion, output);
+    }
     return;
   }
   if (*input == 'R' || *input == 'I' || *input == 'M') {
@@ -1672,10 +2102,12 @@ bool buttonPressed = false;
 bool ignoreButtonRelease = false;
 uint32_t buttonChangedMs = 0;
 uint32_t buttonPressedMs = 0;
-bool showBatteryPage = false;
+enum class PanelPage : uint8_t { Overview, Pressure, Fusion, Gnss, Battery, Count };
+PanelPage panelPage = PanelPage::Overview;
 bool panelTextDirty = true;
+bool panelSleepPrompt = false;
 uint32_t panelRefreshMs = 0;
-constexpr uint32_t kPanelRefreshMs = 200;
+constexpr uint32_t kPanelRefreshMs = 1000;
 constexpr float kLowBatteryPercent = 10.0f;
 
 const char *panelSensorState(bool expected, bool ready, const SensorHealth &health);
@@ -1685,9 +2117,8 @@ const char *panelSensorState(bool expected, bool ready, const SensorHealth &heal
   return health.haveSample ? "RUN" : "WAIT";
 }
 
-const char *panelGnssState(uint32_t now) {
+const char *panelGnssState(const GnssReceiver::Status &status, uint32_t now) {
   if (!gnss.requestedOn()) return "OFF";
-  const auto status = gnss.status();
   using State = GnssReceiver::State;
   if (status.state == State::NoResponse || status.state == State::ConfigError) return "ERR";
   if (status.state != State::Receiving) return "WAIT";
@@ -1697,27 +2128,107 @@ const char *panelGnssState(uint32_t now) {
   return now - status.stateSinceMs >= GnssReceiver::kPvtTimeoutMs ? "ERR" : "WAIT";
 }
 
+void renderPressurePage(ActivityPanelText &text) {
+  auto &lines = text.lines;
+  const bool active = measurementRunning && modeHasBarometer(settings.mode);
+  const bool faulty = !acquisition.isBarometerReady() || baroHealth.fault;
+  const auto *sample = active && !faulty ? acquisition.recentBarometer() : nullptr;
+  const bool zeroed = zeroPressureMbar > 0;
+  snprintf(lines[0], sizeof(lines[0]), "Pressure %s", zeroed ? "zeroed" : "absolute");
+  if (!sample) {
+    snprintf(lines[1], sizeof(lines[1]), "%s",
+             !active ? "Barometer off" : faulty ? "Barometer error" : "Waiting for sample");
+    return;
+  }
+  const auto value = barometerReadout(sample->pressurePa);
+  snprintf(lines[1], sizeof(lines[1]), "%s %.2f mbar", zeroed ? "dP" : "P", value.pressureMbar);
+  snprintf(lines[2], sizeof(lines[2]), "%s %.2f m", zeroed ? "dAlt" : "Alt", value.altitudeM);
+  snprintf(lines[3], sizeof(lines[3]), "Temp %.2f C", sample->temperatureC);
+}
+
+void renderFusionPage(ActivityPanelText &text, uint32_t now) {
+  auto &lines = text.lines;
+  const bool active = measurementRunning && modeHasAhrs(settings.mode);
+  if (!active || !fusionReady || !imuHealth.haveSample || imuHealth.fault ||
+      now - imuHealth.lastSampleMs >= kMinimumSampleTimeoutMs) {
+    snprintf(lines[0], sizeof(lines[0]), "Fusion");
+    snprintf(lines[1], sizeof(lines[1]), "%s",
+             !active ? "AHRS off" : imuHealth.fault ? "IMU error" : "Waiting for AHRS");
+    return;
+  }
+  const auto angles = fusion.eulerDegrees().angle;
+  snprintf(lines[0], sizeof(lines[0]), "Roll  %+.1f deg", angles.roll);
+  snprintf(lines[1], sizeof(lines[1]), "Pitch %+.1f deg", angles.pitch);
+  snprintf(lines[2], sizeof(lines[2]), "Yaw   %+.1f deg", angles.yaw);
+  if (!fusion.flags().startup && fusion.hasFreshMagnetometer() &&
+      !fusion.diagnostics().magnetometerIgnored && std::isfinite(angles.yaw)) {
+    const long yawTenths = std::lround(angles.yaw * 10.0f);
+    const long headingTenths = (yawTenths + 3600) % 3600;
+    snprintf(lines[3], sizeof(lines[3]), "Mag hdg %.1f deg", headingTenths / 10.0);
+  } else {
+    const char *heading = !settings.fusion.useMagnetometer ? "off" : fusion.flags().startup ? "settling" : "--";
+    snprintf(lines[3], sizeof(lines[3]), "Mag hdg %s", heading);
+  }
+}
+
+void renderGnssPage(ActivityPanelText &text, uint32_t now) {
+  auto &lines = text.lines;
+  const auto status = gnss.status();
+  const char *state = panelGnssState(status, now);
+  if (strcmp(state, "FIX") == 0) {
+    snprintf(lines[0], sizeof(lines[0]), "GNSS LOCKED  SV %u", static_cast<unsigned>(status.pvt.numSV));
+    snprintf(lines[1], sizeof(lines[1]), "Lat %+.6f", status.pvt.lat / 1e7);
+    snprintf(lines[2], sizeof(lines[2]), "Lon %+.6f", status.pvt.lon / 1e7);
+    snprintf(lines[3], sizeof(lines[3]), "MSL alt %.1f m", status.pvt.hMSL / 1000.0);
+    return;
+  }
+  snprintf(lines[0], sizeof(lines[0]), "GNSS UNLOCKED");
+  if (strcmp(state, "NO FIX") == 0) {
+    snprintf(lines[1], sizeof(lines[1]), "Satellites used %u", static_cast<unsigned>(status.pvt.numSV));
+  } else {
+    snprintf(lines[1], sizeof(lines[1]), "%s", !gnss.requestedOn() ? "Receiver off (G1)" :
+             strcmp(state, "ERR") == 0 ? "No fresh GNSS data" : "Waiting for receiver");
+  }
+}
+
+void renderBatteryPage(ActivityPanelText &text) {
+  auto &lines = text.lines;
+  const auto &battery = panel.battery();
+  if (!battery.valid) {
+    snprintf(lines[0], sizeof(lines[0]), "Battery");
+    snprintf(lines[1], sizeof(lines[1]), "%s", panel.hasGauge() ? "No valid reading" : "Gauge unavailable");
+    return;
+  }
+  text.batteryLayout = true;
+  text.batteryPercent = static_cast<uint8_t>(std::lround(std::fmin(100.0f, std::fmax(0.0f, battery.percent))));
+  const float rate = battery.changePerHour;
+  const float magnitude = std::fabs(rate);
+  const long pixels = std::lround(std::fmin(magnitude, 10.0f) * 3.0f);
+  text.chargeBarPixels = static_cast<int8_t>((rate < 0 ? -1 : 1) *
+                          (pixels == 0 && magnitude > 0.05f ? 1 : pixels));
+  snprintf(lines[0], sizeof(lines[0]), "%+.1f%%/h", rate);
+  snprintf(lines[1], sizeof(lines[1]), "%u%% %.2fV", static_cast<unsigned>(text.batteryPercent), battery.voltage);
+}
+
 // Build the 128x32 screen from cached state so drawing never performs sensor reads.
-void refreshPanelText(uint32_t now) {
+void refreshPanelText(uint32_t now, bool sleepPrompt) {
   ActivityPanelText text{};
   auto &lines = text.lines;
   const auto &battery = panel.battery();
   if (sleepPending) {
     snprintf(lines[0], sizeof(lines[0]), "Going to sleep");
     snprintf(lines[1], sizeof(lines[1]), "Press D12 to wake");
-  } else if (buttonPressed && buttonRawPressed && !ignoreButtonRelease && now - buttonPressedMs >= kSleepHoldMs) {
+  } else if (sleepPrompt) {
     snprintf(lines[0], sizeof(lines[0]), "Release button");
     snprintf(lines[1], sizeof(lines[1]), "to go to sleep");
-  } else if (showBatteryPage) {
-    snprintf(lines[0], sizeof(lines[0]), "Battery");
-    if (battery.valid) {
-      snprintf(lines[1], sizeof(lines[1]), "%.0f%%   %.2f V", battery.percent, battery.voltage);
-      snprintf(lines[2], sizeof(lines[2]), "%+.1f %%/h", battery.changePerHour);
-      snprintf(lines[3], sizeof(lines[3]), "%s", battery.percent < kLowBatteryPercent ? "LOW BATTERY" :
-               battery.changePerHour > 0 ? "Charging" : battery.changePerHour < 0 ? "Discharging" : "Steady");
-    } else {
-      snprintf(lines[1], sizeof(lines[1]), "%s", panel.hasGauge() ? "No valid reading" : "Gauge unavailable");
-    }
+  } else if (panelPage == PanelPage::Pressure) {
+    renderPressurePage(text);
+  } else if (panelPage == PanelPage::Fusion) {
+    renderFusionPage(text, now);
+  } else if (panelPage == PanelPage::Gnss) {
+    renderGnssPage(text, now);
+  } else if (panelPage == PanelPage::Battery) {
+    renderBatteryPage(text);
   } else {
     const bool ahrsExpected = measurementRunning && modeHasAhrs(settings.mode);
     const bool barometerExpected = measurementRunning && modeHasBarometer(settings.mode);
@@ -1732,7 +2243,8 @@ void refreshPanelText(uint32_t now) {
              panelSensorState(ahrsExpected, acquisition.isReady(), imuHealth),
              panelSensorState(ahrsExpected, acquisition.isReady(), magHealth));
     snprintf(lines[2], sizeof(lines[2]), "BMP %-4s GNSS %s",
-             panelSensorState(barometerExpected, acquisition.isBarometerReady(), baroHealth), panelGnssState(now));
+             panelSensorState(barometerExpected, acquisition.isBarometerReady(), baroHealth),
+             panelGnssState(gnss.status(), now));
     if (battery.valid && battery.percent < kLowBatteryPercent) {
       snprintf(lines[3], sizeof(lines[3]), "LOW BATTERY");
     } else {
@@ -1754,18 +2266,35 @@ bool panelHasBusWindow(uint32_t now, uint32_t budgetUs) {
 }
 
 void serviceActivityPanel() {
-  if (rebootPending || (!panel.hasDisplay() && !panel.hasGauge())) return;
+  if (rebootPending) return;
   const uint32_t now = millis();
-  const bool fastBus = settings.fastI2c && acquisition.isBusClockConfirmed();
-  const uint32_t budgetUs = fastBus ? ActivityPanel::kFastServiceBudgetUs : ActivityPanel::kStandardServiceBudgetUs;
+  // Keep a service window at the fastest IMU rate on the fast bus.
+  const bool fastImu = imuRateHz(settings) == 400 && settings.fastI2c && acquisition.isBusClockConfirmed();
+  const uint32_t budgetUs = fastImu ?
+                            ActivityPanel::kFastServiceBudgetUs : ActivityPanel::kStandardServiceBudgetUs;
   if (!panelHasBusWindow(now, budgetUs)) return;
-  if (panel.hasDisplay() && (panelTextDirty || now - panelRefreshMs >= kPanelRefreshMs)) {
-    refreshPanelText(now);
+  const bool sleepPrompt = buttonPressed && buttonRawPressed && !ignoreButtonRelease &&
+                           now - buttonPressedMs >= kSleepHoldMs;
+  if (panel.hasDisplay() && (panelTextDirty || sleepPrompt != panelSleepPrompt ||
+                             now - panelRefreshMs >= kPanelRefreshMs)) {
+    refreshPanelText(now, sleepPrompt);
+    panelSleepPrompt = sleepPrompt;
     panelRefreshMs = now;
     panelTextDirty = false;
     if (!panelHasBusWindow(now, budgetUs)) return;
   }
-  panel.service(now, !sleepPending, fastBus);
+  const bool hadDisplay = panel.hasDisplay();
+  panel.service(now, !sleepPending, useShortPanelTimeout(), !sleepPending);
+  if (!hadDisplay && panel.hasDisplay()) {
+    panelTextDirty = true;
+    static bool recoveryLogged = false;
+    static uint32_t lastRecoveryLogMs = 0;
+    if (!recoveryLogged || now - lastRecoveryLogMs >= kOledRecoveryLogIntervalMs) {
+      LOGI("OLED detected at 0x%02X.", Board::Panel::kOledAddress);
+      recoveryLogged = true;
+      lastRecoveryLogMs = now;
+    }
+  }
 
   static bool lowLogged = false;
   const auto &battery = panel.battery();
@@ -1820,7 +2349,8 @@ void serviceSleepButton() {
   } else if (!sleepPending && !rebootPending) {
     panelTextDirty = true;
     if (buttonChangedMs - buttonPressedMs >= kSleepHoldMs) requestSleep();
-    else showBatteryPage = !showBatteryPage;
+    else panelPage = static_cast<PanelPage>((static_cast<unsigned>(panelPage) + 1) %
+                                           static_cast<unsigned>(PanelPage::Count));
   }
 }
 
@@ -1967,11 +2497,10 @@ void setup() {
 void loop() {
   serviceSleepButton();
   refreshBleSession();
-  bool moving = false;
   const uint32_t imuStartUs = micros();
   const bool paired = acquisition.service();
   const uint32_t imuElapsedUs = micros() - imuStartUs;
-  const bool updated = paired && fusionReady && updateFusion(moving);
+  const bool updated = paired && fusionReady && updateFusion();
   const uint32_t barometerStartUs = micros();
   acquisition.serviceBarometer();
   const uint32_t acquisitionUs = imuElapsedUs + (micros() - barometerStartUs);
@@ -1980,7 +2509,7 @@ void loop() {
   serviceActivityPanel();
   if (updated && (usbDataEnabled() || bleDataEnabled()) &&
       acquisition.stats().imuSamples % settings.links.decimation == 0) {
-    queueSensorOutput(acquisition.magneticAt(acquisition.lastImuSample().timestampUs), moving);
+    queueSensorOutput(acquisition.magneticAt(acquisition.lastImuSample().timestampUs), fusionMoving);
   }
   serviceGnssOutput();
   if (!rebootPending && !sleepPending) serviceCommands(Serial, usbReader, usbOutput, CommandSource::Usb);

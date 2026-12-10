@@ -407,10 +407,10 @@ void SensorAcquisition::serviceMagnetometer()
         return;
     }
 
-    // Calibrate in sensor axes, then map the field into body axes.
+    // Apply native correction, nominal mount, and residual magnetic alignment.
     const FusionVector nativeField{{sample.x_uT, sample.y_uT, sample.z_uT}};
     previousMag = latestMag;
-    latestMag.sample = {magToBody.apply(calibration_.magCalibration.apply(nativeField)), magTimeUs};
+    latestMag.sample = {calibration_.magCalibration.apply(nativeField, magToBody), magTimeUs};
     latestMag.valid = true;
     ++stats_.magSamples;
 }

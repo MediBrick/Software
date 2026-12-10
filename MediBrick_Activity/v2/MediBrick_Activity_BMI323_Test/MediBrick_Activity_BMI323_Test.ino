@@ -1,6 +1,5 @@
 // Activity v2 BMI323 bench test for Feather ESP32-S3. Use USB Serial at 115200.
-// The sketch starts in polling mode. Send i for gyro data-ready on D5,
-// p to return to polling, or r to reset and reapply the board profile.
+// The sketch starts in polling mode. Send ? for commands.
 // Reads fresh accel/gyro pairs on the shared I2C bus and prints every fourth pair.
 
 #include <UUtzinger_BMI323.h>
@@ -17,6 +16,7 @@ UUtzinger_BMI323 imu;
 bool busReady = false;
 bool sensorReady = false;
 bool useInterrupt = false;
+bool streaming = true;
 bool pairPending = false;
 unsigned long pairTimeUs = 0;
 
@@ -35,6 +35,7 @@ unsigned long lastPollMs = 0;
 unsigned long lastReportMs = 0;
 unsigned long lastReportedSamples = 0;
 unsigned long sampleCount = 0;
+float sampleRateHz = 0;
 unsigned long readErrors = 0;
 int8_t lastReadError = BMI3_OK;
 
@@ -66,6 +67,12 @@ bool checkSetup(const char* operation, int8_t status)
     }
     Serial.printf("%s failed (%d)\n", operation, status);
     return false;
+}
+
+void printSampleHeader()
+{
+    Serial.printf("record,%10s,%9s,%9s,%9s,%9s,%9s,%9s\n",
+                  "time_us", "ax_g", "ay_g", "az_g", "gx_dps", "gy_dps", "gz_dps");
 }
 
 // Starts or resets the sensor, applies the shared sampling profile,
@@ -102,7 +109,7 @@ bool initializeSensor(bool reset)
     }
     Serial.printf("BMI323 address=0x%02X chip_id=0x%02X rate=%u Hz accel=+/- %u g gyro=+/- %u dps low_power averaging=%ux\n",
                   kAddress, imu.chipId(), kSampleRateHz, kAccelRangeG, kGyroRangeDps, 1U << kAveragingSetting);
-    Serial.println("record,time_us,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps");
+    if (streaming) printSampleHeader();
     return true;
 }
 
@@ -124,27 +131,70 @@ bool captureSample(unsigned long eventTimeUs)
     }
 
     ++sampleCount;
-    if (sampleCount % kPrintEvery == 0)
+    if (streaming && sampleCount % kPrintEvery == 0)
     {
-        Serial.printf("sample,%lu,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f\n",
+        Serial.printf("sample,%10lu,%9.4f,%9.4f,%9.4f,%9.3f,%9.3f,%9.3f\n",
                       eventTimeUs, sample.ax_g, sample.ay_g, sample.az_g,
                       sample.gx_dps, sample.gy_dps, sample.gz_dps);
     }
     return true;
 }
 
-// Handles polling, interrupt mode, and reset commands from USB Serial.
+void printHelp()
+{
+    Serial.println("Activity Brick v2 BMI323 test");
+    Serial.println("  ?  Show this help");
+    Serial.println("  i  Switch to interrupt acquisition using gyro data-ready on D5");
+    Serial.println("  p  Switch to polling acquisition");
+    Serial.println("  z  Toggle sample and status streaming. Acquisition continues.");
+    Serial.println("  s  Print one status line, including the latest measured rate");
+    Serial.println("  r  Reset the BMI323 and reapply the board profile");
+}
+
+void printStatus()
+{
+    Serial.printf("status mode=%s samples=%lu rate=%.1f Hz edges=%lu missed_pairs=%lu errors=%lu last_error=%d\n",
+                  useInterrupt ? "interrupt" : "polling", sampleCount, sampleRateHz,
+                  snapshotInterrupt().count, missedPairs, readErrors, lastReadError);
+}
+
+// Handles commands from USB Serial.
 // When switching to interrupt mode, attaches the handler before enabling INT1.
 void handleCommand(int command)
 {
-    if (command == 'r' && busReady)
+    if (command == '?')
+    {
+        printHelp();
+    }
+    else if (command == 'z')
+    {
+        streaming = !streaming;
+        Serial.printf("BMI323 streaming %s.\n", streaming ? "on" : "off");
+        if (streaming && sensorReady) printSampleHeader();
+    }
+    else if (command == 's')
+    {
+        if (sensorReady) printStatus();
+        else Serial.println("BMI323 unavailable.");
+    }
+    else if (command == 'r' && busReady)
     {
         pairPending = false;
         sensorReady = initializeSensor(true);
         servicedInterrupts = snapshotInterrupt().count;
     }
-    else if (command == 'i' && sensorReady && !useInterrupt)
+    else if (command == 'i')
     {
+        if (!sensorReady)
+        {
+            Serial.println("BMI323 unavailable. Send r to retry sensor setup.");
+            return;
+        }
+        if (useInterrupt)
+        {
+            Serial.printf("Interrupt mode already active on GPIO%u.\n", kDataReady);
+            return;
+        }
         servicedInterrupts = snapshotInterrupt().count;
         attachInterrupt(digitalPinToInterrupt(kDataReady), onGyroReady, RISING);
         useInterrupt = checkSetup("Map gyro data-ready to INT1", imu.setDataReadyOutput(true));
@@ -212,12 +262,10 @@ void report(unsigned long nowMs)
         return;
     }
 
-    Serial.printf("status mode=%s samples=%lu rate=%.1f Hz edges=%lu missed_pairs=%lu errors=%lu last_error=%d\n",
-                  useInterrupt ? "interrupt" : "polling", sampleCount,
-                  (sampleCount - lastReportedSamples) * 1000.0 / elapsedMs,
-                  snapshotInterrupt().count, missedPairs, readErrors, lastReadError);
+    sampleRateHz = (sampleCount - lastReportedSamples) * 1000.0 / elapsedMs;
     lastReportMs = nowMs;
     lastReportedSamples = sampleCount;
+    if (streaming) printStatus();
 }
 
 // Starts USB Serial and the board's shared I2C bus, then configures the BMI323.
@@ -229,7 +277,7 @@ void setup()
     {
         delay(1);
     }
-    Serial.println("Activity Brick v2 BMI323 test. Send p for polling, i for interrupt, or r to reset.");
+    printHelp();
     pinMode(kDataReady, INPUT);
     busReady = Wire.begin(Board::I2c::kSda, Board::I2c::kScl, Board::I2c::kClockHz);
     if (!busReady)

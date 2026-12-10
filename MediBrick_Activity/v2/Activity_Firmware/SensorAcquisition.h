@@ -9,7 +9,7 @@
 
 struct SensorCalibration
 {
-    // Apply native-axis calibration before the board mounting rotation.
+    // Correct native sensor readings, then align the magnetic field in body axes.
     UUtzinger_InertialCalibration accelCalibration{};
     UUtzinger_InertialCalibration gyroCalibration{};
     UUtzinger_MagnetometerCalibration magCalibration{};

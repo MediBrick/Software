@@ -1,6 +1,5 @@
 // Activity v2 BMM350 bench test for Feather ESP32-S3. Use USB Serial at 115200.
-// The sketch starts in polling mode. Send i for latched data-ready on D6,
-// p to return to polling, or r to reinitialize the sensor with the board settings.
+// The sketch starts in polling mode. Send ? for commands.
 // Prints factory-compensated field and die temperature in native sensor axes.
 
 #include <math.h>
@@ -17,6 +16,7 @@ UUtzinger_BMM350 magnetometer;
 bool busReady = false;
 bool sensorReady = false;
 bool useInterrupt = false;
+bool streaming = true;
 
 struct InterruptSnapshot
 {
@@ -33,6 +33,7 @@ unsigned long lastPollMs = 0;
 unsigned long lastReportMs = 0;
 unsigned long lastReportedSamples = 0;
 unsigned long sampleCount = 0;
+float sampleRateHz = 0;
 unsigned long readErrors = 0;
 int8_t lastReadError = BMM350_OK;
 
@@ -66,6 +67,12 @@ bool checkSetup(const char* operation, int8_t status)
     return false;
 }
 
+void printSampleHeader()
+{
+    Serial.printf("sample,%10s,%9s,%9s,%9s,%9s,%10s\n",
+                  "time_us", "x_uT", "y_uT", "z_uT", "field_uT", "die_temp_C");
+}
+
 // Initializes the magnetometer, sets the sampling rate and averaging,
 // and checks the effective settings before accepting samples.
 bool initializeSensor()
@@ -91,7 +98,7 @@ bool initializeSensor()
         Serial.println("Effective sampling settings differ from the board profile.");
         return false;
     }
-    Serial.println("sample,time_us,x_uT,y_uT,z_uT,field_uT,die_temp_C");
+    if (streaming) printSampleHeader();
     return true;
 }
 
@@ -113,22 +120,66 @@ void captureSample(unsigned long eventTimeUs)
     }
 
     ++sampleCount;
+    if (!streaming) return;
     const float magnitude = sqrtf(sample.x_uT * sample.x_uT + sample.y_uT * sample.y_uT + sample.z_uT * sample.z_uT);
-    Serial.printf("sample,%lu,%.3f,%.3f,%.3f,%.3f,%.2f\n",
+    Serial.printf("sample,%10lu,%9.3f,%9.3f,%9.3f,%9.3f,%10.2f\n",
                   eventTimeUs, sample.x_uT, sample.y_uT, sample.z_uT, magnitude, sample.temperature_C);
 }
 
-// Handles sensor reinitialization and switches between polling and the latched INT signal.
+void printHelp()
+{
+    Serial.println("Activity Brick v2 BMM350 test");
+    Serial.println("  ?  Show this help");
+    Serial.println("  i  Switch to interrupt acquisition using data-ready on D6");
+    Serial.println("  p  Switch to polling acquisition");
+    Serial.println("  z  Toggle sample and status streaming. Acquisition continues.");
+    Serial.println("  s  Print one status line, including the latest measured rate");
+    Serial.println("  r  Reinitialize the BMM350 with the board settings");
+}
+
+void printStatus()
+{
+    Serial.printf("status mode=%s samples=%lu rate=%.1f Hz edges=%lu coalesced_edges=%lu errors=%lu last_error=%d\n",
+                  useInterrupt ? "interrupt" : "polling", sampleCount, sampleRateHz,
+                  snapshotInterrupt().count, coalescedEdges, readErrors, lastReadError);
+}
+
+// Handles commands from USB Serial.
 // In interrupt mode the GPIO callback is attached before the sensor output is enabled.
 void handleCommand(int command)
 {
-    if (command == 'r' && busReady)
+    if (command == '?')
+    {
+        printHelp();
+    }
+    else if (command == 'z')
+    {
+        streaming = !streaming;
+        Serial.printf("BMM350 streaming %s.\n", streaming ? "on" : "off");
+        if (streaming && sensorReady) printSampleHeader();
+    }
+    else if (command == 's')
+    {
+        if (sensorReady) printStatus();
+        else Serial.println("BMM350 unavailable.");
+    }
+    else if (command == 'r' && busReady)
     {
         servicedInterrupts = snapshotInterrupt().count;
         sensorReady = initializeSensor();
     }
-    else if (command == 'i' && sensorReady && !useInterrupt)
+    else if (command == 'i')
     {
+        if (!sensorReady)
+        {
+            Serial.println("BMM350 unavailable. Send r to retry sensor setup.");
+            return;
+        }
+        if (useInterrupt)
+        {
+            Serial.printf("Interrupt mode already active on GPIO%u.\n", kDataReady);
+            return;
+        }
         servicedInterrupts = snapshotInterrupt().count;
         attachInterrupt(digitalPinToInterrupt(kDataReady), onDataReady, RISING);
         useInterrupt = checkSetup("Map data-ready to INT", magnetometer.setDataReadyOutput(true));
@@ -162,12 +213,10 @@ void report(unsigned long nowMs)
         return;
     }
 
-    Serial.printf("status mode=%s samples=%lu rate=%.1f Hz edges=%lu coalesced_edges=%lu errors=%lu last_error=%d\n",
-                  useInterrupt ? "interrupt" : "polling", sampleCount,
-                  (sampleCount - lastReportedSamples) * 1000.0 / elapsedMs,
-                  snapshotInterrupt().count, coalescedEdges, readErrors, lastReadError);
+    sampleRateHz = (sampleCount - lastReportedSamples) * 1000.0 / elapsedMs;
     lastReportMs = nowMs;
     lastReportedSamples = sampleCount;
+    if (streaming) printStatus();
 }
 
 // Starts USB Serial and the shared I2C bus, then configures the BMM350.
@@ -179,7 +228,7 @@ void setup()
     {
         delay(1);
     }
-    Serial.println("Activity Brick v2 BMM350 test. Send p for polling, i for interrupt, or r to reset.");
+    printHelp();
     pinMode(kDataReady, INPUT);
     busReady = Wire.begin(Board::I2c::kSda, Board::I2c::kScl, Board::I2c::kClockHz);
     if (!busReady)

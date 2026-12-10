@@ -15,7 +15,7 @@
 
 set -u
 export GIT_TERMINAL_PROMPT=0          # never wait for credentials
-FETCH_TIMEOUT="${FETCH_TIMEOUT:-300}" # seconds allowed per fetch (override via environment)
+FETCH_TIMEOUT="${FETCH_TIMEOUT:-300}" # seconds allowed per fetch attempt (override via environment)
 command -v timeout >/dev/null 2>&1 || timeout() { shift; "$@"; }
 
 LIBDIR="${ARDUINO_LIBS:-$HOME/Arduino/libraries}"
@@ -31,6 +31,24 @@ for arg in "$@"; do
 done
 
 command -v git >/dev/null 2>&1 || { echo "git is required but not installed." >&2; exit 1; }
+
+fetch_with_retry() {
+    local name="$1" attempt status
+    shift
+    for attempt in 1 2 3; do
+        if timeout "$FETCH_TIMEOUT" git "$@"; then
+            return 0
+        else
+            status=$?
+        fi
+        if [ "$attempt" -lt 3 ]; then
+            printf '[RETRY]    %s fetch attempt %s/3 failed (exit %s). Retrying in %ss.\n' \
+                "$name" "$attempt" "$status" "$attempt" >&2
+            sleep "$attempt"
+        fi
+    done
+    return "$status"
+}
 
 # Keep in sync with README.md (duplicates removed).
 # Entries are "url" (folder = repository name), "url|folder" or "url|folder|tag".
@@ -175,7 +193,7 @@ for entry in "${REPOS[@]}"; do
                     echo "[OUTDATED] $name still uses $upstream_repo as origin. Run the installer to switch to the MediBrick fork."
                     n_upd=$((n_upd+1)); continue
                 fi
-                if ! timeout "$FETCH_TIMEOUT" git -C "$dir" fetch --quiet "$url" refs/heads/main ||
+                if ! fetch_with_retry "$name" -C "$dir" fetch --quiet "$url" refs/heads/main ||
                    ! fork_rev="$(git -C "$dir" rev-parse --verify 'FETCH_HEAD^{commit}')"; then
                     echo "[FAIL]     $name could not fetch the MediBrick fork"
                     n_fail=$((n_fail+1)); continue
@@ -211,7 +229,7 @@ for entry in "${REPOS[@]}"; do
             echo "[SKIP]     $name is not at $tag but has local changes"; n_skip=$((n_skip+1))
         else
             echo "[UPDATE]   $name -> $tag"
-            if git -C "$dir" fetch --quiet --depth 1 origin "refs/tags/$tag:refs/tags/$tag" 2>/dev/null && git -C "$dir" checkout --quiet "$tag" 2>/dev/null; then n_upd=$((n_upd+1)); else echo "           update failed"; n_fail=$((n_fail+1)); fi
+            if fetch_with_retry "$name" -C "$dir" fetch --quiet --depth 1 origin "refs/tags/$tag:refs/tags/$tag" && git -C "$dir" checkout --quiet "$tag" 2>/dev/null; then n_upd=$((n_upd+1)); else echo "           update failed"; n_fail=$((n_fail+1)); fi
         fi
         continue
     fi
@@ -225,9 +243,9 @@ for entry in "${REPOS[@]}"; do
     if [ "$CHECK" -eq 1 ] && [ -n "$remote_head" ] && ! git -C "$dir" cat-file -e "$remote_head" 2>/dev/null; then
         echo "[OUTDATED] $name"; n_upd=$((n_upd+1)); continue
     fi
-    echo "[FETCH]    $name (may take a while for large repositories, timeout ${FETCH_TIMEOUT}s)"
-    if ! timeout "$FETCH_TIMEOUT" git -C "$dir" fetch --quiet origin 2>/dev/null; then
-        echo "[FAIL]     $name could not fetch from origin (timeout or network); try: git -C \"$dir\" fetch"; n_fail=$((n_fail+1)); continue
+    echo "[FETCH]    $name (timeout ${FETCH_TIMEOUT}s per attempt)"
+    if ! fetch_with_retry "$name" -C "$dir" fetch --quiet origin; then
+        echo "[FAIL]     $name could not fetch from origin after 3 attempts; try: git -C \"$dir\" fetch"; n_fail=$((n_fail+1)); continue
     fi
     git -C "$dir" remote set-head origin --auto >/dev/null 2>&1
     upstream="$(git -C "$dir" rev-parse --verify --quiet '@{u}' 2>/dev/null || git -C "$dir" rev-parse --verify --quiet origin/HEAD 2>/dev/null)"
