@@ -220,17 +220,19 @@ const SensorAcquisition::Stats& SensorAcquisition::stats() const
 const SensorAcquisition::ImuSample& SensorAcquisition::lastImuSample() const
 { return lastImuSample_; }
 
-const UUtzinger_Fusion::MagneticSample* SensorAcquisition::magneticAt(uint32_t timeUs) const
+const UUtzinger_Fusion::MagneticSample* SensorAcquisition::magneticAt(uint32_t timeUs, FusionVector* nativeField) const
 {
     // An IMU pair can finish after a newer mag sample is serviced. Keep the
     // previous mag sample so this pair can still use past magnetic feedback.
     // Unsigned subtraction handles micros() rollover and rejects future samples.
     if (latestMag.valid && timeUs - latestMag.sample.timestampUs <= maxMagAge)
     {
+        if (nativeField) *nativeField = latestMag.nativeField;
         return &latestMag.sample;
     }
     if (previousMag.valid && timeUs - previousMag.sample.timestampUs <= maxMagAge)
     {
+        if (nativeField) *nativeField = previousMag.nativeField;
         return &previousMag.sample;
     }
     return nullptr;
@@ -411,6 +413,7 @@ void SensorAcquisition::serviceMagnetometer()
     const FusionVector nativeField{{sample.x_uT, sample.y_uT, sample.z_uT}};
     previousMag = latestMag;
     latestMag.sample = {calibration_.magCalibration.apply(nativeField, magToBody), magTimeUs};
+    latestMag.nativeField = nativeField;
     latestMag.valid = true;
     ++stats_.magSamples;
 }
@@ -474,7 +477,7 @@ bool SensorAcquisition::serviceImu()
     const FusionVector nativeGyro{{sample.gx_dps, sample.gy_dps, sample.gz_dps}};
     const FusionVector accel = imuToBody.apply(calibration_.accelCalibration.apply(nativeAccel));
     const FusionVector gyro = imuToBody.apply(calibration_.gyroCalibration.apply(nativeGyro));
-    lastImuSample_ = {imuTimeUs, gyro, accel};
+    lastImuSample_ = {imuTimeUs, gyro, accel, nativeAccel};
     ++stats_.imuSamples;
     return true;
 }

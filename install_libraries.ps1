@@ -96,6 +96,7 @@ $Repos = @(
     "https://github.com/uutzinger/UUtzinger_BMI323",
     "https://github.com/uutzinger/UUtzinger_BMM350",
     "https://github.com/uutzinger/UUtzinger_Fusion",
+    "https://github.com/nhz2/XYZgeomag|XYZgeomag|v2.1.0",
     "https://github.com/sparkfun/SparkFun_u-blox_MAX-M10S",
     "https://github.com/sparkfun/SparkFun_u-blox_GNSS_Arduino_Library",
     "https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3",
@@ -171,14 +172,15 @@ foreach ($entry in $Repos) {
 
     # Pinned library: already installed at the tag or newer (this folder or an old folder name of the same library)?
     if ($tag) {
+        $requiredVersion = [version]($tag -replace '^v', '')
         $found = $null
         $aliases = @($name) + @($Legacy | Where-Object { $_.Split(':')[1] -eq $name } | ForEach-Object { $_.Split(':')[0] })
         foreach ($cand in $aliases) {
             $v = Get-LibVersion (Join-Path $LibDir $cand)
-            if ($v -and $v.Major -eq ([version]$tag).Major -and $v -ge [version]$tag) { $found = "$cand $v"; break }
+            if ($v -and $v.Major -eq $requiredVersion.Major -and $v -ge $requiredVersion) { $found = "$cand $v"; break }
         }
         if ($found) {
-            Write-Host "[OK]       $name is installed as $found (needs $tag or newer $(([version]$tag).Major).x)"; $ok++
+            Write-Host "[OK]       $name is installed as $found (needs $requiredVersion or newer $($requiredVersion.Major).x)"; $ok++
             continue
         }
     }

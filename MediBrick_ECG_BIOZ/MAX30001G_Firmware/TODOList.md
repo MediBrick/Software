@@ -2,7 +2,7 @@
 
 ## Transport backpressure
 
-See the [Activity firmware comparison](../../MediBrick_Activity/v2/Activity_Firmware/Firmware_Comparison.md#transport-backpressure) for the source review and host checks.
+See the [Activity firmware comparison](../../Firmware_Comparison.md#transport-backpressure) for the source review and host checks.
 
 - [ ] Reject oversized ECG/BIOZ/R-to-R records before enqueueing. Reserve room for CRLF during formatting and count complete records dropped independently for USB and BLE. Keep transport drops distinct from AFE FIFO losses and pending R-to-R overflow.
 - [ ] Replace the byte-at-a-time drains with bounded USB block writes and BLE `writeNonBlocking()`. Consume only the bytes each link accepts. Keep servicing the AFE and the other link when a write returns zero or accepts a partial chunk.

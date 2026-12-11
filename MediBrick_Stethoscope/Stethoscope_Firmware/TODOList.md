@@ -2,7 +2,7 @@
 
 ## Transport backpressure
 
-See the [Activity firmware comparison](../../MediBrick_Activity/v2/Activity_Firmware/Firmware_Comparison.md#transport-backpressure) and the [existing link tests in the design](Design.md).
+See the [Activity firmware comparison](../../Firmware_Comparison.md#transport-backpressure) and the [existing link tests in the design](Design.md).
 
 - [ ] Keep the audio task’s existing block batches, whole-line drop counters, and chunked nonblocking BLE drain. Route command replies through bounded per-link output with room reserved for a complete help or status reply, including when telemetry is off.
 - [ ] Account for the audio task and foreground both producing output when reserving space. Finish a partially sent record before writing a reply. Keep the BLE stop and restart paths able to deliver their acknowledgements within a bounded wait, and discard stale output on peer changes.

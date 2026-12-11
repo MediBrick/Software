@@ -81,6 +81,7 @@ REPOS=(
     https://github.com/uutzinger/UUtzinger_BMI323
     https://github.com/uutzinger/UUtzinger_BMM350
     https://github.com/uutzinger/UUtzinger_Fusion
+    "https://github.com/nhz2/XYZgeomag|XYZgeomag|v2.1.0"
     https://github.com/sparkfun/SparkFun_u-blox_MAX-M10S
     https://github.com/sparkfun/SparkFun_u-blox_GNSS_Arduino_Library
     https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3
@@ -140,13 +141,14 @@ for entry in "${REPOS[@]}"; do
 
     # Pinned library: already installed at the tag or newer (this folder or an old folder name of the same library)?
     if [ -n "$tag" ]; then
+        required_version=${tag#v}
         found=""
         for cand in "$name" $(for pair in "${LEGACY[@]}"; do [ "${pair##*:}" = "$name" ] && echo "${pair%%:*}"; done); do
             v="$(lib_version "$LIBDIR/$cand")"
-            if version_ok "$v" "$tag"; then found="$cand $v"; break; fi
+            if version_ok "$v" "$required_version"; then found="$cand $v"; break; fi
         done
         if [ -n "$found" ]; then
-            echo "[OK]       $name is installed as $found (needs $tag or newer ${tag%%.*}.x)"; n_ok=$((n_ok+1)); continue
+            echo "[OK]       $name is installed as $found (needs $required_version or newer ${required_version%%.*}.x)"; n_ok=$((n_ok+1)); continue
         fi
     fi
 

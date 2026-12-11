@@ -113,6 +113,7 @@ You can find the libraries original repository listed below. Items listed in bol
     - [↗Git 📂 **Barometric Pressure BMP581**](https://github.com/uutzinger/Arduino_BMP581)
 - Activity v2
     - [↗Git 📂 IMU Fusion](https://github.com/uutzinger/UUtzinger_Fusion)
+    - [↗Git 📂 XYZgeomag WMM2025](https://github.com/nhz2/XYZgeomag)
     - [↗Git 📂 **IMU Bosch Sensortec BMI 323**](https://github.com/uutzinger/UUtzinger_BMI323)
     - [↗Git 📂 **Magnetometer Bosch Sensortec BMM350**](https://github.com/uutzinger/UUtzinger_BMM350)
     - [↗Git 📂 Barometric Pressure BMP581](https://github.com/uutzinger/Arduino_BMP581)

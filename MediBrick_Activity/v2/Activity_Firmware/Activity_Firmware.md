@@ -4,7 +4,7 @@ The firmware uses BMI323 and BMM350 data-ready interrupts to update Fusion on th
 
 ## Installation
 
-1. Install or update the Activity libraries using the root [Bash](../../../install_libraries.sh) or [PowerShell](../../../install_libraries.ps1) installer. Activity requires BLESerial 2.0.1 or later in the 2.x series for `LineReader::pollResult()`. The installers can fetch the 2.0.1 tag directly from GitHub. If an older BLESerial is already installed through Arduino Library Manager, update it there or uninstall that copy before running the Git installer to avoid duplicate libraries. The BMI323 library must provide `defaultSampling()` and `setSampling(const Sampling&)`. Update `UUtzinger_Fusion` to a checkout that includes the magnetic alignment API `magCalibration.apply(raw, sensorToBody)`.
+1. Install or update the Activity libraries using the root [Bash](../../../install_libraries.sh) or [PowerShell](../../../install_libraries.ps1) installer. Activity requires BLESerial 2.0.1 or later in the 2.x series for `LineReader::pollResult()`. The installers can fetch the 2.0.1 tag directly from GitHub. If an older BLESerial is already installed through Arduino Library Manager, update it there or uninstall that copy before running the Git installer to avoid duplicate libraries. The BMI323 library must provide `defaultSampling()` and `setSampling(const Sampling&)`. Update `UUtzinger_Fusion` to a checkout that includes the magnetic alignment API `magCalibration.apply(raw, sensorToBody)`. Calibration sites use XYZgeomag 2.1.0 with WMM2025.
 2. Open [Activity_Firmware.ino](Activity_Firmware.ino) in the Arduino IDE. Select **Adafruit Feather ESP32-S3 No PSRAM** for the 8 MB No PSRAM board, or **Adafruit Feather ESP32-S3 2MB PSRAM** if that is the board you have. Under **Tools**, set **USB Mode** to **Hardware CDC and JTAG**, **USB CDC On Boot** to **Enabled**, and **Upload Mode** to **UART0 / Hardware CDC**.
 3. Wire BMI323 INT1 to D5, BMM350 INT to D6, and BMP581 data-ready to D9. See the [board pin map](../Specifications.md) for I²C and power. Connect the Feather over USB, select its port, and upload the sketch.
 
@@ -125,6 +125,7 @@ Send `F` for the latest Euler angles (roll, pitch, yaw in degrees) and gravity-r
 | `Fc` / `FC` | Bypass / apply the entered calibration coefficients. Default `FC`. The coefficients are retained when bypassed. Board axis mapping and Fusion's automatic gyro bias correction still run. `Fc0` and `Fc1` are aliases. |
 | `Fao<x,y,z>` | Accelerometer offset in g. Default `0,0,0`. |
 | `Fas<x,y,z>` | Accelerometer sensitivity multipliers. Default `1,1,1`. |
+| `Fgr<m/s²>` | Local gravity used by Fusion for subtraction and stillness detection. Default `9.80665` m/s². Save it with `Ps`. |
 | `Fgo<x,y,z>` | Gyro offset in degrees per second. Default `0,0,0`. |
 | `Fgs<x,y,z>` | Gyro sensitivity multipliers. Default `1,1,1`. |
 | `Fmo<x,y,z>` | Magnetometer hard-iron offset in µT. Default `0,0,0`. |
@@ -148,6 +149,89 @@ Applying a change while AHRS is running restarts Fusion. Keep the brick still wh
 The `T` angular-rate vector is the latest BMI323 gyro reading rotated from body to world axes using the Fusion pose. Motion estimates are short-term inertial estimates and can drift. The GNSS receiver provides independent position and ground speed.
 
 Either threshold being exceeded marks the brick as moving. The quiet time is measured from the latest sample that exceeded either threshold. These settings take effect immediately, and older saved profiles use the defaults. The detector uses gravity-removed acceleration and the calibrated gyro reading before Fusion's automatic gyro-bias correction. The learned gyro bias starts at zero after reboot. A saved manual gyro offset (`Fgo`) still applies when calibration is enabled.
+
+### Calibration data capture
+
+Start `m1` or another running AHRS or Fusion mode. Hold the brick **TOP up with FRONT pointing away from you**, then send `C1`. Follow the turn and hold prompts for two minutes. The OLED shows the step and countdown when connected. The command link receives the prompts, and `C` repeats the current prompt, remaining time, and pair count over USB or BLE.
+
+| Command | Action |
+|---|---|
+| `C1` | Start a 120-second capture using the configured site if present. Otherwise use gravity from a fresh 3D GNSS fix or the current `Fgr` setting. |
+| `C` | Show capture progress or the last capture's save status, fit diagnostics, and candidate coefficients. |
+| `Cl[<latitude>,<longitude>[,<height>[,<year>]]]` | Show the calibration site and reference values, or set the site by supplying coordinates. Use `Cl0` to clear it and `Ps` to save changes. Latitude and longitude are decimal degrees, east positive. Height defaults to 0 m above the WGS‑84 ellipsoid and decimal year defaults to 2025.0. |
+| `Ce` | Export the latest capture over USB between `# CALIBRATION CSV BEGIN` and `# CALIBRATION CSV END`. Regular USB telemetry pauses during export. |
+| `Cw` | Retry saving a completed capture held in RAM. |
+| `C0` | Cancel or discard the capture in RAM. |
+
+The capture uses up to 96,000 bytes of RAM for 3,000 pairs. It records up to 25 pairs per second, using a distinct, fresh magnetic sample at or before the matching accelerometer sample. Both timestamps use the same 32-bit microsecond clock and a pair can straddle its wrap. Readings use the sensor drivers' native axes, with factory compensation active, before user calibration and board remapping.
+
+```csv
+acc_time_us,ax_g,ay_g,az_g,mag_time_us,mx_uT,my_uT,mz_uT
+```
+
+After capture, the firmware saves `/activity-calibration.csv` to FAT or SPIFFS if available. The previous saved capture is kept as `/activity-calibration.prev`. Only an entirely erased filesystem partition may be initialized automatically. If saving fails, the completed capture stays in RAM until discarded or powered off, and `Ce` can export it directly. The CSV retains all recorded pairs, including turns.
+
+#### Calibration site
+
+An example site is `Cl34.0,-112.0,500,2026.95`. The firmware stores the site inputs in NVS and recomputes the reference values from those inputs after reboot. The site report displays normal gravity, total magnetic field, North/East/Down components, declination, and inclination. WMM2025 accepts decimal years from 2025.0 through 2030.0. Enter a year near the date of the capture for a more representative field estimate.
+
+`C1` uses the site for both sensors and holds those reference values for the duration of the capture. Setting a site does not apply candidate calibration coefficients or change the heading reference.
+
+##### Gravity and magnetic field model references
+
+- **WGS‑84 normal gravity.** `UUtzinger_Motion::gravityAt()` uses Somigliana’s formula on the reference ellipsoid and a second-order correction for ellipsoid height. The accelerometer fit uses the result as its gravity target. [NGA WGS‑84 standard, sections 4.2 and 4.3](https://earth-info.nga.mil/index.php?action=wgs84&dir=wgs84), [AHRS formula and height correction](https://ahrs.readthedocs.io/en/latest/geodesy/wgs84.html)
+- **World Magnetic Model 2025 (WMM2025).** XYZgeomag evaluates the model at the site’s geodetic latitude, longitude, ellipsoid height, and decimal year. The magnetometer fit uses the predicted total field strength to set its overall gain. [NOAA and BGS WMM2025 technical report](https://doi.org/10.25923/prbc-s316), [NOAA coefficients and test values](https://www.ncei.noaa.gov/products/world-magnetic-model), [XYZgeomag implementation](https://github.com/nhz2/XYZgeomag)
+
+#### Accelerometer pose selection
+
+After recording, the firmware prepares native-axis averages for the accelerometer fit. It skips the turns and the first second of each hold, then checks one-second windows. A window needs at least 10 readings spanning at least 0.6 seconds, with no gap over 0.2 seconds. The XYZ vector must stay within 0.015 g RMS and 0.035 g peak of its own mean. This measures how steady the brick is without assuming its raw acceleration magnitude is already calibrated to 1 g. A steady external acceleration can pass this check, so keep the brick stationary during holds.
+
+The firmware retains the quietest window from each hold and merges directions within 10° of an already selected direction, keeping the quieter pose. The completion message and `C` show steady holds, distinct poses, and how many of the six signed accelerometer axes have a selected pose within 30°. The averages, their timestamps, RMS, and sample counts stay in RAM for the current session.
+
+The diagonal accelerometer fit needs at least six independent pose averages. It uses one row per pose with the features `x², y², z², x, y, z`, where XYZ are relative to the mean of the selected poses. Completing the square gives the three native offsets and the three sensitivity multipliers. The corrected magnitude targets local gravity, expressed in standard g units by dividing m/s² by 9.80665. The fit reports RMS and peak errors relative to that target.
+
+The gravity reference is chosen when capture starts. The report gives the reference source and prints candidate `Fao`, `Fas`, and `Fgr` commands. Enter all three when accepting the accelerometer fit so that its gains and Fusion's gravity subtraction use the same reference.
+
+#### Magnetometer fitting pipeline
+
+The magnetometer fit takes all fresh, distinct, finite recorded fields, including samples from turns. A future driver clipping flag can exclude saturated samples at fit input. The current recording has no such flag.
+
+The magnetic fit uses the full ellipsoid with nine coefficients, including the `2xy, 2xz, 2yz` cross terms. The first pass gives every sample equal weight. For the second pass, the code downweights large deviations from the median corrected-magnitude residual. The initial cutoff is three robust standard deviations with a floor of 2% of the fitted field magnitude. An outlier run spanning a second flags the capture for review. The result tracks corrected-direction octants from the inliers and RMS and peak radial residuals across the full recording.
+
+The magnetic fit produces a native hard-iron offset and a symmetric soft-iron matrix. Without a site, the correction matrix has determinant one and the firmware reports the resulting field magnitude. With a site, one uniform gain scales the fitted field to the WMM2025 magnitude after the robust fit. The report includes the field before that scaling for comparison. WMM predicts the regional field, so a difference can also reflect nearby magnetic material. The proposed commands are `Fmo`, `Fms1,1,1`, and `Fmm`. The magnetometer-to-IMU alignment is handled separately by `Fmr`.
+
+#### Incremental QR and fit review
+
+Both fits run at capture completion before the raw CSV is saved. Each pass fits the algebraic ellipsoid equation by applying Givens rotations to one incoming row at a time. The solver keeps the upper triangular factor and the transformed right-hand side. The factor uses fixed space for six or nine coefficients regardless of capture length. The magnetic refit uses the raw rows already in RAM and temporary storage for the median residual calculation. See [Gentleman, section 2](https://pages.stat.wisc.edu/~bwu62/771/gentleman1973.pdf#page=2) for the row update used here.
+
+The firmware checks rank and rejects fits with an infinity-norm condition number above 10,000 for the triangular factor. It also rejects quadratic forms that fail to describe an ellipsoid. Inspect the coverage and corrected-magnitude residuals before entering the candidate commands. To enter a reviewed command, omit its leading `#` and space. Enable the resulting calibration with `FC` and save with `Ps` when ready.
+
+#### Label the enclosure
+
+![Two views of the Activity enclosure. The front-left view shows TOP −Z, FRONT +X, and LEFT −Y. The rear-right underside view shows BOTTOM +Z, BACK −X, and RIGHT +Y. The blue arrow points forward.](images/calibration-box-faces-ned.png)
+
+Imagine sitting on **TOP −Z** and facing the blue arrow toward **FRONT +X**. **RIGHT +Y** is on your right, **LEFT −Y** is on your left, and **BOTTOM +Z** is down. With the brick level and facing north, these body axes line up with North, East, and Down. As the brick turns, its face labels stay fixed to the enclosure.
+
+Draw a **FRONT +X** arrow on **TOP −Z** and label all six faces so you can identify them while the brick is sideways or upside down. The OLED can be on any face. With the brick stationary and TOP up, `I` should show approximately −1 g on body Z. With FRONT up, it should show approximately +1 g on body X. With RIGHT up, it should show approximately +1 g on body Y. Use these readings to confirm the markings on the assembled brick.
+
+#### Guided two-minute rotation sequence
+
+Keep the brick in roughly the same place. Hold the starting pose for the full first 10 seconds. In each later step, rotate smoothly for the first five seconds, then hold still for the next five. The angles are approximate. FRONT, BACK, RIGHT, and LEFT refer to the labeled faces of the brick. If you fall behind, resume at the current prompt.
+
+| Time remaining | Turn and hold |
+|---|---|
+| 120–110 s | Hold the starting pose. |
+| 110–100 s | Keep TOP up. Turn 90° clockwise as viewed from above. |
+| 100–90 s | Keep TOP up. Turn another 90° clockwise. |
+| 90–80 s | Lift the front-right corner about 45°. |
+| 80–70 s | Tip the brick so FRONT faces straight up. |
+| 70–60 s | Continue the same rotation until BOTTOM faces up. |
+| 60–50 s | Continue until BACK faces up. |
+| 50–40 s | Continue until TOP faces up again. |
+| 40–30 s | Roll the brick so RIGHT faces up. |
+| 30–20 s | Continue the same roll until BOTTOM faces up. |
+| 20–10 s | Continue until LEFT faces up. |
+| 10–0 s | Return TOP up, then lift the back-left corner about 45°. |
 
 ### Barometer
 

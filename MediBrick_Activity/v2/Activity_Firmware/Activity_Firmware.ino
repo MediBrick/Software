@@ -1,6 +1,5 @@
 /*
  * MediBrick Activity v2 firmware for the Adafruit Feather ESP32-S3.
- * Follows Stethoscope_Firmware's setup/loop structure and USB command conventions.
  * Open USB Serial and send ? for help, i for status, or z to toggle CSV telemetry.
  * D5 (BMI323), D6 (BMM350), and D9 (BMP581) timestamp data-ready edges.
  * The foreground loop reads the shared I2C bus, updates Fusion, and handles USB and BLE.
@@ -25,6 +24,8 @@
 
 #include "../ActivityBrickV2Board.h"
 #include "ActivityPanel.h"
+#include "CalibrationCapture.h"
+#include "CalibrationSite.h"
 #include "GnssReceiver.h"
 #include "SensorAcquisition.h"
 
@@ -88,7 +89,7 @@ struct StillnessSettings {
 
 // Persist one versioned record for sensor, link, and measurement settings.
 struct Settings {
-  uint8_t version = 9;
+  uint8_t version = 11;
   uint8_t imuOdr = Board::Bmi323::kOdrSetting;
   uint8_t accelRange = Board::Bmi323::kAccelRangeSetting;
   uint8_t gyroRange = Board::Bmi323::kGyroRangeSetting;
@@ -109,6 +110,8 @@ struct Settings {
   uint32_t hostSerialBaud = kDefaultSerialBaud;
   FusionSettings fusion{};
   StillnessSettings stillness{};
+  float gravityMps2 = UUtzinger_Motion::kStandardGravity;
+  CalibrationSite calibrationSite{};
 };
 
 constexpr Settings kDefaultSettings{};
@@ -121,6 +124,8 @@ constexpr size_t kV3SettingsBytes = 45;
 constexpr size_t kV4SettingsBytes = 52;
 constexpr size_t kV5SettingsBytes = 236;
 constexpr size_t kV6ToV8SettingsBytes = 200;
+constexpr size_t kV9SettingsBytes = 212;
+constexpr size_t kV10SettingsBytes = 216;
 struct LegacyV5Calibration {
   FusionVector offset;
   FusionVector sensitivity;
@@ -140,7 +145,9 @@ static_assert(offsetof(Settings, links) == kV1SettingsBytes &&
               offsetof(Settings, hostSerialBaud) == 48 &&
               offsetof(Settings, fusion) == kV4SettingsBytes &&
               offsetof(FusionSettings, calibration) == 4 &&
-              offsetof(Settings, stillness) == kV6ToV8SettingsBytes && sizeof(Settings) == 212 &&
+              offsetof(Settings, stillness) == kV6ToV8SettingsBytes &&
+              offsetof(Settings, gravityMps2) == kV9SettingsBytes &&
+              offsetof(Settings, calibrationSite) == kV10SettingsBytes && sizeof(Settings) == 232 &&
               offsetof(LegacyV5Fusion, accel) == 4 && sizeof(LegacyV5Fusion) == kV5SettingsBytes - kV4SettingsBytes,
               "Update the NVS schema when the settings layout changes.");
 
@@ -267,7 +274,9 @@ bool validSettings(const Settings &s) {
       s.links.bleEnabled > 1 || s.links.bleMode > 3 ||
       (s.links.blePower != kBlePowerAuto && (s.links.blePower < kBlePowerMin || s.links.blePower > kBlePowerMax)) ||
       (s.links.dataLinks & ~kDataAll) != 0 || s.links.decimation == 0 || s.links.logLevel > LOG_LEVEL_NONE ||
-      !validBleName(s.links.bleName) || !validFusionSettings(s.fusion) || !validStillness(s.stillness)) return false;
+      !validBleName(s.links.bleName) || !validFusionSettings(s.fusion) || !validStillness(s.stillness) ||
+      !validLocalGravity(s.gravityMps2) ||
+      (s.calibrationSite.configured() && !s.calibrationSite.valid())) return false;
 
   const auto validMode = [odr = s.imuOdr](uint8_t mode, uint8_t avg) {
     return mode == BMI3_ACC_MODE_NORMAL || mode == BMI3_ACC_MODE_HIGH_PERF ||
@@ -287,12 +296,13 @@ SettingsRead readSettings(Settings &result) {
   const size_t length = prefs.getBytesLength(kSettingsKey);
   if (length != sizeof(stored) && length != kV1SettingsBytes && length != kV2SettingsBytes &&
       length != kV3SettingsBytes && length != kV4SettingsBytes && length != kV5SettingsBytes &&
-      length != kV6ToV8SettingsBytes) {
+      length != kV6ToV8SettingsBytes && length != kV9SettingsBytes && length != kV10SettingsBytes) {
     return SettingsRead::Invalid;
   }
   const uint8_t recordVersion = length == kV1SettingsBytes ? 1 : length == kV2SettingsBytes ? 2 :
                                 length == kV3SettingsBytes ? 3 : length == kV4SettingsBytes ? 4 :
-                                length == kV5SettingsBytes ? 5 :
+                                length == kV5SettingsBytes ? 5 : length == kV9SettingsBytes ? 9 :
+                                length == kV10SettingsBytes ? 10 :
                                 kDefaultSettings.version;
   if (recordVersion == 5) {
     uint8_t bytes[kV5SettingsBytes];
@@ -343,6 +353,8 @@ bool clearSettings() {
 // Owns I2C initialization and sensor reads in the foreground loop.
 SensorAcquisition acquisition;
 ActivityPanel panel(Wire);
+CalibrationCapture calibrationCapture;
+bool panelTextDirty = true;
 Settings settings = kDefaultSettings;
 uint8_t panelTimeoutOverrideMs = 0; // Default until explicitly overridden for a bench comparison.
 UUtzinger_Fusion fusion;
@@ -477,19 +489,26 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "| Qa: return to absolute readings        | G1 / G0: power on / off (boot off)     |",
     "| Qp<mbar>: set sea-level reference      | Gr<1-3>: NAV-PVT Hz (default 1)        |",
     "|========================================|========================================|",
-    "| ENGINEERING: FUSION                    | Fs: show Fusion settings               |",
+    "| ENGINEERING: FUSION (acc,gyr,[mag])                                             |",
     "|----------------------------------------|----------------------------------------|",
-    "| F: Euler + residual NED acceleration   | Fao/Fas<x,y,z>: accel offset, scale    |",
-    "| Fm / FM: magnetic feedback off / on    | Fgo/Fgs<x,y,z>: gyro offset, scale     |",
-    "| Fc / FC: calibration off / on          | Fmo/Fms<x,y,z>: mag offset, scale      |",
-    "| Fmr<3x3>: mag alignment rotation       | Fmm<3x3>: soft iron                    |",
+    "| F: Euler + residual NED acceleration   | Fs: show Fusion settings               |",
+    "| Fm / FM: magnetic feedback off / on    | Fao/Fas<x,y,z>: accel offset, scale    |",
+    "| Fc / FC: calibration off / on          | Fgo/Fgs<x,y,z>: gyro offset, scale     |",
+    "| Fmr<3x3>: mag alignment rotation       | Fmo/Fms<x,y,z>: mag offset, scale      |",
+    "| Fgr<m/s^2>: local gravity reference    | Fmm<3x3>: soft iron                    |",
     "|========================================|========================================|",
-    "| ENGINEERING: MOTION                                                             |",
+    "| ENGINEERING: MOTION (detects stillness, attempts velocity and postion)          |",
     "|----------------------------------------|----------------------------------------|",
     "| T: show pose and motion state          | NED accel, gyro, velocity, position    |",
     "| T0 / T1: motion output off / on        | Adds motion fields to AHRS or Fusion   |",
     "| Tz: zero velocity and position         | Uses the current orientation           |",
     "| Ts<g>,<deg/s>,<ms>: stillness          | Ts: show thresholds                    |",
+    "|========================================|========================================|",
+    "| ENGINEERING: CALIBRATION  (uses WMM2025 for mag and WGS-84 for gravity)         |",
+    "|----------------------------------------|----------------------------------------|",
+    "| C1: capture accel/mag for 2 minutes    | C: capture status, C0: discard RAM     |",
+    "| Cl[<lat>,<lon>[,<h>[,<year>]]]         | Cl: show site, Cl0 clears it           |",
+    "| Ce: export calibration CSV over USB    | Cw: retry saving RAM capture           |",
     "|========================================|========================================|",
     "| ENGINEERING: LINKS AND LOG             | ENGINEERING: BLUETOOTH SERIAL          |",
     "|----------------------------------------|----------------------------------------|",
@@ -542,7 +561,7 @@ constexpr char kUsbGnssHeader[] =
     "# GNSS_FIELDS,rx_us,fix_valid,fix_type,satellites,utc,lat_deg,lon_deg,msl_m,speed_mps,hacc_m,vacc_m";
 
 bool usbDataEnabled() {
-  return dataReporting && (settings.links.dataLinks & kDataUsb);
+  return !calibrationCapture.exporting() && dataReporting && (settings.links.dataLinks & kDataUsb);
 }
 
 bool bleDataEnabled() {
@@ -734,7 +753,7 @@ bool startAhrs(const Settings &requested) {
   config.sampleRateHz = imuHz;
   config.gyroRangeDps = kGyroRanges[requested.gyroRange];
   config.maxMagAgeUs = sampling.maxMagAgeUs;
-  fusionReady = fusion.begin(config);
+  fusionReady = fusion.begin(config) && fusion.motion().setLocalGravity(requested.gravityMps2);
   return fusionReady;
 }
 
@@ -829,7 +848,8 @@ bool detectMotion(uint32_t timeUs, FusionVector gyroDps, FusionVector accelG) {
   // Use the previous orientation to estimate gravity in the body frame.
   const FusionMatrix bodyToNed = FusionQuaternionToMatrix(fusion.quaternion());
   const FusionVector downInBody{{bodyToNed.element.zx, bodyToNed.element.zy, bodyToNed.element.zz}};
-  const FusionVector linearG = FusionVectorAdd(accelG, downInBody);
+  const float gravityG = settings.gravityMps2 / UUtzinger_Motion::kStandardGravity;
+  const FusionVector linearG = FusionVectorAdd(accelG, FusionVectorScale(downInBody, gravityG));
   const auto &limits = settings.stillness;
   if (FusionVectorNormSquared(gyroDps) > limits.gyroDps * limits.gyroDps ||
       FusionVectorNormSquared(linearG) > limits.accelG * limits.accelG) {
@@ -1175,12 +1195,14 @@ void printCoefficients(Print &output, const char *command, const float *values, 
   output.println();
 }
 
-void printFusionSettings(const FusionSettings &config, Print &output) {
+void printFusionSettings(const Settings &profile, Print &output) {
+  const auto &config = profile.fusion;
   const auto &calibration = config.calibration;
   output.printf("# Fusion magnetic input %s (%s). Sensor calibration %s (%s). Motion output %s (T%u).\n",
                 config.useMagnetometer ? "on" : "off", config.useMagnetometer ? "FM" : "Fm",
                 config.useCalibration ? "on" : "off", config.useCalibration ? "FC" : "Fc",
                 config.motionOutput ? "on" : "off", static_cast<unsigned>(config.motionOutput));
+  output.printf("# Local gravity %.7f m/s^2. Fgr%.7f\n", profile.gravityMps2, profile.gravityMps2);
   printCoefficients(output, "Fao", calibration.accelCalibration.offset.array, 3);
   printCoefficients(output, "Fas", calibration.accelCalibration.sensitivity.array, 3);
   printCoefficients(output, "Fgo", calibration.gyroCalibration.offset.array, 3);
@@ -1213,7 +1235,7 @@ void printSettings(const Settings &s, Print &output) {
   output.printf("# BMM350 Hz, average. Mr%.6g,%u\n", 1000000.0 / magPeriodUs(s), 1U << s.magAverage);
   output.printf("# GNSS requested update rate %u Hz. Gr%u\n", static_cast<unsigned>(s.gnssRateHz),
                 static_cast<unsigned>(s.gnssRateHz));
-  printFusionSettings(s.fusion, output);
+  printFusionSettings(s, output);
   printStillnessSettings(s.stillness, output);
   output.printf("# Data links USB %s, BLE %s. La%u, nominal sensor rate %.2f rows/s\n",
                 s.links.dataLinks & kDataUsb ? "on" : "off", s.links.dataLinks & kDataBle ? "on" : "off",
@@ -1239,7 +1261,14 @@ bool parseSettingsValues(const char *input, double *values, size_t count) {
   return false;
 }
 
-bool editFusionSettings(const char *command, FusionSettings &next) {
+bool editFusionSettings(const char *command, Settings &profile) {
+  auto &next = profile.fusion;
+  if (strncmp(command, "Fgr", 3) == 0) {
+    double gravity;
+    if (!parseSettingsValues(command + 3, &gravity, 1) || !validLocalGravity(gravity)) return false;
+    profile.gravityMps2 = static_cast<float>(gravity);
+    return true;
+  }
   if (strcmp(command, "FM") == 0 || strcmp(command, "Fm1") == 0 ||
       strcmp(command, "Fm") == 0 || strcmp(command, "Fm0") == 0) {
     next.useMagnetometer = command[1] == 'M' || command[2] == '1';
@@ -1944,6 +1973,270 @@ void handleMotionCommand(const char *command, Print &output) {
   }
 }
 
+void saveCalibrationCapture(Print &output) {
+  if (const char *error = calibrationCapture.save()) {
+    output.printf("# %s\n", error);
+  } else {
+    output.printf("# Saved %u pairs to /activity-calibration.csv. Send Ce over USB to export.\n",
+                  static_cast<unsigned>(calibrationCapture.count()));
+  }
+}
+
+CommandSource calibrationPromptSource = CommandSource::Usb;
+uint32_t calibrationBleSession = 0;
+uint8_t calibrationPromptPhase = 0;
+
+OutputQueue &calibrationReplyQueue();
+OutputQueue &calibrationReplyQueue() {
+  if (calibrationPromptSource == CommandSource::Ble && bleSubscribed && !bleChangePending &&
+      calibrationBleSession == handledBleSessionChanges && calibrationBleSession == bleSessionChanges.load()) {
+    return bleOutput;
+  }
+  return usbOutput;
+}
+
+void printCalibrationGuide(const CalibrationCapture::Guide &guide, Print &output) {
+  if (!guide.pose) return;
+  output.printf("# Calibration step %u/%u. %s.\n", static_cast<unsigned>(guide.step),
+                static_cast<unsigned>(CalibrationCapture::kStepCount),
+                guide.holding ? "Hold still" : "Turn slowly");
+  output.printf("# %s\n", guide.holding ? guide.pose->target : guide.pose->turn);
+}
+
+bool gravityAtLocation(double latitudeDeg, double ellipsoidHeightM, float &gravityMps2) {
+  if (!(latitudeDeg >= -90.0 && latitudeDeg <= 90.0) || !(std::fabs(ellipsoidHeightM) <= FLT_MAX)) return false;
+  gravityMps2 = UUtzinger_Motion::gravityAt(static_cast<float>(latitudeDeg), static_cast<float>(ellipsoidHeightM));
+  return validLocalGravity(gravityMps2);
+}
+
+CalibrationCapture::CalibrationReference captureReference() {
+  using Source = CalibrationCapture::CalibrationReference::Source;
+  if (settings.calibrationSite.configured()) {
+    const auto site = evaluateCalibrationSite(settings.calibrationSite);
+    return {site.gravityMps2, Source::Site, site.magneticUt};
+  }
+
+  const auto status = gnss.status();
+  float localGravity;
+  if (gnss.requestedOn() && status.state == GnssReceiver::State::Receiving && status.havePvt &&
+      millis() - status.receivedMs < GnssReceiver::kPvtTimeoutMs &&
+      GnssReceiver::validPosition(status.pvt) && status.pvt.fixType >= 3 &&
+      gravityAtLocation(status.pvt.lat * 1e-7, status.pvt.height * 1e-3, localGravity)) {
+    return {localGravity, Source::Gnss};
+  }
+  return {settings.gravityMps2, Source::Settings};
+}
+
+void printCalibrationGravity(Print &output) {
+  using Source = CalibrationCapture::CalibrationReference::Source;
+  const auto reference = calibrationCapture.calibrationReference();
+  const char *source = reference.source == Source::Site ? "configured site" :
+                       reference.source == Source::Gnss ? "GNSS WGS-84" : "Fusion settings";
+  output.printf("# Accelerometer target %.7f m/s^2 (%.7f g, %s).\n", reference.mps2,
+                reference.mps2 / UUtzinger_Motion::kStandardGravity, source);
+  if (reference.magneticUt > 0.0f) {
+    output.printf("# Magnetometer target %.3f uT (WMM2025).\n", reference.magneticUt);
+  }
+}
+
+void handleCalibrationSiteCommand(const char *command, Print &output) {
+  auto &site = settings.calibrationSite;
+  if (strcmp(command, "Cl0") == 0) {
+    site = {};
+    output.println("# Calibration site cleared. Send Ps to save.");
+    return;
+  }
+  if (command[2]) {
+    double values[] = {0.0, 0.0, 0.0, CalibrationSite::kModelEpoch};
+    const char *input = command + 2;
+    const bool parsed = parseSettingsValues(input, values, 4) ||
+                        parseSettingsValues(input, values, 3) ||
+                        parseSettingsValues(input, values, 2);
+    bool representable = parsed;
+    for (double value : values) representable = representable && std::fabs(value) <= FLT_MAX;
+    if (!representable) {
+      output.println("# Use Cl<latitude>,<longitude>[,<ellipsoid_height_m>[,<decimal_year>]].");
+      return;
+    }
+    const CalibrationSite next{static_cast<float>(values[0]), static_cast<float>(values[1]),
+                               static_cast<float>(values[2]), static_cast<float>(values[3])};
+    if (!next.valid()) {
+      output.println("# Invalid site. Check coordinates, WMM2025 year (2025 to 2030), and height.");
+      return;
+    }
+    site = next;
+    output.println("# Calibration site set. Send Ps to save.");
+  }
+  if (!site.configured()) {
+    output.println("# No calibration site configured. Send ? for Cl syntax.");
+    return;
+  }
+  const auto expected = evaluateCalibrationSite(site);
+  output.printf("# Site %.7f, %.7f, ellipsoid height %.2f m, year %.4f.\n",
+                site.latitudeDeg, site.longitudeDeg, site.heightM, site.decimalYear);
+  output.printf("# Gravity %.7f m/s^2. WMM2025 total field %.3f uT.\n",
+                expected.gravityMps2, expected.magneticUt);
+  output.printf("# WMM2025 NED %.3f, %.3f, %.3f uT. Declination %.2f deg, inclination %.2f deg.\n",
+                expected.northUt, expected.eastUt, expected.downUt, expected.declinationDeg, expected.inclinationDeg);
+}
+
+void printCalibrationFitResults(Print &output) {
+  printCalibrationGravity(output);
+  const auto &selection = calibrationCapture.accelSelection();
+  output.printf("# Accelerometer: %u/%u steady holds, %u distinct poses, %u/6 axis directions covered.\n",
+                static_cast<unsigned>(selection.usableHolds), static_cast<unsigned>(CalibrationCapture::kStepCount),
+                static_cast<unsigned>(selection.count), static_cast<unsigned>(__builtin_popcount(selection.faceMask)));
+  const auto &accel = calibrationCapture.accelFitResult();
+  using AccelStatus = CalibrationCapture::AccelFitStatus;
+  switch (accel.status) {
+    case AccelStatus::TooFewPoses: output.println("# Accelerometer fit needs at least 6 distinct poses."); break;
+    case AccelStatus::IllConditioned: output.printf("# Accelerometer fit ill-conditioned (QR %.3g).\n", accel.condition); break;
+    case AccelStatus::InvalidModel: output.println("# Accelerometer fit did not yield a valid ellipsoid."); break;
+    case AccelStatus::Ready:
+      output.printf("# Accelerometer candidate. RMS %.5g g, peak %.5g g, QR condition %.3g.\n",
+                    accel.rmsG, accel.peakG, accel.condition);
+      printCoefficients(output, "Fao", accel.offsetG.array, 3);
+      printCoefficients(output, "Fas", accel.sensitivity.array, 3);
+      output.printf("# Fgr%.7f\n", calibrationCapture.calibrationReference().mps2);
+      break;
+  }
+
+  const auto &mag = calibrationCapture.magFitResult();
+  using MagStatus = CalibrationCapture::MagFitStatus;
+  switch (mag.status) {
+    case MagStatus::NoSamples: output.println("# No magnetometer samples."); break;
+    case MagStatus::TooFewSamples: output.println("# Magnetometer fit needs at least 10 samples."); break;
+    case MagStatus::AwaitingSolver: output.println("# Magnetometer fit awaiting solver."); break;
+    case MagStatus::IllConditioned: output.printf("# Magnetometer fit ill-conditioned (QR %.3g).\n", mag.condition); break;
+    case MagStatus::SolverFailed: output.println("# Magnetometer solver failed."); break;
+    case MagStatus::InvalidModel: output.println("# Magnetometer fit did not yield a valid ellipsoid."); break;
+    case MagStatus::Disturbed:
+      output.printf("# Magnetometer fit flagged a sustained disturbance (%u downweighted of %u).\n",
+                    static_cast<unsigned>(mag.downweighted), static_cast<unsigned>(mag.samples));
+      break;
+    case MagStatus::OutOfMemory: output.println("# Not enough RAM for the magnetometer residuals."); break;
+    case MagStatus::Ready:
+      output.printf("# Magnetometer candidate. %u samples, %u downweighted, %u/8 octants, QR condition %.3g.\n",
+                    static_cast<unsigned>(mag.samples), static_cast<unsigned>(mag.downweighted),
+                    static_cast<unsigned>(__builtin_popcount(mag.octantMask)), mag.condition);
+      output.printf("# Field %.4g uT, RMS %.4g uT, peak %.4g uT.\n", mag.model.fieldUt, mag.rmsUt, mag.peakUt);
+      if (calibrationCapture.calibrationReference().magneticUt > 0.0f) {
+        output.printf("# Volume-preserving fit field %.4g uT before WMM2025 scaling.\n", mag.volumePreservingFieldUt);
+      }
+      printCoefficients(output, "Fmo", mag.model.hardIronUt.array, 3);
+      output.println("# Fms1,1,1");
+      printCoefficients(output, "Fmm", mag.model.softIron.array, 9);
+      break;
+  }
+}
+
+void handleCalibrationCommand(const char *command, Print &output, CommandSource source) {
+  if (strcmp(command, "C") == 0) {
+    if (calibrationCapture.recording()) {
+      const uint32_t nowUs = micros();
+      output.printf("# Calibration capture: %lu s remaining, %u pairs.\n",
+                    static_cast<unsigned long>(calibrationCapture.remainingSeconds(nowUs)),
+                    static_cast<unsigned>(calibrationCapture.count()));
+      printCalibrationGravity(output);
+      printCalibrationGuide(calibrationCapture.guide(nowUs), output);
+    } else if (calibrationCapture.pendingSave()) {
+      output.printf("# %u pairs in RAM. Send Cw to save or Ce over USB to export.\n",
+                    static_cast<unsigned>(calibrationCapture.count()));
+      printCalibrationFitResults(output);
+    } else if (calibrationCapture.count()) {
+      output.printf("# Last capture saved with %u pairs. Send Ce over USB to export.\n",
+                    static_cast<unsigned>(calibrationCapture.count()));
+      printCalibrationFitResults(output);
+    } else {
+      output.println("# No capture running. Send C1 to start or Ce over USB to export a saved capture.");
+    }
+  } else if (strncmp(command, "Cl", 2) == 0) {
+    handleCalibrationSiteCommand(command, output);
+  } else if (strcmp(command, "C1") == 0) {
+    if (!measurementRunning || !acquisition.isReady()) {
+      output.println("# Start an AHRS or Fusion measurement mode before calibration capture.");
+    } else {
+      const auto reference = captureReference();
+      const uint32_t nowUs = micros();
+      if (const char *error = calibrationCapture.start(nowUs, reference)) {
+        output.printf("# %s\n", error);
+        return;
+      }
+      calibrationPromptSource = source;
+      calibrationBleSession = handledBleSessionChanges;
+      const auto guide = calibrationCapture.guide(nowUs);
+      calibrationPromptPhase = guide.phase();
+      panelTextDirty = true;
+      output.println("# Capturing for 120 s. Follow the turn and hold prompts. Send C for progress.");
+      printCalibrationGravity(output);
+      printCalibrationGuide(guide, output);
+    }
+  } else if (strcmp(command, "C0") == 0) {
+    if (calibrationCapture.exporting()) {
+      output.println("# Wait for the USB calibration export to finish.");
+    } else {
+      calibrationCapture.discard();
+      panelTextDirty = true;
+      output.println("# Calibration RAM capture cleared.");
+    }
+  } else if (strcmp(command, "Cw") == 0) {
+    saveCalibrationCapture(output);
+  } else if (strcmp(command, "Ce") == 0) {
+    if (source != CommandSource::Usb) {
+      output.println("# Send Ce over USB to export the calibration CSV.");
+    } else if (const char *error = calibrationCapture.startExport()) {
+      output.printf("# %s\n", error);
+    } else {
+      output.println("# CALIBRATION CSV BEGIN");
+    }
+  } else {
+    output.println("# Use C1 to start, C for status, Cl for site, C0 to discard RAM, Cw to save, or Ce to export.");
+  }
+}
+
+void serviceCalibrationCapture() {
+  const uint32_t nowUs = micros();
+  if (calibrationCapture.finishIfDue(nowUs)) {
+    panelTextDirty = true;
+    commandReply.clear();
+    if (!calibrationCapture.count()) {
+      commandReply.println("# Calibration capture finished without any paired readings.");
+    } else {
+      saveCalibrationCapture(commandReply);
+      printCalibrationFitResults(commandReply);
+    }
+    commandReply.enqueue(calibrationReplyQueue());
+  } else {
+    const auto guide = calibrationCapture.guide(nowUs);
+    if (guide.pose && guide.phase() != calibrationPromptPhase) {
+      auto &queue = calibrationReplyQueue();
+      if (outputRoom(queue) >= kUsbReplyBytes + 192) {
+        commandReply.clear();
+        printCalibrationGuide(guide, commandReply);
+        commandReply.enqueue(queue);
+        calibrationPromptPhase = guide.phase();
+        panelTextDirty = true;
+      }
+    }
+  }
+  if (!calibrationCapture.exporting()) return;
+  if (!Serial) {
+    calibrationCapture.endExport();
+    return;
+  }
+  constexpr size_t kExportChunk = 256;
+  if (outputRoom(usbOutput) < kUsbReplyBytes + kExportChunk) return;
+  char chunk[kExportChunk];
+  const size_t count = calibrationCapture.readExport(chunk, sizeof(chunk));
+  if (count) {
+    usbOutput.push(chunk, count);
+  } else {
+    const char *end = calibrationCapture.exportComplete() ? "# CALIBRATION CSV END\n" : "# CALIBRATION CSV INCOMPLETE\n";
+    usbOutput.push(end, strlen(end));
+    calibrationCapture.endExport();
+  }
+}
+
 // Trim spaces and tabs and send the reply to the transport that supplied the command.
 void processCommand(const char *input, CommandReply &output, CommandSource source);
 void processCommand(const char *input, CommandReply &output, CommandSource source) {
@@ -2011,17 +2304,21 @@ void processCommand(const char *input, CommandReply &output, CommandSource sourc
     handleMotionCommand(input, output);
     return;
   }
+  if (*input == 'C') {
+    handleCalibrationCommand(input, output, source);
+    return;
+  }
   if (*input == 'F') {
     if (strcmp(input, "Fs") == 0) {
-      printFusionSettings(settings.fusion, output);
+      printFusionSettings(settings, output);
       return;
     }
     Settings next = settings;
-    if (!editFusionSettings(input, next.fusion)) {
+    if (!editFusionSettings(input, next)) {
       output.println("# Invalid Fusion setting. Send ? for choices.");
     } else if (applySettings(next, output)) {
       output.println("# Fusion settings applied. Send Ps to save.");
-      printFusionSettings(settings.fusion, output);
+      printFusionSettings(settings, output);
     }
     return;
   }
@@ -2104,7 +2401,6 @@ uint32_t buttonChangedMs = 0;
 uint32_t buttonPressedMs = 0;
 enum class PanelPage : uint8_t { Overview, Pressure, Fusion, Gnss, Battery, Count };
 PanelPage panelPage = PanelPage::Overview;
-bool panelTextDirty = true;
 bool panelSleepPrompt = false;
 uint32_t panelRefreshMs = 0;
 constexpr uint32_t kPanelRefreshMs = 1000;
@@ -2215,12 +2511,21 @@ void refreshPanelText(uint32_t now, bool sleepPrompt) {
   ActivityPanelText text{};
   auto &lines = text.lines;
   const auto &battery = panel.battery();
+  const uint32_t nowUs = micros();
+  const auto guide = calibrationCapture.guide(nowUs);
   if (sleepPending) {
     snprintf(lines[0], sizeof(lines[0]), "Going to sleep");
     snprintf(lines[1], sizeof(lines[1]), "Press D12 to wake");
   } else if (sleepPrompt) {
     snprintf(lines[0], sizeof(lines[0]), "Release button");
     snprintf(lines[1], sizeof(lines[1]), "to go to sleep");
+  } else if (guide.pose) {
+    snprintf(lines[0], sizeof(lines[0]), "Cal %02u/%02u  %3lu s",
+             static_cast<unsigned>(guide.step), static_cast<unsigned>(CalibrationCapture::kStepCount),
+             static_cast<unsigned long>(calibrationCapture.remainingSeconds(nowUs)));
+    snprintf(lines[1], sizeof(lines[1]), "%s", guide.holding ? "Hold still" : "Turn slowly");
+    snprintf(lines[2], sizeof(lines[2]), "%s", guide.holding ? guide.pose->target : guide.pose->oledLine1);
+    if (!guide.holding) snprintf(lines[3], sizeof(lines[3]), "%s", guide.pose->oledLine2);
   } else if (panelPage == PanelPage::Pressure) {
     renderPressurePage(text);
   } else if (panelPage == PanelPage::Fusion) {
@@ -2500,6 +2805,7 @@ void loop() {
   const uint32_t imuStartUs = micros();
   const bool paired = acquisition.service();
   const uint32_t imuElapsedUs = micros() - imuStartUs;
+  if (paired) calibrationCapture.record(acquisition);
   const bool updated = paired && fusionReady && updateFusion();
   const uint32_t barometerStartUs = micros();
   acquisition.serviceBarometer();
@@ -2512,7 +2818,9 @@ void loop() {
     queueSensorOutput(acquisition.magneticAt(acquisition.lastImuSample().timestampUs), fusionMoving);
   }
   serviceGnssOutput();
-  if (!rebootPending && !sleepPending) serviceCommands(Serial, usbReader, usbOutput, CommandSource::Usb);
+  if (!rebootPending && !sleepPending && !calibrationCapture.exporting()) {
+    serviceCommands(Serial, usbReader, usbOutput, CommandSource::Usb);
+  }
   if (!rebootPending && !sleepPending && bleSubscribed && !bleChangePending &&
       bleSessionChanges.load() == handledBleSessionChanges) {
     serviceCommands(ble, bleReader, bleOutput, CommandSource::Ble);
@@ -2520,8 +2828,11 @@ void loop() {
   const bool measuring = measurementRunning || gnss.requestedOn();
   serviceHeaders(usbOutput, measuring && usbDataEnabled(), usbHeaderSent);
   serviceHeaders(bleOutput, measuring && bleDataEnabled(), bleHeaderSent);
-  firmwareDiagnostics.drain();
-  bleDiagnostics.drain();
+  if (!rebootPending && !sleepPending) serviceCalibrationCapture();
+  if (!calibrationCapture.exporting()) {
+    firmwareDiagnostics.drain();
+    bleDiagnostics.drain();
+  }
   drainUsbOutput();
   drainBleOutput();
   checkBleProgress();

@@ -61,6 +61,7 @@ public:
         uint32_t timestampUs = 0;
         FusionVector gyroDps{};
         FusionVector accelG{};
+        FusionVector nativeAccelG{};
     };
 
     struct BarometerSample
@@ -104,7 +105,7 @@ public:
     const ImuSample& lastImuSample() const;
 
     // Returns the newest fresh magnetic reading at or before the IMU timestamp.
-    const UUtzinger_Fusion::MagneticSample* magneticAt(uint32_t timeUs) const;
+    const UUtzinger_Fusion::MagneticSample* magneticAt(uint32_t timeUs, FusionVector* nativeField = nullptr) const;
 
 private:
     static constexpr uint32_t kMagRetryIntervalUs = 2000;
@@ -118,6 +119,7 @@ private:
     struct MagneticReading
     {
         UUtzinger_Fusion::MagneticSample sample{};
+        FusionVector nativeField{};
         bool valid = false;
     };
 
