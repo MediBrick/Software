@@ -32,7 +32,7 @@ Keep the brick still during Fusion startup. The default profile uses BMI323 at 1
 |---|---|
 | `?` | Show the Stethoscope-style help menu and firmware version. |
 | `s` | Show the current engineering settings and nominal USB row rate. The settings lines include commands you can copy. |
-| `i` | Show the boot report and current host, sensor, Fusion, GNSS, USB, and BLE status. |
+| `i` | Show the boot report, heap and CPU diagnostics, and current sensor, Fusion, GNSS, USB, and BLE status. |
 | `m` / `m0`–`m7` | Show the current measurement mode or select one from the table below. |
 | `>` / `<` / `.` | Start, stop, or toggle measurement in the selected mode. |
 | `A` / `A0` / `A1` | Show the measurement status or set boot autostart off or on. Save with `Ps`. |
@@ -70,6 +70,10 @@ The default is `m2` with `A1`. `A0` and `A1` affect the next boot after `Ps`. At
 
 The boot report records the profile used at startup, sensor addresses and setup results, and whether Fusion and BLE started. It keeps the failed setup operation if the firmware falls back from a saved sensor profile. The rest of the `i` reply shows live sample ages, requested and observed rates, interrupt and sample counts, read misses, last driver errors, and maximum I²C acquisition service time. The last driver error remains visible after the sensor recovers. GNSS reports the last failed UART probe or receiver setup step.
 
+`i` shows current free internal byte-addressable heap, its low-water mark since boot, and the largest free contiguous block. The largest block indicates how much room is available for a single allocation such as the calibration capture buffer. The allocator's low-water mark can reflect brief allocations between samples.
+
+The main loop samples resources about twice per second. `i` reports the free-heap and largest-block ranges, average loop passes per second with its range, and each core's latest busy percentage with its range. The ranges use sample intervals ending within the last 10 seconds. A blocking operation such as calibration fitting or saving can lengthen a sample interval. CPU busy time is estimated from the change in each core's FreeRTOS idle-task runtime over the sample interval. Loop rate measures how often foreground services run. Battery current needs a separate measurement.
+
 During acquisition, USB warnings identify I²C driver read errors, missed reads, and missing data-ready interrupts. Each sensor repeats an active warning at most every five seconds and reports recovery once after fresh samples resume and the fault has been quiet for one second.
 
 The firmware queues operational logs on USB as `# [INFO]`, `# [WARN]`, or `# [ERROR]` lines. They cover events such as sensor recovery, a BLE restart after a stalled transfer, and a subsystem that failed to start. The BLE library has its own USB diagnostic queue. Both queues preserve room for command replies, and `i` reports their dropped line counts.
@@ -103,7 +107,7 @@ The default panel and gauge timeout is 2 ms at both 100 kHz and 400 kHz. Use `Lw
 
 | Command | Values |
 |---|---|
-| `I` / `M` | Show the latest BMI323 accelerometer and gyro readings, or BMM350 magnetic field, in body XYZ axes. |
+| `I` / `M` | Show the magnitude and body XYZ components of the latest BMI323 acceleration and angular rate, or BMM350 magnetic field. |
 | `R<Hz>` | Set the paired BMI323 rate to 25, 50, 100, 200, or 400 Hz. Activity uses hertz. `Ir<Hz>` is an alias. |
 | `Ia<g>,<avg>,<mode>,<bw>` | Set accelerometer range to 2, 4, 8, or 16 g and select averaging, power mode, and bandwidth. |
 | `Ig<dps>,<avg>,<mode>,<bw>` | Set gyro range to 125, 250, 500, 1000, or 2000 °/s and select averaging, power mode, and bandwidth. |
@@ -117,7 +121,7 @@ Activity uses Hz for `R` and its alias `Ir`. Stethoscope uses kHz for `R`. Senso
 
 ### Fusion and sensor calibration
 
-Send `F` for the latest Euler angles (roll, pitch, yaw in degrees) and gravity-removed residual acceleration (North, East, Down in m/s²). The `F` snapshot includes acceleration regardless of the `T0`/`T1` streaming setting. Send `Fs` for the Fusion settings or `i` to see whether magnetic feedback is disabled, unavailable, rejected, or in use. These commands work over USB or BLE.
+Send `F` for the latest Euler angles (roll, pitch, yaw in degrees) and gravity-removed residual acceleration (magnitude and North, East, Down components in m/s²). The `F` snapshot includes acceleration regardless of the `T0`/`T1` streaming setting. Send `Fs` for the Fusion settings or `i` to see whether magnetic feedback is disabled, unavailable, rejected, or in use. These commands work over USB or BLE.
 
 | Command | Function and default |
 |---|---|
@@ -141,7 +145,7 @@ Applying a change while AHRS is running restarts Fusion. Keep the brick still wh
 
 | Command | Function |
 |---|---|
-| `T` | Show pose (roll, pitch, yaw in degrees), world-frame residual acceleration, angular rate, velocity, and relative position, and the firmware's moving or not-moving state. World-frame vectors use North, East, Down (NED) order. |
+| `T` | Show pose (roll, pitch, yaw in degrees), world-frame residual acceleration and angular rate with their magnitudes, velocity, relative position, and the firmware's moving or not-moving state. World-frame vectors use North, East, Down (NED) order. |
 | `T0` / `T1` | Disable / enable the NED velocity and relative position columns in the AHRS and Fusion streams. Default `T0`. Use `Ps` to save the choice. |
 | `Tz` | Zero velocity and relative position and clear the motion integrator's history and learned motion corrections. The Fusion attitude is retained. |
 | `Ts` / `Ts<g>,<deg/s>,<ms>` | Show or set the residual acceleration magnitude in g, gyro magnitude in degrees per second, and quiet time in milliseconds. Defaults are `Ts0.06,3,250`. Use `Ps` to save. |
@@ -273,6 +277,10 @@ Tap D12 to cycle through these pages in order. The firmware starts on Status.
 | Fusion | Roll, pitch, signed yaw, and magnetic heading from 0° to 359.9°. Heading appears after Fusion settles and uses a fresh magnetic sample. |
 | GNSS | `LOCKED` with a fresh valid fix, latitude, longitude, mean-sea-level altitude, and satellites used. `UNLOCKED` when a position is unavailable, with receiver status underneath. Use `G1` to power on the receiver. |
 | Battery | The Stethoscope battery graphic, charge percentage, voltage, and the gauge's signed percent-per-hour trend. The left bar shows discharge and the right bar shows charge. |
+| Accelerometer | Body-frame specific-force magnitude and XYZ components in g. |
+| Gyroscope | Body-frame angular-rate magnitude and XYZ components in degrees per second. |
+| Magnetometer | Body-frame magnetic-field magnitude and XYZ components in µT. |
+| GNSS velocity | 3D speed (`V`), receiver speed accuracy (`sA`), and signed North, East, and Down velocities in m/s with a fresh valid fix. |
 
 The `i` reply includes battery readings, panel I²C errors, and maximum panel service time.
 
@@ -312,13 +320,15 @@ The GNSS column shows which modes request receiver power when started. Boot keep
 | Field group | CSV fields in order | Values |
 |---|---|---|
 | Time | `time_us` | BMI323 data-ready timestamp in microseconds since boot. The 32-bit counter wraps about every 71.6 minutes. |
-| IMU | `ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps` | Specific force in g and angular rate in degrees per second, in body forward, right, and down axes. Calibration is applied when enabled. |
-| Magnetic field | `mag_time_us,mx_ut,my_ut,mz_ut,mag_present` | BMM350 timestamp and body-frame field in µT. The same sample can appear in multiple rows. Timestamp and field are zero when `mag_present` is 0. |
+| IMU | `a_mag_g,ax_g,ay_g,az_g,g_mag_dps,gx_dps,gy_dps,gz_dps` | Specific-force magnitude and components in g, then angular-rate magnitude and components in degrees per second. The body axes point forward, right, and down. Calibration is applied when enabled. |
+| Magnetic field | `mag_time_us,m_mag_ut,mx_ut,my_ut,mz_ut,mag_present` | BMM350 timestamp, field magnitude, and body-frame components in µT. The same sample can appear in multiple rows. Timestamp, magnitude, and field are zero when `mag_present` is 0. |
 | Euler and flags | `roll_deg,pitch_deg,yaw_deg,moving,startup,mag_used` | Euler angles in degrees, motion and Fusion startup flags, and whether Fusion used magnetic feedback. |
-| NED acceleration | `an_mps2,ae_mps2,ad_mps2` | Gravity-removed residual acceleration in North, East, Down order, in m/s². |
-| NED angular rate | `gn_dps,ge_dps,gd_dps` | BMI323 gyro reading rotated into North, East, Down axes using the Fusion pose, in degrees per second. |
+| NED acceleration | `a_ned_mag_mps2,an_mps2,ae_mps2,ad_mps2` | Gravity-removed residual acceleration magnitude and North, East, Down components in m/s². |
+| NED angular rate | `g_ned_mag_dps,gn_dps,ge_dps,gd_dps` | Angular-rate magnitude and North, East, Down components in degrees per second. The Fusion pose rotates the BMI323 gyro vector into NED. |
 | Barometer | `baro_time_us,baro_present,pressure_abs_mbar,pressure_mbar,altitude_m,baro_temp_c,baro_zeroed` | BMP581 timestamp, sample-present flag, absolute and selected pressure, pressure altitude, temperature, and zero-reference flag. Without a fresh sample, `baro_present`, the timestamp, and measurements are zero. |
 | NED velocity and position | `vn_mps,ve_mps,vd_mps,pn_m,pe_m,pd_m` | Inertial velocity in m/s and relative position in m, each in North, East, Down order. |
+
+Each magnitude is the Euclidean norm of the three reported components before rounding. For calibration checks, use the body-frame readings from `I` and `M` or their OLED pages. The body acceleration includes gravity and can be compared to the local gravity target. The residual NED acceleration should be near zero at rest.
 
 USB and BLE have independent output queues. When one fills, the firmware drops whole new rows for that link. The `i` command reports the two links' drop counts separately from sensor misses and read errors.
 
@@ -332,8 +342,10 @@ While telemetry is enabled and the receiver is running, the selected links recei
 | `fix_valid,fix_type,satellites` | Valid-fix flag, receiver fix type, and satellites used. |
 | `utc` | UTC time if the receiver validates both date and time. |
 | `lat_deg,lon_deg,msl_m` | Latitude, longitude, and mean-sea-level altitude. |
-| `speed_mps,hacc_m,vacc_m` | Scalar horizontal ground speed and horizontal and vertical position accuracy. |
+| `speed_mps` | Receiver's horizontal ground speed in m/s. |
+| `vel_mag_mps,vel_n_mps,vel_e_mps,vel_d_mps` | 3D speed computed as `sqrt(velN² + velE² + velD²)`, then the signed North, East, and Down velocities. All four are in m/s. |
+| `hacc_m,vacc_m,sacc_mps` | Receiver estimates for horizontal and vertical position accuracy in m and speed accuracy in m/s. |
 
-Position, ground speed, and accuracy fields are empty until a valid fix is available. The `i` command reports dropped GNSS records separately from IMU rows.
+Position, speed, velocity, and accuracy fields are empty until a valid fix is available. The `i` command reports dropped GNSS records separately from IMU rows.
 
 For separate sensor and Fusion tests, see the [Activity v2 overview](../README.md).

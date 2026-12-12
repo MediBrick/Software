@@ -17,7 +17,11 @@
 #include <logger.h>
 #include <driver/gpio.h>
 #include <driver/rtc_io.h>
+#include <esp_heap_caps.h>
 #include <esp_sleep.h>
+#include <esp_timer.h>
+#include <freertos/idf_additions.h>
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -36,6 +40,14 @@ struct BarometerReadout {
   double absoluteMbar;
   double pressureMbar;
   double altitudeM;
+};
+
+struct GnssVelocity {
+  double north;
+  double east;
+  double down;
+
+  double magnitude() const { return std::sqrt(north * north + east * east + down * down); }
 };
 
 // User settings
@@ -473,7 +485,7 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "|========================================|========================================|",
     "| ENGINEERING: BMI323 IMU                | ENGINEERING: BMM350 MAGNETOMETER       |",
     "|----------------------------------------|----------------------------------------|",
-    "| I: show accel XYZ and gyro XYZ         | M: show magnetic XYZ in uT             |",
+    "| I: show accel and gyro XYZ + norm      | M: show magnetic XYZ + norm in uT      |",
     "| R / Ir<Hz>: 25/50/100/200/400 Hz       | Mr<Hz>,<avg>: rate and averaging       |",
     "| Ia<g>,<avg>,<mode>,<bw>: accel         | 1.5625 to 400 Hz in powers of two      |",
     "| Ig<dps>,<avg>,<mode>,<bw>: gyro        | avg: 1, 2, 4, 8                        |",
@@ -526,7 +538,8 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
 // Include the title, its two borders, and CRLF on each line.
 constexpr size_t kUsbReplyBytes = (sizeof(kHelpRows) / sizeof(kHelpRows[0]) + 3) * (sizeof(kHelpBorder) + 1);
 constexpr size_t kUsbQueueBytes = 8192;
-constexpr size_t kUsbRowBytes = 384;
+constexpr size_t kUsbRowBytes = 512;
+constexpr size_t kGnssRowBytes = 256;
 static_assert(kUsbReplyBytes + kUsbRowBytes <= kUsbQueueBytes, "USB queue must fit help and a telemetry row.");
 constexpr size_t kUsbWriteBytesPerPass = 256;
 using OutputQueue = RingBuffer<char, kUsbQueueBytes>;
@@ -550,15 +563,17 @@ uint32_t usbRowsDropped = 0;
 uint32_t usbGnssDropped = 0;
 
 constexpr char kUsbCsvHeader[] =
-    "# time_us,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,mag_time_us,mx_ut,my_ut,mz_ut,"
-    "mag_present,roll_deg,pitch_deg,yaw_deg,moving,startup,mag_used,an_mps2,ae_mps2,ad_mps2";
+    "# time_us,a_mag_g,ax_g,ay_g,az_g,g_mag_dps,gx_dps,gy_dps,gz_dps,mag_time_us,m_mag_ut,mx_ut,my_ut,mz_ut,"
+    "mag_present,roll_deg,pitch_deg,yaw_deg,moving,startup,mag_used,a_ned_mag_mps2,an_mps2,ae_mps2,ad_mps2";
 constexpr char kFusionCsvHeader[] =
-    "# time_us,roll_deg,pitch_deg,yaw_deg,moving,startup,mag_used,an_mps2,ae_mps2,ad_mps2,gn_dps,ge_dps,gd_dps";
+    "# time_us,roll_deg,pitch_deg,yaw_deg,moving,startup,mag_used,a_ned_mag_mps2,an_mps2,ae_mps2,ad_mps2,"
+    "g_ned_mag_dps,gn_dps,ge_dps,gd_dps";
 constexpr char kBarometerCsvFields[] =
     ",baro_time_us,baro_present,pressure_abs_mbar,pressure_mbar,altitude_m,baro_temp_c,baro_zeroed";
 constexpr char kMotionCsvFields[] = ",vn_mps,ve_mps,vd_mps,pn_m,pe_m,pd_m";
 constexpr char kUsbGnssHeader[] =
-    "# GNSS_FIELDS,rx_us,fix_valid,fix_type,satellites,utc,lat_deg,lon_deg,msl_m,speed_mps,hacc_m,vacc_m";
+    "# GNSS_FIELDS,rx_us,fix_valid,fix_type,satellites,utc,lat_deg,lon_deg,msl_m,speed_mps,"
+    "vel_mag_mps,vel_n_mps,vel_e_mps,vel_d_mps,hacc_m,vacc_m,sacc_mps";
 
 bool usbDataEnabled() {
   return !calibrationCapture.exporting() && dataReporting && (settings.links.dataLinks & kDataUsb);
@@ -630,7 +645,7 @@ void queueSensorOutput(const UUtzinger_Fusion::MagneticSample *magnetic, bool mo
   const auto &sample = acquisition.lastImuSample();
   const auto angles = fusion.eulerDegrees().angle;
   const auto &motion = fusion.motion().state();
-  const auto &linear = motion.earthAccelerationMps2.axis;
+  const auto &linear = motion.earthAccelerationMps2;
   const bool magUsed = fusion.hasFreshMagnetometer() && !fusion.diagnostics().magnetometerIgnored;
   const bool compact = modeUsesFusionOutput(settings.mode);
   char row[kUsbRowBytes];
@@ -645,17 +660,18 @@ void queueSensorOutput(const UUtzinger_Fusion::MagneticSample *magnetic, bool mo
     const auto &accel = sample.accelG.axis;
     const auto &gyro = sample.gyroDps.axis;
     const FusionVector field = magnetic ? magnetic->field : FUSION_VECTOR_ZERO;
-    append(",%.5f,%.5f,%.5f,%.3f,%.3f,%.3f,%lu,%.3f,%.3f,%.3f,%u",
-           accel.x, accel.y, accel.z, gyro.x, gyro.y, gyro.z,
+    append(",%.5f,%.5f,%.5f,%.5f,%.3f,%.3f,%.3f,%.3f,%lu,%.3f,%.3f,%.3f,%.3f,%u",
+           FusionVectorNorm(sample.accelG), accel.x, accel.y, accel.z,
+           FusionVectorNorm(sample.gyroDps), gyro.x, gyro.y, gyro.z,
            magnetic ? static_cast<unsigned long>(magnetic->timestampUs) : 0UL,
-           field.axis.x, field.axis.y, field.axis.z, static_cast<unsigned>(magnetic != nullptr));
+           FusionVectorNorm(field), field.axis.x, field.axis.y, field.axis.z, static_cast<unsigned>(magnetic != nullptr));
   }
   append(",%.3f,%.3f,%.3f,%u,%u,%u", angles.roll, angles.pitch, angles.yaw,
          static_cast<unsigned>(moving), static_cast<unsigned>(fusion.flags().startup), static_cast<unsigned>(magUsed));
-  append(",%.5f,%.5f,%.5f", linear.x, linear.y, linear.z);
+  append(",%.5f,%.5f,%.5f,%.5f", FusionVectorNorm(linear), linear.axis.x, linear.axis.y, linear.axis.z);
   if (compact) {
-    const auto gyro = gyroInNed(sample.gyroDps).axis;
-    append(",%.3f,%.3f,%.3f", gyro.x, gyro.y, gyro.z);
+    const auto gyro = gyroInNed(sample.gyroDps);
+    append(",%.3f,%.3f,%.3f,%.3f", FusionVectorNorm(gyro), gyro.axis.x, gyro.axis.y, gyro.axis.z);
   }
   if (!compact || modeHasBarometer(settings.mode)) {
     const auto *baro = acquisition.recentBarometer();
@@ -682,20 +698,32 @@ void formatGnssUtc(const UBX_NAV_PVT_data_t &pvt, char *utc, size_t size) {
   }
 }
 
-// Keep position fields empty until a valid fix and UTC empty until validated.
+GnssVelocity gnssVelocityMps(const UBX_NAV_PVT_data_t &pvt) {
+  return {pvt.velN / 1000.0, pvt.velE / 1000.0, pvt.velD / 1000.0};
+}
+
+// Keep navigation fields empty until a valid fix and UTC empty until validated.
 int formatGnssRecord(const GnssReceiver::Status &status, char *row, size_t size) {
   const auto &pvt = status.pvt;
   const bool fix = GnssReceiver::validPosition(pvt);
   char utc[32];
   formatGnssUtc(pvt, utc, sizeof(utc));
-  char position[112] = ",,,,,";
+  const int prefix = snprintf(row, size, "# GNSS,%lu,%u,%u,%u,%s", static_cast<unsigned long>(status.receivedUs),
+                              static_cast<unsigned>(fix), static_cast<unsigned>(pvt.fixType),
+                              static_cast<unsigned>(pvt.numSV), utc);
+  if (prefix < 0 || static_cast<size_t>(prefix) >= size) return prefix;
+  const size_t remaining = size - prefix;
+  int count;
   if (fix) {
-    snprintf(position, sizeof(position), "%.7f,%.7f,%.3f,%.3f,%.3f,%.3f", pvt.lat / 1e7,
-             pvt.lon / 1e7, pvt.hMSL / 1000.0, pvt.gSpeed / 1000.0, pvt.hAcc / 1000.0, pvt.vAcc / 1000.0);
+    const auto velocity = gnssVelocityMps(pvt);
+    count = snprintf(row + prefix, remaining, ",%.7f,%.7f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+                     pvt.lat / 1e7, pvt.lon / 1e7, pvt.hMSL / 1000.0, pvt.gSpeed / 1000.0,
+                     velocity.magnitude(), velocity.north, velocity.east, velocity.down,
+                     pvt.hAcc / 1000.0, pvt.vAcc / 1000.0, pvt.sAcc / 1000.0);
+  } else {
+    count = snprintf(row + prefix, remaining, ",,,,,,,,,,,\n");
   }
-  return snprintf(row, size, "# GNSS,%lu,%u,%u,%u,%s,%s\n",
-                  static_cast<unsigned long>(status.receivedUs), static_cast<unsigned>(fix),
-                  static_cast<unsigned>(pvt.fixType), static_cast<unsigned>(pvt.numSV), utc, position);
+  return count < 0 ? count : prefix + count;
 }
 
 // GNSS records are independent of IMU rows.
@@ -710,7 +738,7 @@ void serviceGnssOutput() {
   if (!status.havePvt || status.sequence == lastSequence ||
       millis() - status.receivedMs >= GnssReceiver::kPvtTimeoutMs) return;
   lastSequence = status.sequence;
-  char row[192];
+  char row[kGnssRowBytes];
   const int length = formatGnssRecord(status, row, sizeof(row));
   queueTelemetry(row, sizeof(row), length, usbGnssDropped, bleGnssDropped);
 }
@@ -1514,7 +1542,7 @@ void handleGnssCommand(const char *command, Print &output) {
       output.println("# No fresh GNSS record. Send Gs for status.");
       return;
     }
-    char row[192];
+    char row[kGnssRowBytes];
     const int length = formatGnssRecord(status, row, sizeof(row));
     if (length > 0 && static_cast<size_t>(length) < sizeof(row)) output.print(row);
   } else if (strcmp(command, "Gs") == 0) {
@@ -1682,11 +1710,117 @@ bool useShortPanelTimeout() {
   return panelTimeoutOverrideMs == 1;
 }
 
+constexpr int64_t kResourceSampleUs = 500000;
+constexpr int64_t kResourceHistoryUs = 10000000;
+constexpr size_t kResourceSampleCount = kResourceHistoryUs / kResourceSampleUs;
+constexpr uint32_t kResourceHeapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+
+#if !CONFIG_FREERTOS_SMP && configGENERATE_RUN_TIME_STATS && INCLUDE_xTaskGetIdleTaskHandle && CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER
+#define ACTIVITY_CPU_RUNTIME_STATS 1
+#endif
+
+struct ResourceSample {
+  int64_t endUs;
+  int64_t intervalUs;
+  uint32_t loopPasses;
+  size_t freeHeap;
+  size_t largestBlock;
+#ifdef ACTIVITY_CPU_RUNTIME_STATS
+  float cpuBusy[configNUMBER_OF_CORES];
+#endif
+};
+
+ResourceSample resourceHistory[kResourceSampleCount]{};
+size_t nextResourceSample = 0;
+int64_t resourceIntervalStartUs = 0;
+uint32_t resourceLoopPasses = 0;
+
+void sampleSystemResources() {
+  ++resourceLoopPasses;
+  const int64_t nowUs = esp_timer_get_time();
+  const int64_t elapsedUs = nowUs - resourceIntervalStartUs;
+  if (resourceIntervalStartUs && elapsedUs < kResourceSampleUs) return;
+
+  ResourceSample sample{};
+#ifdef ACTIVITY_CPU_RUNTIME_STATS
+  static configRUN_TIME_COUNTER_TYPE previousIdleUs[configNUMBER_OF_CORES]{};
+  for (BaseType_t core = 0; core < configNUMBER_OF_CORES; ++core) {
+    const auto idleUs = ulTaskGetIdleRunTimeCounterForCore(core);
+    const auto idleDeltaUs = idleUs - previousIdleUs[core];
+    previousIdleUs[core] = idleUs;
+    // Counters are updated on context switches and can straddle sample boundaries.
+    sample.cpuBusy[core] = 100.0f * (1.0f - std::min(1.0f, static_cast<float>(idleDeltaUs) / elapsedUs));
+  }
+#endif
+  if (resourceIntervalStartUs && elapsedUs <= kResourceHistoryUs) {
+    sample.endUs = nowUs;
+    sample.intervalUs = elapsedUs;
+    sample.loopPasses = resourceLoopPasses;
+    sample.freeHeap = heap_caps_get_free_size(kResourceHeapCaps);
+    sample.largestBlock = heap_caps_get_largest_free_block(kResourceHeapCaps);
+    resourceHistory[nextResourceSample] = sample;
+    nextResourceSample = (nextResourceSample + 1) % kResourceSampleCount;
+  }
+  resourceIntervalStartUs = nowUs;
+  resourceLoopPasses = 0;
+}
+
+void printResourceInfo(Print &output) {
+  output.printf("# Internal heap minimum since boot %zu bytes, largest free block now %zu bytes\n",
+                heap_caps_get_minimum_free_size(kResourceHeapCaps), heap_caps_get_largest_free_block(kResourceHeapCaps));
+  const int64_t windowStartUs = esp_timer_get_time() - kResourceHistoryUs;
+  const auto &latest = resourceHistory[(nextResourceSample + kResourceSampleCount - 1) % kResourceSampleCount];
+  if (!latest.endUs || latest.endUs <= windowStartUs) {
+    output.println("# Resource history waiting for a sample");
+    return;
+  }
+
+  size_t count = 0;
+  auto minimum = latest;
+  auto maximum = latest;
+  float minLoopHz = static_cast<float>(latest.loopPasses) * 1000000 / latest.intervalUs;
+  float maxLoopHz = minLoopHz;
+  int64_t totalUs = 0;
+  uint64_t totalPasses = 0;
+  for (const auto &sample : resourceHistory) {
+    if (!sample.endUs || sample.endUs <= windowStartUs) continue;
+    ++count;
+    minimum.freeHeap = std::min(minimum.freeHeap, sample.freeHeap);
+    maximum.freeHeap = std::max(maximum.freeHeap, sample.freeHeap);
+    minimum.largestBlock = std::min(minimum.largestBlock, sample.largestBlock);
+    maximum.largestBlock = std::max(maximum.largestBlock, sample.largestBlock);
+    const float loopHz = static_cast<float>(sample.loopPasses) * 1000000 / sample.intervalUs;
+    minLoopHz = std::min(minLoopHz, loopHz);
+    maxLoopHz = std::max(maxLoopHz, loopHz);
+    totalUs += sample.intervalUs;
+    totalPasses += sample.loopPasses;
+#ifdef ACTIVITY_CPU_RUNTIME_STATS
+    for (BaseType_t core = 0; core < configNUMBER_OF_CORES; ++core) {
+      minimum.cpuBusy[core] = std::min(minimum.cpuBusy[core], sample.cpuBusy[core]);
+      maximum.cpuBusy[core] = std::max(maximum.cpuBusy[core], sample.cpuBusy[core]);
+    }
+#endif
+  }
+  output.printf("# Resource history last 10 s (%zu samples), free heap %zu..%zu bytes, largest block %zu..%zu bytes\n",
+                count, minimum.freeHeap, maximum.freeHeap, minimum.largestBlock, maximum.largestBlock);
+  output.printf("# Main loop %.0f passes/s average (%.0f..%.0f)\n",
+                static_cast<double>(totalPasses) * 1000000 / totalUs, minLoopHz, maxLoopHz);
+#ifdef ACTIVITY_CPU_RUNTIME_STATS
+  for (BaseType_t core = 0; core < configNUMBER_OF_CORES; ++core) {
+    output.printf("# CPU core %d busy %.1f%% latest (%.1f..%.1f%%)\n", static_cast<int>(core),
+                  latest.cpuBusy[core], minimum.cpuBusy[core], maximum.cpuBusy[core]);
+  }
+#else
+  output.println("# CPU load unavailable with this FreeRTOS build");
+#endif
+}
+
 // Report the retained boot result and the live state of each subsystem.
 void printSystemInfo(Print &output) {
   output.printf("# MediBrick Activity v2 firmware %s\n", kFirmwareVersion);
-  output.printf("# Host %s, uptime %lu s, free heap %lu bytes\n",
-                ESP.getChipModel(), millis() / 1000UL, static_cast<unsigned long>(ESP.getFreeHeap()));
+  output.printf("# Host %s, uptime %lu s, free heap %zu bytes\n",
+                ESP.getChipModel(), millis() / 1000UL, heap_caps_get_free_size(kResourceHeapCaps));
+  printResourceInfo(output);
   output.printf("# I2C SDA D%u, SCL D%u, %lu Hz selected%s\n",
                 static_cast<unsigned>(Board::I2c::kSda),
                 static_cast<unsigned>(Board::I2c::kScl),
@@ -1893,8 +2027,10 @@ void printImuSample(Print &output) {
   const auto &sample = acquisition.lastImuSample();
   const auto &accel = sample.accelG.axis;
   const auto &gyro = sample.gyroDps.axis;
-  output.printf("# BMI323 body XYZ accel %.5f, %.5f, %.5f g | gyro %.3f, %.3f, %.3f deg/s\n",
-                accel.x, accel.y, accel.z, gyro.x, gyro.y, gyro.z);
+  output.printf("# BMI323 body accel |a| %.5f g | XYZ %.5f, %.5f, %.5f g\n",
+                FusionVectorNorm(sample.accelG), accel.x, accel.y, accel.z);
+  output.printf("# BMI323 body gyro |w| %.3f deg/s | XYZ %.3f, %.3f, %.3f deg/s\n",
+                FusionVectorNorm(sample.gyroDps), gyro.x, gyro.y, gyro.z);
 }
 
 void printMagneticSample(Print &output) {
@@ -1904,7 +2040,8 @@ void printMagneticSample(Print &output) {
     return;
   }
   const auto &field = magnetic->field.axis;
-  output.printf("# BMM350 body XYZ %.3f, %.3f, %.3f uT\n", field.x, field.y, field.z);
+  output.printf("# BMM350 body |B| %.3f uT | XYZ %.3f, %.3f, %.3f uT\n",
+                FusionVectorNorm(magnetic->field), field.x, field.y, field.z);
 }
 
 void printEulerSample(Print &output) {
@@ -1915,8 +2052,9 @@ void printEulerSample(Print &output) {
   const auto angles = fusion.eulerDegrees().angle;
   output.printf("# Fusion Euler roll %.2f, pitch %.2f, yaw %.2f deg%s\n",
                 angles.roll, angles.pitch, angles.yaw, fusion.flags().startup ? " (converging)" : "");
-  const auto &accel = fusion.motion().state().earthAccelerationMps2.axis;
-  output.printf("# Fusion residual acceleration NED (m/s^2) N %.5f, E %.5f, D %.5f\n", accel.x, accel.y, accel.z);
+  const auto &accel = fusion.motion().state().earthAccelerationMps2;
+  output.printf("# Fusion residual acceleration |a| %.5f m/s^2 | NED %.5f, %.5f, %.5f m/s^2\n",
+                FusionVectorNorm(accel), accel.axis.x, accel.axis.y, accel.axis.z);
 }
 
 void handleMotionCommand(const char *command, Print &output) {
@@ -1928,13 +2066,15 @@ void handleMotionCommand(const char *command, Print &output) {
     }
     const auto &motion = fusion.motion().state();
     const auto angles = fusion.eulerDegrees().angle;
-    const auto gyro = gyroInNed(acquisition.lastImuSample().gyroDps).axis;
-    const auto &accel = motion.earthAccelerationMps2.axis;
+    const auto gyro = gyroInNed(acquisition.lastImuSample().gyroDps);
+    const auto &accel = motion.earthAccelerationMps2;
     const auto &velocity = motion.velocityMps.axis;
     const auto &position = motion.positionM.axis;
     output.printf("# Motion pose roll %.2f, pitch %.2f, yaw %.2f deg\n", angles.roll, angles.pitch, angles.yaw);
-    output.printf("# Motion NED acceleration %.4f, %.4f, %.4f m/s^2\n", accel.x, accel.y, accel.z);
-    output.printf("# Motion NED angular rate %.4f, %.4f, %.4f deg/s\n", gyro.x, gyro.y, gyro.z);
+    output.printf("# Motion acceleration |a| %.4f m/s^2 | NED %.4f, %.4f, %.4f m/s^2\n",
+                  FusionVectorNorm(accel), accel.axis.x, accel.axis.y, accel.axis.z);
+    output.printf("# Motion angular rate |w| %.4f deg/s | NED %.4f, %.4f, %.4f deg/s\n",
+                  FusionVectorNorm(gyro), gyro.axis.x, gyro.axis.y, gyro.axis.z);
     output.printf("# Motion NED velocity %.4f, %.4f, %.4f m/s\n", velocity.x, velocity.y, velocity.z);
     output.printf("# Motion NED position %.4f, %.4f, %.4f m\n", position.x, position.y, position.z);
     output.printf("# Motion state %s%s\n", fusionMoving ? "moving" : "not moving",
@@ -2399,7 +2539,8 @@ bool buttonPressed = false;
 bool ignoreButtonRelease = false;
 uint32_t buttonChangedMs = 0;
 uint32_t buttonPressedMs = 0;
-enum class PanelPage : uint8_t { Overview, Pressure, Fusion, Gnss, Battery, Count };
+enum class PanelPage : uint8_t { Overview, Pressure, Fusion, Gnss, Battery, Acceleration, Gyroscope, Magnetometer,
+                                 GnssVelocity, Count };
 PanelPage panelPage = PanelPage::Overview;
 bool panelSleepPrompt = false;
 uint32_t panelRefreshMs = 0;
@@ -2467,23 +2608,63 @@ void renderFusionPage(ActivityPanelText &text, uint32_t now) {
   }
 }
 
-void renderGnssPage(ActivityPanelText &text, uint32_t now) {
+void renderGnssPage(ActivityPanelText &text, uint32_t now, bool showVelocity) {
   auto &lines = text.lines;
   const auto status = gnss.status();
   const char *state = panelGnssState(status, now);
   if (strcmp(state, "FIX") == 0) {
+    if (showVelocity) {
+      const auto velocity = gnssVelocityMps(status.pvt);
+      char speed[16];
+      char accuracy[16];
+      snprintf(speed, sizeof(speed), "%.3g", velocity.magnitude());
+      snprintf(accuracy, sizeof(accuracy), "%.3g", status.pvt.sAcc / 1000.0);
+      snprintf(lines[0], sizeof(lines[0]), "V%.8s sA%.8s", speed, accuracy);
+      snprintf(lines[1], sizeof(lines[1]), "N %+.6g m/s", velocity.north);
+      snprintf(lines[2], sizeof(lines[2]), "E %+.6g m/s", velocity.east);
+      snprintf(lines[3], sizeof(lines[3]), "D %+.6g m/s", velocity.down);
+      return;
+    }
     snprintf(lines[0], sizeof(lines[0]), "GNSS LOCKED  SV %u", static_cast<unsigned>(status.pvt.numSV));
     snprintf(lines[1], sizeof(lines[1]), "Lat %+.6f", status.pvt.lat / 1e7);
     snprintf(lines[2], sizeof(lines[2]), "Lon %+.6f", status.pvt.lon / 1e7);
     snprintf(lines[3], sizeof(lines[3]), "MSL alt %.1f m", status.pvt.hMSL / 1000.0);
     return;
   }
-  snprintf(lines[0], sizeof(lines[0]), "GNSS UNLOCKED");
+  snprintf(lines[0], sizeof(lines[0]), "%s", showVelocity ? "GNSS velocity" : "GNSS UNLOCKED");
   if (strcmp(state, "NO FIX") == 0) {
     snprintf(lines[1], sizeof(lines[1]), "Satellites used %u", static_cast<unsigned>(status.pvt.numSV));
   } else {
     snprintf(lines[1], sizeof(lines[1]), "%s", !gnss.requestedOn() ? "Receiver off (G1)" :
              strcmp(state, "ERR") == 0 ? "No fresh GNSS data" : "Waiting for receiver");
+  }
+}
+
+void renderBodyVector(ActivityPanelText &text, const char *label, const char *unit, FusionVector vector) {
+  auto &lines = text.lines;
+  snprintf(lines[0], sizeof(lines[0]), "%s %.4g %s", label, FusionVectorNorm(vector), unit);
+  for (size_t axis = 0; axis < 3; ++axis) {
+    snprintf(lines[axis + 1], sizeof(lines[axis + 1]), "%c %+.5g", "XYZ"[axis], vector.array[axis]);
+  }
+}
+
+void renderImuVectorPage(ActivityPanelText &text, bool gyro) {
+  if (haveRecentImuSample() && !imuHealth.fault) {
+    const auto &sample = acquisition.lastImuSample();
+    renderBodyVector(text, gyro ? "|Gyr|" : "|Accel|", gyro ? "deg/s" : "g", gyro ? sample.gyroDps : sample.accelG);
+  } else {
+    snprintf(text.lines[0], sizeof(text.lines[0]), "%s", gyro ? "Gyroscope" : "Accelerometer");
+    snprintf(text.lines[1], sizeof(text.lines[1]), "%s", "No fresh BMI323 data");
+  }
+}
+
+void renderMagneticPage(ActivityPanelText &text, uint32_t nowUs) {
+  const auto *magnetic = acquisition.magneticAt(nowUs);
+  if (magnetic && !magHealth.fault) {
+    renderBodyVector(text, "|Mag|", "uT", magnetic->field);
+  } else {
+    snprintf(text.lines[0], sizeof(text.lines[0]), "Magnetometer");
+    snprintf(text.lines[1], sizeof(text.lines[1]), "No fresh BMM350 data");
   }
 }
 
@@ -2530,10 +2711,14 @@ void refreshPanelText(uint32_t now, bool sleepPrompt) {
     renderPressurePage(text);
   } else if (panelPage == PanelPage::Fusion) {
     renderFusionPage(text, now);
-  } else if (panelPage == PanelPage::Gnss) {
-    renderGnssPage(text, now);
+  } else if (panelPage == PanelPage::Gnss || panelPage == PanelPage::GnssVelocity) {
+    renderGnssPage(text, now, panelPage == PanelPage::GnssVelocity);
   } else if (panelPage == PanelPage::Battery) {
     renderBatteryPage(text);
+  } else if (panelPage == PanelPage::Acceleration || panelPage == PanelPage::Gyroscope) {
+    renderImuVectorPage(text, panelPage == PanelPage::Gyroscope);
+  } else if (panelPage == PanelPage::Magnetometer) {
+    renderMagneticPage(text, nowUs);
   } else {
     const bool ahrsExpected = measurementRunning && modeHasAhrs(settings.mode);
     const bool barometerExpected = measurementRunning && modeHasBarometer(settings.mode);
@@ -2838,6 +3023,7 @@ void loop() {
   checkBleProgress();
   serviceBleChange();
   serviceSleepShutdown();
+  sampleSystemResources();
   if (rebootPending && !bleOn && !bleChangePending && millis() - rebootRequestedMs >= 250 && gnss.powerIsOff()) {
     ESP.restart();
   }
