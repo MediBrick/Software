@@ -10,18 +10,18 @@ Sketch: [Temperature_Firmware.ino](Temperature_Firmware.ino)
 
 ### Supported boards
 
-The board is selected automatically from the board you compile for.
+The sketch selects the configuration for the board you compile for.
 
-| | ESP32 (SparkFun Thing Plus C, WROOM) | ESP32-S3 (Adafruit Feather ESP32-S3) |
-|---|---|---|
-| Thermistors | 3 | 2, 3 only with I2C turned off |
-| ADC channels | 6 | 4, 6 only with I2C turned off |
-| Default ADC channels | 6 | 4 |
-| Total ADC sampling rate (all channels together) | 20 kHz to 2 MHz | 611 Hz to 83.3 kHz |
-| Bytes per conversion result in a DMA frame | 2 | 4 |
-| Largest DMA frame | 4092 bytes = 2046 samples | 4092 bytes = 1023 samples |
-| Bits per conversion | 12 | 12 |
-| USB | USB-UART bridge, the baud rate is the real line rate | native USB, the baud rate is ignored |
+| | ESP32 (SparkFun Thing Plus C, WROOM) | ESP32-S3 (Adafruit Feather ESP32-S3) | ESP32-C5 (SparkFun Thing Plus) |
+|---|---|---|---|
+| Thermistors | 3 | 2, 3 only with I2C turned off | 3 with I2C on or off |
+| ADC channels | 6 | 4, 6 only with I2C turned off | 6 on ADC1 |
+| Default ADC channels | 6 | 4 | 6 |
+| Total ADC sampling rate (all channels together) | 20 kHz to 2 MHz | 611 Hz to 83.3 kHz | 611 Hz to 83.3 kHz |
+| Bytes per conversion result in a DMA frame | 2 | 4 | 4 |
+| Largest DMA frame | 4092 bytes = 2046 samples | 4092 bytes = 1023 samples | 4092 bytes = 1023 samples |
+| Bits per conversion | 12 | 12 | 12 |
+| USB | USB-UART bridge, the baud rate is the real line rate | native USB, the baud rate is ignored | native USB Serial/JTAG, the baud rate is ignored |
 
 On the ESP32-S3 the third thermistor uses GPIO4, which is the I2C clock line (SCL) of the STEMMA QT connector. It can only be used when I2C is turned off (`w0`).
 
@@ -33,16 +33,19 @@ The Adafruit Feather ESP32-S3 has only 5 free ADC1 pins, two of the ADC1 pins (G
 
 Pad of the J1 header on the thermistor board and the ADC channel it is connected to:
 
-| Pad | Function | Thing Plus C | Feather ESP32-S3 |
-|---|---|---|---|
-| A5 | thermistor 1, A | A5, ADC1-CH7 | D9, ADC1-CH8 |
-| A4 | thermistor 1, B | A4, ADC1-CH0 | D10, ADC1-CH9 |
-| A3 | thermistor 2, A | A3, ADC1-CH3 | D11, ADC1-CH4 |
-| A2 | thermistor 2, B | A2, ADC1-CH6 | D12, ADC1-CH5 |
-| A1 | thermistor 3, A | GPIO6/32, ADC1-CH4 | not exposed |
-| A0 | thermistor 3, B | GPIO10/33, ADC1-CH5 | not exposed |
+| Pad | Function | Thing Plus C | Feather ESP32-S3 | Thing Plus ESP32-C5 |
+|---|---|---|---|---|
+| A5 | thermistor 1, A | A5, ADC1-CH7 | D9, ADC1-CH8 | A5, GPIO6, ADC1-CH5 |
+| A4 | thermistor 1, B | A4, ADC1-CH0 | D10, ADC1-CH9 | A4, GPIO5, ADC1-CH4 |
+| A3 | thermistor 2, A | A3, ADC1-CH3 | D5, ADC1-CH4 | A3, GPIO4, ADC1-CH3 |
+| A2 | thermistor 2, B | A2, ADC1-CH6 | D6, ADC1-CH5 | A2, GPIO3, ADC1-CH2 |
+| A1 | thermistor 3, A | GPIO6/32, ADC1-CH4 | not exposed | A1, GPIO2, ADC1-CH1 |
+| A0 | thermistor 3, B | GPIO10/33, ADC1-CH5 | not exposed | A0, GPIO1, ADC1-CH0 |
 
 On the Feather the third thermistor has to be wired by hand to A5 (GPIO8, ADC1-CH7) and the I2C clock pin SCL (GPIO4, ADC1-CH3), see above.
+D11 and D12 are analog-capable on ADC2. The firmware samples the thermistor bridges on ADC1. [Adafruit Feather ESP32-S3 pinout](https://learn.adafruit.com/adafruit-esp32-s3-feather/pinouts)
+
+On the Thing Plus ESP32-C5, Qwiic uses GPIO23 (SDA) and GPIO24 (SCL), leaving all six ADC inputs available. [SparkFun schematic](https://cdn.sparkfun.com/assets/1/9/7/4/2/SparkFun_Thing_Plus_ESP32_C5.pdf), [Espressif ADC pin assignments](https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32c5/schematic-checklist.html#adc), [ESP-IDF ADC limits](https://github.com/espressif/esp-idf/blob/v5.5/components/soc/esp32c5/include/soc/soc_caps.h).
 
 
 ### Output
@@ -58,12 +61,12 @@ Commands are accepted on both links, the answer goes back to the link the comman
 
 ### Battery, display and button
 
-With I2C on (`w1`) the firmware looks for a MAX17048 battery gauge and a 128x32 SSD1306 OLED (address 0x3C) on the STEMMA QT / QWIIC connector. Both are optional. With I2C off (`w0`) they are switched off because the I2C pins are ADC inputs.
+With I2C on (`w1`) the firmware looks for a MAX17048 battery gauge and a 128x32 SSD1306 OLED (address 0x3C) on the STEMMA QT / QWIIC connector. Both are optional. With I2C off (`w0`) the firmware stops polling the gauge and updating the display. On the ESP32-S3 this also frees SCL for the third thermistor.
 
 * Screen 1 (default): battery level, charge rate in %/hr and a charge/discharge indicator.
 * Screen 2: run state, unit and the latest value of every thermistor. While measuring it refreshes twice per second, a refresh takes about 12 ms of I2C time.
 * The button connects to GND. Short press switches the screen, a long press (2 s, acted on at release) puts the board into deep sleep, pressing it again wakes the board (it reboots).
-  Button pin: GPIO27 on the SparkFun Thing Plus C (A10), GPIO14 on the Adafruit Feather ESP32-S3 (A4). Both are RTC pins that can wake from deep sleep.
+  Use GPIO27 (A10) on the SparkFun Thing Plus C, GPIO12 (D12) on the Adafruit Feather ESP32-S3, or GPIO0 on the SparkFun ESP32-C5 Thing Plus. On the C5, leave the `ALRT` solder jumper open and wire the button from GPIO0 to GND. [SparkFun schematic](https://cdn.sparkfun.com/assets/1/9/7/4/2/SparkFun_Thing_Plus_ESP32_C5.pdf) · [ESP32-C5 sleep modes](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c5/api-reference/system/sleep_modes.html)
 * `s` shows the battery level and charge rate.
 
 ### Limitations
@@ -72,27 +75,27 @@ The ADC runs continuously and every output sample is the average of `bin size` A
 
 * **ADC rate.** `channels x output rate x bin size` is the total ADC sampling rate. It must be within the range of the chip (table above).
   A high output rate therefore needs a small bin size, a low output rate a large one. Averaging more samples reduces noise.
-* **Frame size.** `channels x bin size` must fit in one DMA frame. This limits the bin size to 1023 / channels on the ESP32-S3 and 2046 / channels on the ESP32.
+* **Frame size.** `channels x bin size` must fit in one DMA frame. This limits the bin size to 1023 / channels on the ESP32-S3 and ESP32-C5 and 2046 / channels on the ESP32.
 * **Data link.** The output rate is also limited by how many bytes per second the link can carry. This depends on the line length, which is about 8 characters per thermistor plus 2.
   Conservative defaults are used for the sustainable rate of each link and can be changed (`Lu`, `Lr`):
 
-  | Link | ESP32-S3 | ESP32 |
-  |---|---|---|
-  | USB | 200 kBytes/s | 40 kBytes/s (80% of the UART baud rate) |
-  | BLE | 30 kBytes/s | 25 kBytes/s |
+  | Link | ESP32-S3 | ESP32 | ESP32-C5 |
+  |---|---|---|---|
+  | USB | 200 kBytes/s | 40 kBytes/s (80% of the UART baud rate) | 40 kBytes/s |
+  | BLE | 30 kBytes/s | 25 kBytes/s | 25 kBytes/s |
 
-  These are about a quarter of what was measured on an ESP32-S3 streaming test program (USB 870 kBytes/s, BLE 129 kBytes/s). The ESP32 BLE value is an estimate, it was not measured.
+  The ESP32-S3 limits are about a quarter of what was measured on a streaming test program (USB 870 kBytes/s, BLE 129 kBytes/s). The ESP32 BLE and ESP32-C5 limits are estimates.
   The limit of every enabled data output applies (`z`). If both USB and BLE are on, the lower of the two is used.
   If a link can not keep up (no client, slow connection) its buffer fills and complete lines are dropped. Dropped lines are counted per link and shown by `i`.
 * **ADC accuracy.** The ESP32 ADC is not very linear. Calibration values stored in the chip are applied, and averaging reduces noise.
 * Changing channels, output rate, bin size or attenuation restarts the ADC. Samples in progress are discarded.
 
-With the factory settings the largest output rate is about 11,000 Hz on the ESP32-S3 (4 channels) and about 1,500 Hz on the ESP32 (6 channels), the lowest about 1 Hz and 10 Hz.
+With the factory channel and link settings the largest output rate is about 11,000 Hz on the ESP32-S3 (4 channels) and 1,500 Hz on the ESP32 and ESP32-C5 (6 channels). The minima are 1 Hz on the ESP32-S3 and ESP32-C5 and 10 Hz on the ESP32.
 The program computes the exact numbers for your configuration, use `i` to see them.
 
 ## Setting up the instrument
 
-Connect with a serial terminal at 500000 baud (the baud rate is ignored on the ESP32-S3). Commands are lines ending with Enter. Send `?` for the command menu.
+Connect with a serial terminal at 500000 baud. Native USB on the ESP32-S3 and ESP32-C5 ignores the baud rate. Commands are lines ending with Enter. Send `?` for the command menu.
 The sequence below goes from the measurements on the board to the finished configuration. Do it once for each board and store the result (step 7).
 
 Output keeps streaming while you type. Send `<` to stop it while you configure and `>` to start it again (`.` toggles).
@@ -174,12 +177,14 @@ The same coefficients are used for all thermistors, all of them must be the same
 
 The attenuation sets the input range of the ADC. Both sides of the bridge are measured against ground, so the range must cover the voltage at both bridge nodes.
 
-| Command | Range | Accurate range of the ADC |
-|---|---|---|
-| `g0` | 0 to 1.1 V | 100 to 950 mV |
-| `g1` (default) | 0 to 1.5 V | 100 to 1250 mV |
-| `g2` | 0 to 2.2 V | 150 to 1750 mV |
-| `g3` | 0 to 3.9 V | 150 to 2450 mV |
+| Command | Original range | Original accurate range | ESP32-C5 effective range |
+|---|---|---|---|
+| `g0` | 0 to 1.1 V | 100 to 950 mV | 0 to 1000 mV |
+| `g1` (default) | 0 to 1.5 V | 100 to 1250 mV | 0 to 1300 mV |
+| `g2` | 0 to 2.2 V | 150 to 1750 mV | 0 to 1900 mV |
+| `g3` | 0 to 3.9 V | 150 to 2450 mV | 0 to 3300 mV |
+
+The ESP32-C5 uses per-channel calibration. [ESP32-C5 datasheet, ADC calibration results](https://documentation.espressif.com/esp32-c5_datasheet_en.pdf)
 
 The default `g1` is chosen for body temperature measurement with a thermistor of 4.5 kOhm to 7 kOhm, a 3.3 V supply and the 20k / 10k / 20k bridge:
 
@@ -277,7 +282,7 @@ The stored settings are loaded when the board starts. Without `Ps` all changes a
 | Setting | Default |
 |---|---|
 | Output | temperature (`m2`) |
-| ADC channels | 6 (ESP32), 4 (ESP32-S3) |
+| ADC channels | 6 (ESP32 and ESP32-C5), 4 (ESP32-S3) |
 | I2C | on |
 | Output rate | 50 Hz |
 | Bin size | 168 |
@@ -286,13 +291,13 @@ The stored settings are loaded when the board starts. Without `Ps` all changes a
 | Bridge resistors | nominal 20k, 10k, 20k, see `DEFAULT_R` in the sketch |
 | Steinhart-Hart | A = 0.001111285538, B = 0.0002371215953, C = 7.520676806e-8 |
 | Data output | USB only |
-| USB limit | 200000 bytes/s (ESP32-S3), 40000 bytes/s (ESP32) |
-| BLE limit | 30000 bytes/s (ESP32-S3), 25000 bytes/s (ESP32) |
+| USB limit | 200000 bytes/s (ESP32-S3), 40000 bytes/s (ESP32 and ESP32-C5) |
+| BLE limit | 30000 bytes/s (ESP32-S3), 25000 bytes/s (ESP32 and ESP32-C5) |
 | Log level | 1 (info) |
 
 The defaults are in the sketch (`DEFAULT_*`, `SYS`) and are used when nothing is stored.
 
 ## Building
 
-Arduino IDE with the Espressif ESP32 board package. Select your board (SparkFun ESP32 Thing Plus C or Adafruit Feather ESP32-S3).
+In Arduino IDE, select SparkFun ESP32 Thing Plus C, Adafruit Feather ESP32-S3, or SparkFun ESP32-C5 Thing Plus from the Espressif ESP32 board package. For the C5, set **USB CDC On Boot** to **Enabled** to use the USB-C connector for commands and streaming.
 Libraries: AudioTools (arduino-audio-tools), NimBLE-Arduino, UUtzinger_logger, UUtzinger_BLESerial (BLE serial and `Linereader.h`) and UUtzinger_RingBuffer. They can be installed with `install_libraries.sh` / `install_libraries.ps1` in the Software folder.

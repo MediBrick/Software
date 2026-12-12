@@ -67,7 +67,7 @@ MediBrick Firmware is optimized for ESP32 micro controllers.
         - Fusion test
 - Temperature
     - [🔌 Current Firmware with BLESerial, Display & Sleep](/MediBrick_Temperature/Temperature_Firmware/Temperature_Firmware.ino)
-    - [📖 Instructions for Temperature Firmware](/MediBrick_Temperature/Temperature_Firmware/README.md)
+    - [📖 Instructions for Temperature Firmware](/MediBrick_Temperature/Temperature_Firmware/Temperature_Firmware.md)
 - Environment
     - 📋 [Bench tests](/MediBrick_Environment/)
         - CO2 SCD4x test

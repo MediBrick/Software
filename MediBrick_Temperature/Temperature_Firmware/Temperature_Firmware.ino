@@ -5,6 +5,7 @@
  * Supported boards (selected automatically from the board you compile for):
  *   - ESP32 (SparkFun Thing Plus C, WROOM): ADC up to 2 MHz, 3 thermistors
  *   - ESP32-S3 (Adafruit Feather ESP32-S3):  ADC up to 83 kHz, 2 thermistors, 3 if I2C is turned off
+ *   - ESP32-C5 (SparkFun Thing Plus): ADC up to 83 kHz, 3 thermistors with I2C on or off
  *
  * OpenAI Codex and Anthropic Claude assisted development
  **/
@@ -38,6 +39,9 @@
 #include "driver/rtc_io.h"
 #include "esp_sleep.h"
 #include "driver/gpio.h"
+#if defined(CONFIG_IDF_TARGET_ESP32C5)
+  #include "esp_adc/adc_cali_scheme.h"
+#endif
 
 // AudioTools names used in this sketch
 using audio_tools::AnalogAudioStream;
@@ -72,7 +76,7 @@ using audio_tools::RX_MODE;
 #define OUT_BUFFER_SIZE 8192                   // bytes per output link (power of 2), holds the lines of several ADC reads
 #define OUT_CHUNK_BYTES  128                   // bytes moved from an output buffer to a link in one step
 
-// ADC attenuation 3.9V range (11 dB or 12 dB depending on ESP32 core version)
+// Highest ADC attenuation (11 dB or 12 dB depending on ESP32 core version)
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
   #define M_ADC_ATTENUATION ADC_ATTEN_DB_12
 #else
@@ -92,7 +96,9 @@ using audio_tools::RX_MODE;
 // Button (to GND, internal pull-up): short press switches the display screen, long press goes to deep sleep, a press wakes up.
 // The pin must be an RTC GPIO to wake from deep sleep, and is not used by the thermistors, I2C or a strapping pin.
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
-  #define BUTTON_PIN 14                        // Feather ESP32-S3: A4
+  #define BUTTON_PIN 12                        // Feather ESP32-S3: D12
+#elif defined(CONFIG_IDF_TARGET_ESP32C5)
+  #define BUTTON_PIN 0                         // Thing Plus ESP32-C5: GPIO0, ALRT jumper open
 #else
   #define BUTTON_PIN 27                        // Thing Plus C: A10 / pin 27
 #endif
@@ -126,7 +132,7 @@ enum class CommandSource : uint8_t { Usb, Ble };  // command received over USB s
 // Fixed properties of the microcontroller, selected by the board you compile for.
 // The continuous ADC (AudioTools AnalogAudioStream) only supports ADC unit 1.
 // One read from the ADC is one DMA frame, the driver limits a frame to 4092 bytes. 
-// Each conversion result takes SOC_ADC_DIGI_RESULT_BYTES in the frame (ESP32: 2, ESP32-S3: 4).
+// Each conversion result takes SOC_ADC_DIGI_RESULT_BYTES in the frame (ESP32: 2, ESP32-S3 and ESP32-C5: 4).
 // The total sampling rate (all ADC channels together) is limited by the chip.
 // ADC channel numbers are NOT the same as pins, they depend on the chip, see Thermistor_Brick/assembly.md.
 // Each thermistor needs two ADC channels (A and B side of the Wheatstone bridge), the board reports the voltage difference B-A.
@@ -176,7 +182,21 @@ struct SystemInfo {
       ADC_CHANNEL_7,   // GPIO8  (A5)   Thermistor 3 A
       ADC_CHANNEL_3 }  // GPIO4  (SCL)  Thermistor 3 B
   };
-#else
+#elif defined(CONFIG_IDF_TARGET_ESP32C5)
+  // The SparkFun C5 uses GPIO23/24 for Qwiic, leaving all six ADC1 pins available.
+  static const SystemInfo SYS = {
+    "ESP32-C5", SOC_ADC_DIGI_RESULT_BYTES, 12, SYS_MAX_FRAME_BYTES, SYS_MAX_FRAME_BYTES / SOC_ADC_DIGI_RESULT_BYTES,
+    SOC_ADC_SAMPLE_FREQ_THRES_LOW, SOC_ADC_SAMPLE_FREQ_THRES_HIGH,
+    6, 6, 6,
+    true, 40000, 25000,               // conservative USB Serial/JTAG and BLE limits, pending measurements
+    { ADC_CHANNEL_5,   // A5 / GPIO6  Thermistor 1 A
+      ADC_CHANNEL_4,   // A4 / GPIO5  Thermistor 1 B
+      ADC_CHANNEL_3,   // A3 / GPIO4  Thermistor 2 A
+      ADC_CHANNEL_2,   // A2 / GPIO3  Thermistor 2 B
+      ADC_CHANNEL_1,   // A1 / GPIO2  Thermistor 3 A
+      ADC_CHANNEL_0 }  // A0 / GPIO1  Thermistor 3 B
+  };
+#elif defined(CONFIG_IDF_TARGET_ESP32)
   // Sparkfun ESP32 Thing Plus C (ESP32 WROOM)
   static const SystemInfo SYS = {    // properties of this board
     "ESP32", SOC_ADC_DIGI_RESULT_BYTES, 12, SYS_MAX_FRAME_BYTES, SYS_MAX_FRAME_BYTES / SOC_ADC_DIGI_RESULT_BYTES,
@@ -190,6 +210,8 @@ struct SystemInfo {
       ADC_CHANNEL_0,   // A4 36         Thermistor 3 A
       ADC_CHANNEL_7 }  // A5 35         Thermistor 3 B
   };
+#else
+  #error "Select an ESP32, ESP32-S3 or ESP32-C5 board supported by Temperature Firmware."
 #endif
 
 /* ============================================================================================================================ */
@@ -205,7 +227,7 @@ struct SystemInfo {
 #define DEFAULT_OUT_RATE    50                 // output samples per thermistor per second
 // Body temperature, thermistor 4.5k to 7k: thermistor arm node = 3.32V * Rt/(Rt+20k) = 0.61V to 0.86V,
 // reference node = 3.32V * 10k/(10k+20k) = 1.11V. All of it fits the accurate range of 1 (100..1250mV).
-#define DEFAULT_ATTEN       1                  // index into ATTEN_TABLE: 0..1.5V
+#define DEFAULT_ATTEN       1                  // index into ATTEN_TABLE: 2.5 dB
 #define DEFAULT_DATA_OUT    DATA_OUT_USB       // data goes to USB only
 #define DEFAULT_LOG_LEVEL   LOG_LEVEL_INFO     // log level
 
@@ -267,10 +289,17 @@ struct Settings {                // all settings that can be changed by the user
 
 struct AttenEntry { uint8_t value; const char* range; };   // ADC attenuation setting and the input range it gives
 static const AttenEntry ATTEN_TABLE[4] = {                 // selectable attenuations, index is the g command
+#if defined(CONFIG_IDF_TARGET_ESP32C5)
+  { ADC_ATTEN_DB_0,   "0..1.0V" },
+  { ADC_ATTEN_DB_2_5, "0..1.3V" },
+  { ADC_ATTEN_DB_6,   "0..1.9V" },
+  { M_ADC_ATTENUATION, "0..3.3V" },
+#else
   { ADC_ATTEN_DB_0,   "0..1.1V"  },
   { ADC_ATTEN_DB_2_5, "0..1.5V"  },
   { ADC_ATTEN_DB_6,   "0..2.2V"  },
   { M_ADC_ATTENUATION, "0..3.9V" },   // 11/12 dB depending on the ESP32 core version
+#endif
 };
 
 /* ============================================================================================================================ */
@@ -330,7 +359,69 @@ size_t   adc_samples   = 0;                 // total ADC samples (not bytes) per
 size_t   buffer_bytes  = 0;                 // bytes requested per read
 
 // ADC and conversion
-AnalogAudioStream        analog_in;         // On board analog to digital converter
+#if defined(CONFIG_IDF_TARGET_ESP32C5)
+// AudioTools returns raw scans in the configured channel order. Apply the C5's
+// per-channel calibration before the voltage samples reach either binning stream.
+class Esp32C5AdcStream : public AnalogAudioStream {
+public:
+  bool begin(audio_tools::AnalogConfig config) {
+    config.adc_conversion_mode = ADC_CONV_SINGLE_UNIT_1;
+    config.adc_calibration_active = false;
+    for (int i = 0; i < config.channels; ++i) {
+      adc_cali_curve_fitting_config_t calibration = {};
+      calibration.unit_id = config.adc_unit;
+      calibration.chan = config.adc_channels[i];
+      calibration.atten = (adc_atten_t)config.adc_attenuation;
+      calibration.bitwidth = (adc_bitwidth_t)config.adc_bit_width;
+      const esp_err_t error = adc_cali_create_scheme_curve_fitting(&calibration, &handles[i]);
+      if (error != ESP_OK) {
+        LOGE("ADC1 channel %d calibration failed: %s", calibration.chan, esp_err_to_name(error));
+        end();
+        return false;
+      }
+    }
+    if (!AnalogAudioStream::begin(config)) {
+      end();
+      return false;
+    }
+    channels = config.channels;
+    return true;
+  }
+
+  void end() override {
+    AnalogAudioStream::end();
+    for (auto& handle : handles) {
+      if (handle != nullptr) {
+        adc_cali_delete_scheme_curve_fitting(handle);
+        handle = nullptr;
+      }
+    }
+    channels = 0;
+  }
+
+  size_t readBytes(uint8_t* data, size_t len) override {
+    const size_t bytes = AnalogAudioStream::readBytes(data, len);
+    auto* samples = reinterpret_cast<int16_t*>(data);
+    for (size_t i = 0; i < bytes / sizeof(*samples); ++i) {
+      int millivolts;
+      if (adc_cali_raw_to_voltage(handles[i % channels], samples[i], &millivolts) != ESP_OK) {
+        LOGE("ADC calibration failed while converting a scan");
+        return 0;
+      }
+      samples[i] = millivolts;
+    }
+    return bytes;
+  }
+
+private:
+  adc_cali_handle_t handles[6] = {};
+  size_t channels = 0;
+};
+
+Esp32C5AdcStream analog_in;
+#else
+AnalogAudioStream analog_in;
+#endif
 ChannelBinDiff           bindiffer;         // Binning each channel by average length, setup see applyAdc()
 Bin                      binner;            // Binning each channel without difference (half bridge), setup see applyAdc()
 // Pipe the analog input to the binnning and differ converter (full bridge) or to the binning converter (half bridge)
@@ -1066,7 +1157,11 @@ void handleParameterCommand(const char* cmd) {
       break;
     }
     case 'g': {
-      if (parseNumbers(arg, v, 1) != 1 || v[0] < 0 || v[0] > 3) { LOGln("Usage: g<0-3>  0:1.1V 1:1.5V 2:2.2V 3:3.9V"); return; }
+      if (parseNumbers(arg, v, 1) != 1 || v[0] < 0 || v[0] > 3) {
+        LOGln("Usage: g<0-3>  0:%s 1:%s 2:%s 3:%s", ATTEN_TABLE[0].range, ATTEN_TABLE[1].range,
+              ATTEN_TABLE[2].range, ATTEN_TABLE[3].range);
+        return;
+      }
       next.atten = (uint8_t)v[0];
       if (applySettings(next)) LOGln("Attenuation %u (%s)", settings.atten, ATTEN_TABLE[settings.atten].range);
       break;
@@ -1157,7 +1252,7 @@ void serialTrigger(const char* mess, int timeout) {
 
 /* ============================================================================================================================ */
 // Battery, display, button and deep sleep
-// Battery gauge and OLED are on the I2C bus, they are only used while I2C is on (w1). With I2C off the pins are ADC inputs.
+// Battery gauge and OLED are on the I2C bus, they are only used while I2C is on (w1).
 /* ============================================================================================================================ */
 
 // Start Wire, battery gauge and display
@@ -1280,6 +1375,13 @@ void drawMeasurementScreen() {
 }
 
 void enterDeepSleep(const char* reason) {
+#if defined(CONFIG_IDF_TARGET_ESP32C5)
+  const esp_err_t wake_error = esp_sleep_enable_ext1_wakeup_io(1ULL << BUTTON_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
+  if (wake_error != ESP_OK) {
+    LOGE("Cannot configure button wakeup: %s", esp_err_to_name(wake_error));
+    return;
+  }
+#endif
   LOGln("%s, entering deep sleep, press the button to wake up", reason);
   stopMeasurement();
   if (display_available) {   // show the reason for a moment
@@ -1305,15 +1407,17 @@ void enterDeepSleep(const char* reason) {
   digitalWrite(I2C_POWER, LOW);
   gpio_hold_en((gpio_num_t)I2C_POWER);
 #endif
-#if defined(NEOPIXEL_POWER) || defined(I2C_POWER)
+#if (defined(NEOPIXEL_POWER) || defined(I2C_POWER)) && !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
   gpio_deep_sleep_hold_en();
 #endif
   // Button is released at this point, wake up when it is pressed (low)
+#if !defined(CONFIG_IDF_TARGET_ESP32C5)
   rtc_gpio_init((gpio_num_t)BUTTON_PIN);
   rtc_gpio_set_direction((gpio_num_t)BUTTON_PIN, RTC_GPIO_MODE_INPUT_ONLY);
   rtc_gpio_pulldown_dis((gpio_num_t)BUTTON_PIN);
   rtc_gpio_pullup_en((gpio_num_t)BUTTON_PIN);
   esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, 0);
+#endif
   delay(20);
   esp_deep_sleep_start();
 }
@@ -1390,7 +1494,9 @@ void serviceBatteryAndDisplay(uint32_t now) {
 void setup() {
 
   // Wake up from deep sleep: release the pins held during sleep
+#if !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
   gpio_deep_sleep_hold_dis();
+#endif
 #ifdef I2C_POWER
   gpio_hold_dis((gpio_num_t)I2C_POWER);
 #endif
