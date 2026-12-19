@@ -1,0 +1,35 @@
+diff --git a/src/nimble/porting/nimble/src/nimble_port.c b/src/nimble/porting/nimble/src/nimble_port.c
+index 0e7b085..929ed95 100644
+--- a/src/nimble/porting/nimble/src/nimble_port.c
++++ b/src/nimble/porting/nimble/src/nimble_port.c
+@@ -279,6 +279,12 @@ nimble_port_stop(void)
+     /* Wait till the event is serviced */
+     ble_npl_sem_pend(&ble_hs_stop_sem, BLE_NPL_TIME_FOREVER);
+ 
++#if CONFIG_IDF_TARGET_ESP32C5
++    /* On the single-core C5, the caller can delete the parked host before
++     * releasing the stop event or tearing down the controller. */
++    esp_nimble_disable();
++#endif
++
+     ble_npl_sem_deinit(&ble_hs_stop_sem);
+ 
+     ble_npl_event_deinit(&ble_hs_ev_stop);
+diff --git a/src/nimble/porting/npl/freertos/src/nimble_port_freertos.c b/src/nimble/porting/npl/freertos/src/nimble_port_freertos.c
+index 6d5be4a..384541d 100644
+--- a/src/nimble/porting/npl/freertos/src/nimble_port_freertos.c
++++ b/src/nimble/porting/npl/freertos/src/nimble_port_freertos.c
+@@ -92,7 +92,13 @@ nimble_port_freertos_init(TaskFunction_t host_task_fn)
+ void
+ nimble_port_freertos_deinit(void)
+ {
++#if CONFIG_IDF_TARGET_ESP32C5
++    /* nimble_port_stop() owns task deletion on the C5. The host task must
++     * never return into the FreeRTOS task wrapper. */
++    vTaskSuspend(NULL);
++#else
+     esp_nimble_disable();
++#endif
+ }
+ 
+ #else // ESP_PLATFORM

@@ -15,21 +15,14 @@
 /* ============================================================================================================================ */
 
 #include "Arduino.h"
+#include <algorithm>
+#include <atomic>
+#include <float.h>
 #include <Preferences.h>
 #include <RingBuffer.h>
 #include <BLESerial.h>
-// AudioTools has its own (different) RingBuffer in namespace audio_tools. Do not import the namespace globally,
-// otherwise RingBuffer is ambiguous. The AudioTools names we use are imported individually below.
-#define USE_AUDIOTOOLS_NS false
-#include "AudioTools.h"
-#undef LOGD
-#undef LOGI
-#undef LOGW
-#undef LOGE
-#undef LOG_LEVEL
-#undef USE_AUDIO_LOGGING
-#undef LOGGER_H   // BLESerial.h already included logger.h, include it again to get our LOG macros back
-#include "logger.h"
+#include "DriverDiagnostics.h"
+#include "TemperatureAdc.h"
 #define LOG_LEVEL LOG_LEVEL_INFO
 #include <Linereader.h>
 #include <Wire.h>
@@ -37,19 +30,12 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include "driver/rtc_io.h"
+#include "esp_heap_caps.h"
 #include "esp_sleep.h"
+#include "esp_timer.h"
 #include "driver/gpio.h"
-#if defined(CONFIG_IDF_TARGET_ESP32C5)
-  #include "esp_adc/adc_cali_scheme.h"
-#endif
-
-// AudioTools names used in this sketch
-using audio_tools::AnalogAudioStream;
-using audio_tools::Bin;
-using audio_tools::ChannelBinDiff;
-using audio_tools::ConverterStream;
-using audio_tools::AudioLogger;
-using audio_tools::RX_MODE;
+#include "freertos/idf_additions.h"
+#include "soc/soc_caps.h"
 
 /* ============================================================================================================================ */
 // Constants and types
@@ -57,7 +43,9 @@ using audio_tools::RX_MODE;
 
 #define BAUDRATE 500000                        // baud rate of the USB serial port (ignored by native USB)
 #define BLE_NAME "MediBrickThermistor"         // default BLE device name
-#define BLE_NAME_MAX 24                        // longest BLE device name the Ln command accepts
+constexpr size_t BLE_NAME_LIMIT = 21;
+constexpr size_t BLE_PROFILE_NAME_BYTES = 25;  // preserve the saved profile layout and read older names
+
 #define BLE_MODE_DEFAULT 0                     // 0 Fast, 1 LowPower, 2 LongRange, 3 Balanced (same order as the library's Mode enum)
 #define BLE_PWR_AUTO 127                       // BLE transmit power: the default of the BLE mode
 #define BLE_PWR_MIN (-24)                      // dBm
@@ -75,6 +63,22 @@ using audio_tools::RX_MODE;
 
 #define OUT_BUFFER_SIZE 8192                   // bytes per output link (power of 2), holds the lines of several ADC reads
 #define OUT_CHUNK_BYTES  128                   // bytes moved from an output buffer to a link in one step
+constexpr uint32_t BLE_BATCH_MAX_WAIT_US = 80000;
+constexpr size_t BLE_BATCH_BYTES = 105;
+constexpr uint32_t BLE_BATCH_MIN_ROWS_PER_SEC = 20;
+constexpr uint32_t ADC_WAIT_TICK_US = (1000000UL + configTICK_RATE_HZ - 1) / configTICK_RATE_HZ;
+constexpr uint32_t ADC_WAIT_MAX_TICK_US = 1000;
+constexpr uint32_t ADC_WAIT_MIN_FRAME_TICKS = 4;
+constexpr bool ADC_WAIT_DEFAULT_ENABLED = true;
+constexpr size_t REPLY_BYTES = 5632;            // reserve enough for a complete help reply
+constexpr size_t COMMAND_BYTES_PER_PASS = 128;
+constexpr uint32_t COMMAND_DRAIN_MS = 1000;
+constexpr uint32_t BLE_PEER_CLOSE_RETRY_MS = 250;
+constexpr uint32_t BLE_ACTION_CLOSE_MS = 1500;
+constexpr uint32_t SLEEP_NOTICE_MS = 800;
+constexpr char REPLY_PREFIX[] = "[#] ";
+constexpr int REPLY_QUERY = -1;
+static_assert(REPLY_BYTES < OUT_BUFFER_SIZE, "Leave room for telemetry and diagnostics");
 
 // Highest ADC attenuation (11 dB or 12 dB depending on ESP32 core version)
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -82,16 +86,16 @@ using audio_tools::RX_MODE;
 #else
   #define M_ADC_ATTENUATION ADC_ATTEN_DB_11
 #endif
-#define M_AVERAGE     true                     // Enable averaging, otherwise we sum
-#define M_BIT_DEPTH     16                     // bit width of the ADC data after conversion, do not change
-#define M_BYTES_PER_SAMPLE sizeof(int16_t)     // bytes per converted sample
-#define M_READ_BYTES  2048                     // preferred number of ADC bytes per read, more output samples per read for small bin sizes
 #define M_LINE_CHARS_PER_VALUE 8               // ", -1234" or ", 25.3", used to estimate the serial load
 
 // Output modes
-#define MODE_VOLTAGE      0                    // voltage difference of the bridge in mV
+#define MODE_STOP         0                    // stop acquisition, keep the selected output mode
 #define MODE_RESISTANCE   1                    // thermistor resistance in Ohm
 #define MODE_TEMPERATURE  2                    // temperature in degrees Celsius
+#define MODE_VOLTAGE      3                    // voltage difference of the bridge in mV
+#define MODE_HALF_BRIDGE  4                    // voltage of each ADC input in mV
+constexpr char FIRMWARE_VERSION[] = "2.0.0-dev";
+constexpr uint32_t SERIAL_TRIGGER_TIMEOUT_MS = 0; // optional bench pause
 
 // Button (to GND, internal pull-up): short press switches the display screen, long press goes to deep sleep, a press wakes up.
 // The pin must be an RTC GPIO to wake from deep sleep, and is not used by the thermistors, I2C or a strapping pin.
@@ -105,13 +109,25 @@ using audio_tools::RX_MODE;
 #define BUTTON_DEBOUNCE_US    50000UL
 #define BUTTON_LONG_PRESS_US  2000000UL
 
+#if defined(ARDUINO_ESP32C5_THING_PLUS)
+constexpr gpio_num_t PERIPHERAL_POWER_PIN = GPIO_NUM_26; // 3.3V_P regulator enable when LP is jumpered
+#endif
+
 // Battery gauge (MAX17048) and OLED (SSD1306) on the I2C bus, only used while I2C is on (w1)
 #define BATTERY_UPDATE_INTERVAL_US       2000000UL
 #define DISPLAY_BATTERY_UPDATE_INTERVAL_US 1000000UL
-#define DISPLAY_DATA_UPDATE_INTERVAL_US   500000UL   // while measuring, a screen refresh takes about 12 ms of I2C time
+#define DISPLAY_DATA_UPDATE_INTERVAL_US   500000UL
 #define SCREEN_WIDTH   128
 #define SCREEN_HEIGHT   32
 #define SCREEN_ADDRESS 0x3C
+constexpr uint16_t PANEL_I2C_TIMEOUT_MS = 5;
+constexpr uint32_t PANEL_RETRY_US = 5000000;
+constexpr uint32_t BATTERY_STALE_US = 3 * BATTERY_UPDATE_INTERVAL_US;
+constexpr uint32_t PANEL_I2C_STANDARD_HZ = 100000;
+constexpr uint32_t PANEL_I2C_FAST_HZ = 400000;
+constexpr uint8_t DEFAULT_OLED_CONTRAST = 0x8F; // Adafruit SSD1306 default for the 128x32 panel.
+constexpr size_t OLED_CHUNK_BYTES = 24;  // Fits a 32-byte Wire buffer with its control byte.
+constexpr size_t OLED_FRAME_BYTES = SCREEN_WIDTH * (SCREEN_HEIGHT / 8);
 #define BAT_X 0
 #define BAT_Y 16
 #define BAT_W 64
@@ -163,15 +179,14 @@ struct SystemInfo {
 //                  10 bits per byte, 80% usable. Raise BAUDRATE to increase this.
 //   BLE:           ESP32-S3 129 -> 30 kBytes/s. For the ESP32 no measurement exists, it has the same radio and
 //                  a slower CPU, so use slightly less: 25 kBytes/s.
-// Both defaults can be changed at runtime and saved (Lu, Lr commands).
-#define SYS_MAX_FRAME_BYTES 4092               // largest ADC DMA frame of the driver in bytes
+// Both defaults can be changed at runtime and saved with the Lsu and Lbu commands.
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
   // Adafruit Feather ESP32-S3: only 5 ADC1 pins are free (D5, D6, A5/GPIO8, D9, D10),
   // GPIO3 and GPIO4 are ADC1 too but are used by I2C (STEMMA QT).
   // Therefore two thermistors are available, a third one needs I2C to be turned off:
   // wire it to ADC1_CH7 (A5) and ADC1_CH3 (GPIO4, SCL).
   static const SystemInfo SYS = {    // properties of this board
-    "ESP32-S3", SOC_ADC_DIGI_RESULT_BYTES, 12, SYS_MAX_FRAME_BYTES, SYS_MAX_FRAME_BYTES / SOC_ADC_DIGI_RESULT_BYTES,
+    "ESP32-S3", SOC_ADC_DIGI_RESULT_BYTES, 12, TemperatureAdc::MAX_FRAME_BYTES, TemperatureAdc::MAX_FRAME_BYTES / SOC_ADC_DIGI_RESULT_BYTES,
     SOC_ADC_SAMPLE_FREQ_THRES_LOW, SOC_ADC_SAMPLE_FREQ_THRES_HIGH,
     6, 4, 4,
     true, 200000, 30000,
@@ -185,7 +200,7 @@ struct SystemInfo {
 #elif defined(CONFIG_IDF_TARGET_ESP32C5)
   // The SparkFun C5 uses GPIO23/24 for Qwiic, leaving all six ADC1 pins available.
   static const SystemInfo SYS = {
-    "ESP32-C5", SOC_ADC_DIGI_RESULT_BYTES, 12, SYS_MAX_FRAME_BYTES, SYS_MAX_FRAME_BYTES / SOC_ADC_DIGI_RESULT_BYTES,
+    "ESP32-C5", SOC_ADC_DIGI_RESULT_BYTES, 12, TemperatureAdc::MAX_FRAME_BYTES, TemperatureAdc::MAX_FRAME_BYTES / SOC_ADC_DIGI_RESULT_BYTES,
     SOC_ADC_SAMPLE_FREQ_THRES_LOW, SOC_ADC_SAMPLE_FREQ_THRES_HIGH,
     6, 6, 6,
     true, 40000, 25000,               // conservative USB Serial/JTAG and BLE limits, pending measurements
@@ -199,7 +214,7 @@ struct SystemInfo {
 #elif defined(CONFIG_IDF_TARGET_ESP32)
   // Sparkfun ESP32 Thing Plus C (ESP32 WROOM)
   static const SystemInfo SYS = {    // properties of this board
-    "ESP32", SOC_ADC_DIGI_RESULT_BYTES, 12, SYS_MAX_FRAME_BYTES, SYS_MAX_FRAME_BYTES / SOC_ADC_DIGI_RESULT_BYTES,
+    "ESP32", SOC_ADC_DIGI_RESULT_BYTES, 12, TemperatureAdc::MAX_FRAME_BYTES, TemperatureAdc::MAX_FRAME_BYTES / SOC_ADC_DIGI_RESULT_BYTES,
     SOC_ADC_SAMPLE_FREQ_THRES_LOW, SOC_ADC_SAMPLE_FREQ_THRES_HIGH,
     6, 6, 6,
     false, (BAUDRATE / 10) * 8 / 10, 25000,
@@ -221,7 +236,6 @@ struct SystemInfo {
 /* ============================================================================================================================ */
 
 #define DEFAULT_MODE        MODE_TEMPERATURE   // output temperature
-#define DEFAULT_HALF_BRIDGE false              // full bridge: two ADC channels are subtracted, one value per thermistor
 #define DEFAULT_I2C         true               // I2C bus in use
 #define DEFAULT_BIN_SIZE    168                // ADC samples averaged per output sample
 #define DEFAULT_OUT_RATE    50                 // output samples per thermistor per second
@@ -255,8 +269,12 @@ static const int32_t DEFAULT_R[3][3] = {       // in Ohm
 #define DEFAULT_B_COEFF 0.0002371215953f       // Steinhart-Hart coefficient B
 #define DEFAULT_C_COEFF 0.00000007520676806f   // Steinhart-Hart coefficient C
 
-#define PREF_NAMESPACE      "thermistor"       // non volatile storage namespace
-#define PREF_SCHEMA_VERSION 2                  // layout version of the stored settings, stored data of another version is ignored
+constexpr char LEGACY_NAMESPACE[] = "thermistor";
+constexpr char PROFILE_NAMESPACE[] = "thermistor-v3";
+constexpr char PROFILE_KEY[] = "profile";
+constexpr uint32_t PROFILE_VERSION = 7;
+constexpr uint8_t DEFAULT_DECIMATION = 1;
+constexpr int32_t MAX_BRIDGE_RESISTOR = 10000000; // keeps the bridge calculation within int64_t
 
 // | attenuation     | range   | accurate range |
 // | ------------    | --------| -------------- |
@@ -266,18 +284,19 @@ static const int32_t DEFAULT_R[3][3] = {       // in Ohm
 // | ADC_ATTEN_DB_12 | 0..3.9V | 150-2450mV     | * depends on resistors
 
 struct Settings {                // all settings that can be changed by the user
-  uint8_t  mode;             // MODE_VOLTAGE, MODE_RESISTANCE or MODE_TEMPERATURE
+  uint8_t  mode;             // selected reporting mode, MODE_RESISTANCE through MODE_HALF_BRIDGE
+  uint8_t  autostart;        // 0: wait for start, 1: start acquisition at boot
   uint8_t  channels;         // ADC channels: 2, 4 or 6 (= 1, 2 or 3 thermistors)
-  bool     half_bridge;      // false: channel pairs are subtracted (one value per thermistor), true: every ADC channel is output as voltage
-  bool     i2c;              // true: I2C bus is in use, its pins are not available as ADC inputs
+  uint8_t  legacy_half_bridge; // schemas 3–6 stored the bridge flag here. Reserved as zero in schema 7.
+  uint8_t  i2c;              // 1: I2C bus in use, with its pins unavailable as ADC inputs
   uint16_t out_rate;         // output samples per thermistor per second
   uint16_t bin_size;         // ADC samples averaged per output sample
-  uint32_t usb_bps;          // sustainable USB payload in bytes/s, limits the output rate
-  uint32_t ble_bps;          // sustainable BLE payload in bytes/s, limits the output rate when BLE output is on
-  uint8_t  data_out;         // DATA_OUT_USB and/or DATA_OUT_BLE, the limit of every enabled link applies
+  uint32_t usb_bps;          // estimated sustainable USB payload in bytes/s
+  uint32_t ble_bps;          // estimated sustainable BLE payload in bytes/s
+  uint8_t  data_out;         // selected USB and/or BLE telemetry links
   uint8_t  log_level;        // LOG_LEVEL_DEBUG .. LOG_LEVEL_NONE
-  char     ble_name[BLE_NAME_MAX + 1];   // BLE device name, applied when BLE starts
-  bool     ble_en;           // BLE started at boot
+  char     ble_name[BLE_PROFILE_NAME_BYTES]; // BLE device name, applied when BLE starts
+  uint8_t  ble_en;           // 1: BLE started at boot
   uint8_t  ble_mode;         // BLE mode: 0 Fast, 1 LowPower, 2 LongRange, 3 Balanced
   int8_t   ble_pwr;          // BLE transmit power in dBm (advertising, scanning and connection), BLE_PWR_AUTO = default of the mode
   uint32_t serial_baud;      // baud rate of the USB serial port, applied at boot (ignored by native USB)
@@ -285,6 +304,38 @@ struct Settings {                // all settings that can be changed by the user
   int32_t  v_in;             // bridge supply in mV
   int32_t  r[3][3];          // bridge resistors per thermistor
   float    sh[3];            // Steinhart-Hart A, B, C
+  uint8_t  usb_decimation;   // retain the schema-4 shared factor at this offset
+  uint8_t  ble_decimation;
+  uint8_t  oled_contrast;
+  uint8_t  i2c_fast;         // 0: 100 kHz, 1: 400 kHz
+};
+
+struct BleRadioConfig {
+  char name[BLE_PROFILE_NAME_BYTES];
+  uint8_t mode;
+  int8_t power;
+};
+
+enum class ProfileSource { Defaults, Legacy, Saved, Invalid };
+struct SavedProfile {
+  uint32_t version;
+  Settings settings;
+};
+// Schema 3 ended at the coefficients. Schemas 4 and 5 added decimation and tail padding.
+constexpr size_t PROFILE_V3_BYTES = offsetof(SavedProfile, settings) + offsetof(Settings, usb_decimation);
+constexpr size_t PROFILE_V4_V5_BYTES = PROFILE_V3_BYTES + alignof(SavedProfile);
+static_assert(PROFILE_V3_BYTES % alignof(SavedProfile) == 0 &&
+              sizeof(SavedProfile) == PROFILE_V4_V5_BYTES, "Preserve the schema-3/4/5 binary layout");
+
+struct BootReport {
+  ProfileSource profile;
+  esp_sleep_wakeup_cause_t wake_reason;
+  bool autostart;
+  bool adc_started;
+  bool ble_requested;
+  bool ble_started;
+  bool gauge_found;
+  bool display_found;
 };
 
 struct AttenEntry { uint8_t value; const char* range; };   // ADC attenuation setting and the input range it gives
@@ -308,31 +359,73 @@ static const AttenEntry ATTEN_TABLE[4] = {                 // selectable attenua
 
 // State
 Settings settings;                          // current settings
-bool     measurement_running = false;       // ADC running and data being printed
-bool     adc_running = false;               // ADC driver is started
-bool     data_reporting = true;             // data lines are sent to the enabled links, otherwise the ADC data is discarded
+bool     measurement_running = false;       // ADC running
+bool     data_reporting = false;            // telemetry is enabled separately from acquisition
+bool     adc_wait_enabled = ADC_WAIT_DEFAULT_ENABLED; // live override, see Lq
+uint64_t adc_wait_count = 0;                 // scheduling delays requested since boot
+BootReport boot_report{};
+const char* last_failure = nullptr;
+const char* last_profile_result = nullptr;
+
+DriverDiagnostics i2c_driver, gauge_driver, oled_driver;
 
 // Battery, display and button
 SFE_MAX1704X lipo(MAX1704X_MAX17048);       // battery gauge
-Adafruit_SSD1306  display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+class PanelDisplay : public Adafruit_SSD1306 {
+public:
+  using Adafruit_SSD1306::Adafruit_SSD1306;
+  bool allocateFrame() {
+    if (!buffer) buffer = static_cast<uint8_t*>(malloc(OLED_FRAME_BYTES));
+    return buffer != nullptr;
+  }
+};
+PanelDisplay display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire);
 bool     i2c_started = false;               // Wire is running (I2C on)
 bool     battery_available = false;
 bool     display_available = false;
+enum class GaugeStartup : uint8_t { Probe, ReadConfig, ClearSleep, ClearEnSleep, VerifyAwake };
+GaugeStartup gauge_startup = GaugeStartup::Probe;
+uint16_t gauge_awake_config = 0;
+bool gauge_needs_mode_clear = false;
+bool oled_needs_enable = false;
+uint32_t last_gauge_attempt_us = 0;
+uint32_t last_oled_attempt_us = 0;
+int      applied_oled_contrast = -1;
+int64_t  max_gauge_read_us = -1;            // -1 until the first periodic operation
+int64_t  max_oled_transfer_us = -1;
+int64_t  max_screen_render_us = -1;
 float    cell_percent = NAN;
 float    charge_rate_percent_per_hour = NAN;
 float    cell_voltage = NAN;
-enum DisplayMode { DISPLAY_BATTERY, DISPLAY_DATA };
+enum DisplayMode { DISPLAY_STATUS, DISPLAY_BATTERY, DISPLAY_DATA };
 DisplayMode display_mode = DISPLAY_BATTERY;
 bool     display_update_requested = false;
+uint8_t  oled_last_frame[OLED_FRAME_BYTES];
+size_t   oled_offset = OLED_FRAME_BYTES;
+bool     oled_frame_known = false;
+uint8_t  battery_read_phase = 0;
+uint16_t battery_raw[3] = {};
+uint32_t battery_empty_since_ms = 0;
+bool     battery_empty_timing = false;
+bool     battery_low_logged = false;
 uint32_t last_display_us = 0;
 uint32_t last_battery_us = 0;
-float    last_values[6];                    // most recent output sample for the display, NAN if not valid
+uint32_t last_battery_sample_us = 0;
+bool     battery_sample_current = false;
+int16_t  last_bin_raw[6];                   // most recent converted ADC bin, before mode formatting
 uint8_t  last_value_count = 0;
 int      button_raw_state = HIGH;           // HIGH: released, LOW: pressed
 int      button_state = HIGH;
 bool     button_ignore_release = false;     // button was still held at boot (wake up), ignore that release
 uint32_t last_button_change_us = 0;
 uint32_t button_pressed_us = 0;
+
+enum class BatterySampleState { Missing, Stale, Fresh };
+BatterySampleState batterySampleState(uint32_t now_us) {
+  if (!isfinite(cell_voltage)) return BatterySampleState::Missing;
+  return battery_sample_current && now_us - last_battery_sample_us <= BATTERY_STALE_US ?
+      BatterySampleState::Fresh : BatterySampleState::Stale;
+}
 
 const unsigned char BATTERY_BITMAP[] PROGMEM = {
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000
@@ -353,83 +446,6 @@ const unsigned char BATTERY_BITMAP[] PROGMEM = {
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00   // 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000
 };
 
-// Buffer geometry, depends on settings, recalculated by applyAdc()
-size_t   buffer_factor = 1;                 // output samples per read
-size_t   adc_samples   = 0;                 // total ADC samples (not bytes) per read
-size_t   buffer_bytes  = 0;                 // bytes requested per read
-
-// ADC and conversion
-#if defined(CONFIG_IDF_TARGET_ESP32C5)
-// AudioTools returns raw scans in the configured channel order. Apply the C5's
-// per-channel calibration before the voltage samples reach either binning stream.
-class Esp32C5AdcStream : public AnalogAudioStream {
-public:
-  bool begin(audio_tools::AnalogConfig config) {
-    config.adc_conversion_mode = ADC_CONV_SINGLE_UNIT_1;
-    config.adc_calibration_active = false;
-    for (int i = 0; i < config.channels; ++i) {
-      adc_cali_curve_fitting_config_t calibration = {};
-      calibration.unit_id = config.adc_unit;
-      calibration.chan = config.adc_channels[i];
-      calibration.atten = (adc_atten_t)config.adc_attenuation;
-      calibration.bitwidth = (adc_bitwidth_t)config.adc_bit_width;
-      const esp_err_t error = adc_cali_create_scheme_curve_fitting(&calibration, &handles[i]);
-      if (error != ESP_OK) {
-        LOGE("ADC1 channel %d calibration failed: %s", calibration.chan, esp_err_to_name(error));
-        end();
-        return false;
-      }
-    }
-    if (!AnalogAudioStream::begin(config)) {
-      end();
-      return false;
-    }
-    channels = config.channels;
-    return true;
-  }
-
-  void end() override {
-    AnalogAudioStream::end();
-    for (auto& handle : handles) {
-      if (handle != nullptr) {
-        adc_cali_delete_scheme_curve_fitting(handle);
-        handle = nullptr;
-      }
-    }
-    channels = 0;
-  }
-
-  size_t readBytes(uint8_t* data, size_t len) override {
-    const size_t bytes = AnalogAudioStream::readBytes(data, len);
-    auto* samples = reinterpret_cast<int16_t*>(data);
-    for (size_t i = 0; i < bytes / sizeof(*samples); ++i) {
-      int millivolts;
-      if (adc_cali_raw_to_voltage(handles[i % channels], samples[i], &millivolts) != ESP_OK) {
-        LOGE("ADC calibration failed while converting a scan");
-        return 0;
-      }
-      samples[i] = millivolts;
-    }
-    return bytes;
-  }
-
-private:
-  adc_cali_handle_t handles[6] = {};
-  size_t channels = 0;
-};
-
-Esp32C5AdcStream analog_in;
-#else
-AnalogAudioStream analog_in;
-#endif
-ChannelBinDiff           bindiffer;         // Binning each channel by average length, setup see applyAdc()
-Bin                      binner;            // Binning each channel without difference (half bridge), setup see applyAdc()
-// Pipe the analog input to the binnning and differ converter (full bridge) or to the binning converter (half bridge)
-ConverterStream<int16_t> converted_stream_full(analog_in, bindiffer);
-ConverterStream<int16_t> converted_stream_half(analog_in, binner);
-ConverterStream<int16_t>& convertedStream() { return settings.half_bridge ? converted_stream_half : converted_stream_full; }
-// converted samples of one read, largest possible read
-int16_t process_buffer[SYS_MAX_FRAME_BYTES / SOC_ADC_DIGI_RESULT_BYTES]; 
 char    out_text_buffer[64];                // one output line while it is formatted
 
 // Command input
@@ -438,22 +454,152 @@ char            serial_input_buff[128];     // command received over USB serial
 char            ble_input_buff[128];        // command received over BLE serial
 LineReader<128> serial_lr;                  // collects USB serial characters to a command line
 LineReader<128> ble_lr;                     // collects BLE serial characters to a command line
-const char      waitmsg[] = {"Waiting for serial terminal (5 seconds, press Enter to skip)"};
 
 // Data output
-RingBuffer<char, OUT_BUFFER_SIZE> usb_out_buff; // output lines waiting for the USB link
-RingBuffer<char, OUT_BUFFER_SIZE> ble_out_buff; // output lines waiting for the BLE link
+using OutputQueue = RingBuffer<char, OUT_BUFFER_SIZE>;
+OutputQueue usb_out_buff;
+OutputQueue ble_out_buff;
 uint32_t usb_lines_dropped = 0;             // lines lost because the USB buffer was full
 uint32_t ble_lines_dropped = 0;             // lines lost because the BLE buffer was full
+uint32_t formatted_lines_dropped = 0;
+uint32_t replies_dropped = 0;
 uint32_t ble_bytes_sent = 0;                // bytes written to the BLE link since boot
-uint32_t ble_stall_restarts = 0;            // BLE restarted by the stall watchdog since boot
+uint32_t ble_stall_disconnects = 0;         // Peer disconnects requested by the stall watchdog since boot
 bool     ble_on = false;                    // BLE was started (settings.ble_en and begin() succeeded)
+BleRadioConfig active_ble_config{};
+std::atomic<uint32_t> ble_session_changes{0};
+std::atomic<uint32_t> ble_peer_disconnects{0};
+uint32_t handled_ble_session = 0;
+uint32_t handled_ble_disconnects = 0;
+bool ble_session_wrote = false;
+bool ble_waiting_for_disconnect = false;
+uint32_t ble_close_requested_ms = 0;
+bool usb_telemetry_connected = false;
+bool usb_header_sent = false;
+bool ble_header_sent = false;
+uint32_t ble_batch_started_us = 0;
+size_t ble_reply_through = 0; // Queue position immediately after the last command reply.
+uint8_t usb_rows_until_telemetry = 0;
+uint8_t ble_rows_until_telemetry = 0;
+
+enum class CommandAction { None, StopBle, RestartBle, ApplyProfile, Sleep, Reboot };
+CommandAction pending_action = CommandAction::None;
+CommandSource action_source = CommandSource::Usb;
+uint32_t action_started_ms = 0;
+bool action_closing_peer = false;
+Settings pending_profile;
+bool pending_profile_defaults = false;
+bool pending_profile_name_shortened = false;
+bool sleep_low_battery = false;
+bool shutdownPending();
+
+void replyLine(Print& output, int level, const char* format, ...) {
+  if (level != REPLY_QUERY && logGetLevel() > level) return;
+  const char* label = level == REPLY_QUERY ? "#" : level == LOG_LEVEL_INFO ? "INFO" :
+                      level == LOG_LEVEL_WARN ? "WARN" : "ERROR";
+  va_list args;
+  va_start(args, format);
+  logVPrintLevellnTo(output, label, format, args);
+  va_end(args);
+}
+
+// BLE statistics arrive in fragments. Prefix each complete line in the same
+// staging buffer used for the logger-formatted command replies.
+class CommandReply : public Stream {
+public:
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override {}
+
+  void clear() {
+    used = 0;
+    overflow = false;
+    at_line_start = true;
+  }
+
+  size_t write(uint8_t byte) override { return write(&byte, 1); }
+  size_t write(const uint8_t* data, size_t length) override {
+    if (!prefix_lines) return append(data, length);
+    for (size_t i = 0; i < length; ++i) {
+      if (at_line_start && !append(reinterpret_cast<const uint8_t*>(REPLY_PREFIX), sizeof(REPLY_PREFIX) - 1)) return i;
+      if (!append(data + i, 1)) return i;
+      at_line_start = data[i] == '\n';
+    }
+    return length;
+  }
+
+  void printBleStats(BLESerial& serial) {
+    prefix_lines = true;
+    serial.printStats(*this);
+    prefix_lines = false;
+  }
+
+  void enqueue(OutputQueue& queue) {
+    if (overflow) {
+      ++replies_dropped;
+      clear();
+      replyLine(*this, LOG_LEVEL_ERROR, "Command reply too long");
+    }
+    if (used && queue.push(buffer, used) != used) ++replies_dropped;
+  }
+
+private:
+  size_t append(const uint8_t* data, size_t length) {
+    if (overflow || length > sizeof(buffer) - used) {
+      overflow = true;
+      return 0;
+    }
+    memcpy(buffer + used, data, length);
+    used += length;
+    return length;
+  }
+  char buffer[REPLY_BYTES];
+  size_t used = 0;
+  bool overflow = false;
+  bool prefix_lines = false;
+  bool at_line_start = true;
+};
+
+// The foreground serializes command handling. The logger and BLESerial emit
+// background diagnostics as one write per line, including from BLE callbacks.
+CommandReply command_reply;
+class DiagnosticQueue : public Print {
+public:
+  size_t write(uint8_t byte) override { return write(&byte, 1); }
+  size_t write(const uint8_t* data, size_t length) override {
+    Line line{};
+    if (length && length <= sizeof(line.text) && data[length - 1] == '\n') {
+      memcpy(line.text, data, length);
+      line.length = length;
+      if (lines.push(line)) return length;
+    }
+    ++dropped;
+    return 0;
+  }
+
+  void drain(OutputQueue& queue) {
+    Line line;
+    if (lines.peek(line) && queue.capacity() - queue.available() >= REPLY_BYTES + line.length) {
+      queue.push(line.text, line.length);
+      lines.consume();
+    }
+  }
+
+  uint32_t droppedLines() const { return dropped.load(); }
+
+private:
+  struct Line { char text[300]; size_t length; };
+  RingBuffer<Line, 8> lines;
+  std::atomic<uint32_t> dropped{0};
+};
+DiagnosticQueue diagnostics;
 
 /* ============================================================================================================================ */
 // Limits derived from system info and settings
 /* ============================================================================================================================ */
 
-// The output rate is limited by the data link (USB, and BLE if enabled, the lower one counts) and by the ADC.
+// The acquisition rate is limited by the ADC. Link limits are estimates for streaming the resulting rows.
 // For a selected output rate the bin size then has to be chosen so that
 //   channels * out_rate * bin_size is within min_adc_rate..max_adc_rate    (ADC rate)
 //   channels * bin_size fits in one DMA frame                              (frame size)
@@ -461,10 +607,10 @@ bool     ble_on = false;                    // BLE was started (settings.ble_en 
 
 // Characters of one output line, estimated
 // Values per output line: one per thermistor in full bridge mode, one per ADC channel in half bridge mode
-uint32_t valuesPerLine(const Settings& s) { return s.half_bridge ? s.channels : s.channels / 2; }
+uint32_t valuesPerLine(const Settings& s) { return s.mode == MODE_HALF_BRIDGE ? s.channels : s.channels / 2; }
 uint32_t serialLineChars(const Settings& s) { return valuesPerLine(s) * M_LINE_CHARS_PER_VALUE + 2; }
 
-// Name of the link that limits the output rate
+// Name of the selected link with the lowest estimated throughput.
 const char* linkName(const Settings& s) {
   const bool usb_on = s.data_out & DATA_OUT_USB, ble_on = s.data_out & DATA_OUT_BLE;
   if (usb_on && ble_on) return (s.ble_bps < s.usb_bps) ? "BLE" : "USB";
@@ -473,7 +619,7 @@ const char* linkName(const Settings& s) {
   return "no output enabled, no";
 }
 
-// Lines per second the enabled links can carry
+// Estimated lines per second all selected links can carry.
 uint32_t maxLinesPerSecond(const Settings& s) {
   uint32_t bps = 0xFFFFFFFFUL;                                      // no link enabled: no limit
   if ((s.data_out & DATA_OUT_USB) && s.usb_bps < bps) bps = s.usb_bps;   // by_serial_USB
@@ -481,9 +627,9 @@ uint32_t maxLinesPerSecond(const Settings& s) {
   return bps / serialLineChars(s);
 }
 
-// Largest output rate for the selected channels and links: the ADC at bin size 1, or the data link
+// Largest acquisition rate for the selected channels at bin size 1.
 uint32_t maxOutRate(const Settings& s) {
-  return min(SYS.max_adc_rate / s.channels, maxLinesPerSecond(s));
+  return SYS.max_adc_rate / s.channels;
 }
 // Smallest output rate for the selected channels: the ADC must reach its minimum rate with the largest bin that fits a frame
 uint32_t minOutRate(uint8_t channels) {
@@ -508,9 +654,9 @@ const char* rateError(const Settings& s) {
   if (s.channels > SYS.max_adc_channels)                     return "this board does not have that many ADC channels";
   if (s.i2c && s.channels > SYS.max_adc_channels_i2c)        return "this many channels need I2C turned off (w0)";
   if (s.atten > 3)                                           return "attenuation must be 0..3";
-  if (s.mode > MODE_TEMPERATURE)                             return "output mode must be 0..2";
+  if (s.mode < MODE_RESISTANCE || s.mode > MODE_HALF_BRIDGE)  return "output mode must be 1..4";
   if (s.data_out > DATA_OUT_ALL)                             return "data output must be 0..3";
-  if (s.out_rate > maxOutRate(s))                            return "output rate is too high (ADC, USB or BLE limit)";
+  if (s.out_rate > maxOutRate(s))                            return "output rate is too high for the ADC";
   if (s.out_rate < minOutRate(s.channels))                   return "output rate is too low for the ADC of this board";
   return nullptr;
 }
@@ -529,12 +675,13 @@ void fitBinSize(Settings& s) {
   s.bin_size = constrain(s.bin_size, minBinSize(s.channels, s.out_rate), maxBinSize(s.channels, s.out_rate));
 }
 
-void printLimits(const Settings& s) {
-  LOGln("  Output rate %lu..%lu Hz at %u channels (%s limit: %lu lines/s)",
-        (unsigned long)minOutRate(s.channels), (unsigned long)maxOutRate(s), s.channels,
-        linkName(s), (unsigned long)maxLinesPerSecond(s));
+void printLimits(Print& output, int level, const Settings& s) {
+  replyLine(output, level, "  Acquisition rate %lu..%lu Hz at %u channels",
+        (unsigned long)minOutRate(s.channels), (unsigned long)maxOutRate(s), s.channels);
+  if (s.data_out) replyLine(output, level, "  Estimated %s streaming limit: %lu lines/s",
+                        linkName(s), (unsigned long)maxLinesPerSecond(s));
   if (rateError(s)) return;   // no bin size range without a valid rate
-  LOGln("  Bin size    %lu..%lu at %u Hz output rate", 
+  replyLine(output, level, "  Bin size    %lu..%lu at %u Hz output rate",
         (unsigned long)minBinSize(s.channels, s.out_rate), (unsigned long)maxBinSize(s.channels, s.out_rate), s.out_rate);
 }
 
@@ -543,12 +690,16 @@ void printLimits(const Settings& s) {
 /* ============================================================================================================================ */
 
 void setDefaults(Settings& s) {
+  s = {};
   s.mode     = DEFAULT_MODE;
+  s.autostart = 1;
   s.channels = SYS.default_adc_channels;
-  s.half_bridge = DEFAULT_HALF_BRIDGE;
   s.i2c      = DEFAULT_I2C;
+  s.i2c_fast = 1;
+  s.oled_contrast = DEFAULT_OLED_CONTRAST;
   s.out_rate = DEFAULT_OUT_RATE;
   s.bin_size = DEFAULT_BIN_SIZE;
+  s.usb_decimation = s.ble_decimation = DEFAULT_DECIMATION;
   s.usb_bps  = SYS.usb_default_bps;
   s.ble_bps  = SYS.ble_default_bps;
   s.data_out = DEFAULT_DATA_OUT;
@@ -564,81 +715,137 @@ void setDefaults(Settings& s) {
   s.sh[0] = DEFAULT_A_COEFF; s.sh[1] = DEFAULT_B_COEFF; s.sh[2] = DEFAULT_C_COEFF;
 }
 
-void syncI2c();   // start or stop battery gauge and display to match the I2C setting
+bool syncI2c();   // start or stop battery gauge and display to match the I2C setting
+bool startI2c();
+bool setPanelClock(uint32_t hz);
+bool setOledContrast(uint8_t contrast);
+
+uint32_t panelClockHz(const Settings& s) {
+  return s.i2c_fast ? PANEL_I2C_FAST_HZ : PANEL_I2C_STANDARD_HZ;
+}
+
+bool restoreSettings(const Settings& previous, bool was_running) {
+  stopMeasurement();
+  settings = previous;
+  const bool i2c_restored = syncI2c();
+  const bool adc_restored = !was_running || (i2c_restored && startMeasurement());
+  return adc_restored && i2c_restored;
+}
 
 // Try new settings. When stopped they take effect at the next start, otherwise the ADC is restarted.
-// With fit_bin the bin size is moved into the allowed range if the new rate, channels or link limits need it,
+// With fit_bin the bin size is moved into the allowed range if the new rate or channels need it,
 // otherwise the bin size is checked as given. On failure the previous settings stay in place.
-bool applySettings(Settings candidate, bool fit_bin = true) {
+bool applySettings(Print& output, Settings candidate, bool fit_bin = true) {
   const char* err = fit_bin ? rateError(candidate) : configError(candidate);
   if (!err && fit_bin) {
     const uint16_t wanted = candidate.bin_size;
     fitBinSize(candidate);
-    if (candidate.bin_size != wanted) LOGln("Bin size changed from %u to %u to fit the output rate", wanted, candidate.bin_size);
+    if (candidate.bin_size != wanted) replyLine(output, LOG_LEVEL_INFO, "Bin size changed from %u to %u to fit the output rate", wanted, candidate.bin_size);
     err = configError(candidate);
   }
   if (err) {
-    LOGln("Not changed: %s", err);
-    printLimits(candidate);
+    last_failure = err;
+    replyLine(output, LOG_LEVEL_ERROR, "Settings rejected: %s", err);
+    printLimits(output, LOG_LEVEL_ERROR, candidate);
     return false;
   }
   const Settings previous = settings;
+  const bool was_running = measurement_running;
   settings = candidate;
-  const bool adc_changed = previous.channels != candidate.channels || previous.half_bridge != candidate.half_bridge || previous.out_rate != candidate.out_rate ||
-                           previous.bin_size != candidate.bin_size || previous.atten != candidate.atten;
-  if (measurement_running && adc_changed && !startMeasurement()) {
-    LOGE("ADC restart failed, restoring previous settings");
+  if (previous.i2c && !candidate.i2c && !syncI2c()) {
     settings = previous;
-    startMeasurement();
+    startI2c();
+    last_failure = "I2C stop failed; ADC settings preserved";
+    replyLine(output, LOG_LEVEL_ERROR, "%s", last_failure);
     return false;
   }
-  syncI2c();
+  const bool bridge_changed = (previous.mode == MODE_HALF_BRIDGE) != (candidate.mode == MODE_HALF_BRIDGE);
+  const bool adc_changed = previous.channels != candidate.channels || bridge_changed || previous.out_rate != candidate.out_rate ||
+                           previous.bin_size != candidate.bin_size || previous.atten != candidate.atten;
+  if (was_running && adc_changed && !startMeasurement()) {
+    last_failure = restoreSettings(previous, was_running) ? "ADC restart failed; previous configuration restored" :
+                                                           "ADC restart failed; previous hardware recovery incomplete";
+    replyLine(output, LOG_LEVEL_ERROR, "%s", last_failure);
+    return false;
+  }
+  if (previous.mode != candidate.mode || previous.channels != candidate.channels) {
+    usb_header_sent = ble_header_sent = false;
+    last_value_count = 0;
+  }
+  if (previous.v_in != candidate.v_in || memcmp(previous.r, candidate.r, sizeof(previous.r)) ||
+      memcmp(previous.sh, candidate.sh, sizeof(previous.sh))) last_value_count = 0;
+  if (previous.usb_decimation != candidate.usb_decimation || ((previous.data_out ^ candidate.data_out) & DATA_OUT_USB)) {
+    usb_rows_until_telemetry = 0;
+  }
+  if (previous.ble_decimation != candidate.ble_decimation || ((previous.data_out ^ candidate.data_out) & DATA_OUT_BLE)) {
+    ble_rows_until_telemetry = 0;
+  }
+  if (!syncI2c()) {
+    const char* panel_failure = last_failure;
+    const bool restored = restoreSettings(previous, was_running);
+    replyLine(output, LOG_LEVEL_ERROR, "%s; %s", panel_failure,
+              restored ? "previous configuration restored" : "previous hardware recovery incomplete");
+    last_failure = restored ? panel_failure : "Panel settings failed; previous hardware recovery incomplete";
+    return false;
+  }
   return true;
 }
 
 // Non volatile storage
 // --------------------
-bool saveSettings() {
-  Preferences prefs;
-  if (!prefs.begin(PREF_NAMESPACE, false)) { LOGW("Preferences save failed: namespace open failed"); return false; }
-  prefs.putUShort("schema", PREF_SCHEMA_VERSION);
-  prefs.putUChar("mode", settings.mode);
-  prefs.putUChar("chan", settings.channels);
-  prefs.putBool("hb", settings.half_bridge);
-  prefs.putBool("i2c", settings.i2c);
-  prefs.putUShort("rate", settings.out_rate);
-  prefs.putUShort("bin", settings.bin_size);
-  prefs.putUChar("atten", settings.atten);
-  prefs.putUInt("usb_bps", settings.usb_bps);
-  prefs.putUInt("ble_bps", settings.ble_bps);
-  prefs.putUChar("dout", settings.data_out);
-  prefs.putUChar("loglvl", settings.log_level);
-  prefs.putString("ble_name", settings.ble_name);
-  prefs.putBool("ble_en", settings.ble_en);
-  prefs.putUChar("ble_mode", settings.ble_mode);
-  prefs.putChar("ble_pwr", settings.ble_pwr);
-  prefs.putUInt("baud", settings.serial_baud);
-  prefs.putInt("vin", settings.v_in);
-  char key[8];
-  for (int ch = 0; ch < 3; ch++) for (int i = 0; i < 3; i++) {
-    snprintf(key, sizeof(key), "r%d%d", ch + 1, i + 1);
-    prefs.putInt(key, settings.r[ch][i]);
+constexpr bool isPrintableBleName(const char* name, size_t length) {
+  if (length == 0) return false;
+  for (size_t i = 0; i < length; ++i) {
+    if (name[i] < ' ' || name[i] > '~') return false;
   }
-  prefs.putFloat("sh_a", settings.sh[0]);
-  prefs.putFloat("sh_b", settings.sh[1]);
-  prefs.putFloat("sh_c", settings.sh[2]);
-  prefs.end();
   return true;
 }
 
-// Reads the stored settings into s (s should hold defaults), returns false if nothing valid is stored
-bool readSettings(Settings& s) {
+static_assert(sizeof(BLE_NAME) - 1 <= BLE_NAME_LIMIT &&
+              isPrintableBleName(BLE_NAME, sizeof(BLE_NAME) - 1),
+              "Factory BLE name must contain 1 to 21 printable ASCII characters");
+const char* profileError(const Settings& s) {
+  if (const char* error = configError(s)) return error;
+  if (s.autostart > 1 || s.i2c > 1 || s.i2c_fast > 1 || s.ble_en > 1) return "invalid on/off setting";
+  if (s.legacy_half_bridge != 0) return "invalid reserved bridge byte";
+  if (s.log_level > LOG_LEVEL_NONE) return "invalid log level";
+  if (!s.usb_decimation || !s.ble_decimation) return "invalid telemetry decimation";
+  if (s.usb_bps < 500 || s.usb_bps > 4000000 || s.ble_bps < 500 || s.ble_bps > 4000000) return "invalid link estimate";
+  const size_t name_length = strnlen(s.ble_name, sizeof(s.ble_name));
+  if (name_length == sizeof(s.ble_name) || !isPrintableBleName(s.ble_name, name_length)) return "invalid BLE name";
+  if (s.ble_mode > 3 ||
+      (s.ble_pwr != BLE_PWR_AUTO && (s.ble_pwr < BLE_PWR_MIN || s.ble_pwr > BLE_PWR_MAX))) return "invalid BLE settings";
+  if (s.serial_baud < 9600 || s.serial_baud > 2000000) return "invalid UART baud rate";
+  if (s.v_in < 1000 || s.v_in > 5000) return "invalid bridge supply";
+  for (const auto& bridge : s.r) {
+    for (int32_t resistance : bridge) {
+      if (resistance < 1 || resistance > MAX_BRIDGE_RESISTOR) return "invalid bridge resistance";
+    }
+  }
+  for (float coefficient : s.sh) {
+    if (!isfinite(coefficient) || coefficient == 0.0f) return "invalid Steinhart-Hart coefficient";
+  }
+  return nullptr;
+}
+
+bool writeProfile(const SavedProfile& profile) {
   Preferences prefs;
-  if (!prefs.begin(PREF_NAMESPACE, true)) return false;   // namespace does not exist yet
-  if (prefs.getUShort("schema", 0) != PREF_SCHEMA_VERSION) { prefs.end(); return false; }
+  if (!prefs.begin(PROFILE_NAMESPACE, false)) return false;
+  return prefs.putBytes(PROFILE_KEY, &profile, sizeof(profile)) == sizeof(profile);
+}
+
+bool saveSettings() {
+  if (profileError(settings)) return false;
+  return writeProfile({PROFILE_VERSION, settings});
+}
+
+ProfileSource readLegacySettings(Settings& s) {
+  Preferences prefs;
+  if (!prefs.begin(LEGACY_NAMESPACE, true)) return ProfileSource::Defaults;   // namespace does not exist yet
+  if (prefs.getUShort("schema", 0) != 2) { prefs.end(); return ProfileSource::Invalid; }
   s.mode     = prefs.getUChar("mode", s.mode);
   s.channels = prefs.getUChar("chan", s.channels);
-  s.half_bridge = prefs.getBool("hb", s.half_bridge);
+  const bool half_bridge = prefs.getBool("hb", false);
   s.i2c      = prefs.getBool("i2c", s.i2c);
   s.out_rate = prefs.getUShort("rate", s.out_rate);
   s.bin_size = prefs.getUShort("bin", s.bin_size);
@@ -647,14 +854,13 @@ bool readSettings(Settings& s) {
   s.ble_bps  = prefs.getUInt("ble_bps", s.ble_bps);
   s.data_out = prefs.getUChar("dout", s.data_out);
   s.log_level = prefs.getUChar("loglvl", s.log_level);
-  if (prefs.isKey("ble_name")) prefs.getString("ble_name", s.ble_name, sizeof(s.ble_name));
+  if (prefs.isKey("ble_name") && !prefs.getString("ble_name", s.ble_name, sizeof(s.ble_name))) {
+    return ProfileSource::Invalid;
+  }
   s.ble_en   = prefs.getBool("ble_en", s.ble_en);
   s.ble_mode = prefs.getUChar("ble_mode", s.ble_mode);
   s.ble_pwr  = prefs.getChar("ble_pwr", s.ble_pwr);
-  if (s.ble_mode > 3) s.ble_mode = BLE_MODE_DEFAULT;
-  if (s.ble_pwr != BLE_PWR_AUTO && (s.ble_pwr < BLE_PWR_MIN || s.ble_pwr > BLE_PWR_MAX)) s.ble_pwr = BLE_PWR_AUTO;
   s.serial_baud = prefs.getUInt("baud", s.serial_baud);
-  if (s.serial_baud < 9600 || s.serial_baud > 2000000) s.serial_baud = BAUDRATE;
   s.v_in     = prefs.getInt("vin", s.v_in);
   char key[8];
   for (int ch = 0; ch < 3; ch++) for (int i = 0; i < 3; i++) {
@@ -665,93 +871,87 @@ bool readSettings(Settings& s) {
   s.sh[1] = prefs.getFloat("sh_b", s.sh[1]);
   s.sh[2] = prefs.getFloat("sh_c", s.sh[2]);
   prefs.end();
-  if (!rateError(s)) fitBinSize(s);
-  if (configError(s)) {   // stored acquisition setup not usable on this board, use the defaults for it
-    Settings d; setDefaults(d);
-    s.channels = d.channels; s.half_bridge = d.half_bridge; s.i2c = d.i2c; s.out_rate = d.out_rate; s.bin_size = d.bin_size; s.atten = d.atten;
-    s.usb_bps = d.usb_bps; s.ble_bps = d.ble_bps; s.data_out = d.data_out;
+  if (s.mode > MODE_TEMPERATURE) return ProfileSource::Invalid;
+  if (half_bridge) s.mode = MODE_HALF_BRIDGE;
+  else if (s.mode == 0) s.mode = MODE_VOLTAGE;
+  if (profileError(s)) return ProfileSource::Invalid;
+  return ProfileSource::Legacy;
+}
+
+ProfileSource readSettings(Settings& result, bool& ble_name_shortened) {
+  ble_name_shortened = false;
+  Settings candidate{};
+  setDefaults(candidate);
+  Preferences prefs;
+  ProfileSource source;
+  if (prefs.begin(PROFILE_NAMESPACE, true) && prefs.isKey(PROFILE_KEY)) {
+    SavedProfile profile{};
+    const size_t length = prefs.getBytesLength(PROFILE_KEY);
+    if ((length != sizeof(profile) && length != PROFILE_V3_BYTES) ||
+        prefs.getBytes(PROFILE_KEY, &profile, length) != length) return ProfileSource::Invalid;
+    if (profile.version == 0) return ProfileSource::Defaults; // Pc prevents importing the same legacy profile again.
+    if (profile.version == 3 && length == PROFILE_V3_BYTES) {
+      profile.settings.usb_decimation = profile.settings.ble_decimation = DEFAULT_DECIMATION;
+    } else if ((profile.version == 4 || profile.version == 5) && length == PROFILE_V4_V5_BYTES) {
+      if (profile.version == 4) profile.settings.ble_decimation = profile.settings.usb_decimation;
+    } else if ((profile.version != 6 && profile.version != PROFILE_VERSION) || length != sizeof(profile)) {
+      return ProfileSource::Invalid;
+    }
+    if (profile.version < 6) {
+      profile.settings.i2c_fast = candidate.i2c_fast;
+      profile.settings.oled_contrast = candidate.oled_contrast;
+    }
+    if (profile.version < PROFILE_VERSION) {
+      auto& saved = profile.settings;
+      if (saved.mode < MODE_RESISTANCE || saved.mode > MODE_VOLTAGE || saved.legacy_half_bridge > 1) {
+        return ProfileSource::Invalid;
+      }
+      if (saved.legacy_half_bridge) saved.mode = MODE_HALF_BRIDGE;
+      saved.legacy_half_bridge = 0;
+    }
+    if (profileError(profile.settings)) return ProfileSource::Invalid;
+    candidate = profile.settings;
+    source = ProfileSource::Saved;
+  } else {
+    source = readLegacySettings(candidate);
   }
-  return true;
+  if (source == ProfileSource::Legacy || source == ProfileSource::Saved) {
+    ble_name_shortened = strlen(candidate.ble_name) > BLE_NAME_LIMIT;
+    candidate.ble_name[BLE_NAME_LIMIT] = '\0';
+    result = candidate;
+  }
+  return source;
 }
 
 bool clearSettings() {
-  Preferences prefs;
-  if (!prefs.begin(PREF_NAMESPACE, false)) return false;
-  prefs.clear();
-  prefs.end();
-  return true;
-}
-
-/* ============================================================================================================================ */
-// Logging
-/* ============================================================================================================================ */
-
-// Logger level: ours and the one of the AudioTools library (which has no "none" and "critical")
-void applyLogLevel(int level) {
-  logSetLevel(level);
-  AudioLogger::LogLevel audio_level = AudioLogger::Error;
-  if      (level <= LOG_LEVEL_DEBUG) audio_level = AudioLogger::Debug;
-  else if (level == LOG_LEVEL_INFO)  audio_level = AudioLogger::Info;
-  else if (level == LOG_LEVEL_WARN)  audio_level = AudioLogger::Warning;
-  AudioLogger::instance().setLogLevel(audio_level);
+  return writeProfile({}); // A cleared profile leaves the legacy namespace available to the legacy firmware.
 }
 
 /* ============================================================================================================================ */
 // ADC configuration and start / stop
 /* ============================================================================================================================ */
 
-// (Re)start the continuous ADC with the current settings.
-// Channels, rate, bin size and attenuation are only read by the driver at begin(), so changing them at runtime means end() followed by begin().
-bool applyAdc() {
-  if (configError(settings)) return false;
-
-  if (adc_running) { analog_in.end(); adc_running = false; }
-
-  const uint32_t ch  = settings.channels;
-  const uint32_t bin = settings.bin_size;
-
-  // Several output samples per read, but one read (= one DMA frame) must stay below the driver limit
-  buffer_factor = M_READ_BYTES / (ch * bin * M_BYTES_PER_SAMPLE);
-  const size_t frame_limit = SYS.max_frame_samples / (ch * bin);
-  if (buffer_factor > frame_limit) buffer_factor = frame_limit;
-  if (buffer_factor < 1) buffer_factor = 1;
-  adc_samples  = ch * bin * buffer_factor;
-  buffer_bytes = adc_samples * M_BYTES_PER_SAMPLE;
-
-  auto adcConfig = analog_in.defaultConfig(RX_MODE);
-  adcConfig.sample_rate = settings.out_rate * bin;      // sample rate per channel before decimating
-  adcConfig.channels = ch;                              // 2 ADC channels per thermistor
-  adcConfig.adc_bit_width = SYS.adc_bit_width;          // Supports only 12
-  adcConfig.buffer_size = adc_samples;                  // in total number of samples
-  adcConfig.adc_calibration_active = true;              // use and apply the calibration settings of ADC stored in ESP32
-  adcConfig.is_auto_center_read = false;                // do not engage auto-centering of signal (would subtract average of signal)
-  adcConfig.adc_attenuation = ATTEN_TABLE[settings.atten].value; // set analog input range
-  adcConfig.timeout = 0;                                // reads return what is available, the main loop keeps the output links moving
-  for (uint32_t i = 0; i < ch; i++) adcConfig.adc_channels[i] = SYS.adc_map[i];
-
-  if (!analog_in.begin(adcConfig)) return false;
-  adc_running = true;
-
-  bindiffer.setChannels(ch);
-  bindiffer.setBits(M_BIT_DEPTH);
-  bindiffer.setBinSize(bin);                            // also clears the partial bin
-  bindiffer.setAverage(M_AVERAGE);
-  binner.setChannels(ch);
-  binner.setBits(M_BIT_DEPTH);
-  binner.setBinSize(bin);
-  binner.setAverage(M_AVERAGE);
-  return true;
-}
-
 void stopMeasurement() {
-  if (adc_running) { analog_in.end(); adc_running = false; }
+  TemperatureAdc::stop();
   measurement_running = false;
-  usb_out_buff.clear();
-  ble_out_buff.clear();
+  last_value_count = 0;
+  usb_header_sent = ble_header_sent = false;
 }
 
 bool startMeasurement() {
-  measurement_running = applyAdc();
+  last_value_count = 0;
+  usb_rows_until_telemetry = ble_rows_until_telemetry = 0;
+  const TemperatureAdc::Config config = {
+    SYS.adc_map,
+    settings.channels,
+    settings.out_rate,
+    settings.bin_size,
+    SYS.adc_bit_width,
+    ATTEN_TABLE[settings.atten].value,
+    settings.mode == MODE_HALF_BRIDGE,
+  };
+  measurement_running = !configError(settings) && TemperatureAdc::start(config);
+  if (!measurement_running) last_failure = "ADC start failed";
   return measurement_running;
 }
 
@@ -762,42 +962,145 @@ bool startMeasurement() {
 // without blocking. If a link can not keep up its buffer fills and complete lines are dropped (and counted).
 /* ============================================================================================================================ */
 
-// Place one complete line (including CR LF) in the buffers of the enabled links
-void queueLine(const char* line, size_t len) {
-  if (settings.data_out & DATA_OUT_USB) {
-    if (usb_out_buff.push(line, len) != len) usb_lines_dropped++;       // push is all or nothing
+bool queueTelemetryRecord(OutputQueue& queue, const char* line, size_t len);
+bool queueTelemetryRecord(OutputQueue& queue, const char* line, size_t len) {
+  return queue.capacity() - queue.available() >= REPLY_BYTES + len && queue.push(line, len) == len;
+}
+
+void refreshUsbSession() {
+  const bool connected = static_cast<bool>(Serial);
+  if (connected == usb_telemetry_connected) return;
+  usb_telemetry_connected = connected;
+  usb_header_sent = false;
+  usb_rows_until_telemetry = 0;
+  if (!connected) {
+    usb_out_buff.clear();
+    serial_lr.reset();
   }
-  if ((settings.data_out & DATA_OUT_BLE) && ble_on && ble.isSubscribed()) {
-    if (ble_out_buff.push(line, len) != len) ble_lines_dropped++;
+}
+
+bool bleSessionReady() {
+  return ble_on && !ble_waiting_for_disconnect && ble.isSubscribed() &&
+         ble_session_changes.load() == handled_ble_session;
+}
+
+uint8_t telemetryLinks() {
+  if (!data_reporting || !measurement_running) return 0;
+  const bool usb_enabled = !shutdownPending() &&
+                           !(pending_action == CommandAction::ApplyProfile && action_source == CommandSource::Usb) &&
+                           usb_telemetry_connected;
+  const bool ble_enabled = pending_action == CommandAction::None && bleSessionReady();
+  const uint8_t links = (usb_enabled ? DATA_OUT_USB : 0) | (ble_enabled ? DATA_OUT_BLE : 0);
+  return links & settings.data_out;
+}
+
+bool batchBleTelemetry() {
+  return !ble_reply_through && (telemetryLinks() & DATA_OUT_BLE) &&
+         settings.out_rate > BLE_BATCH_MIN_ROWS_PER_SEC * settings.ble_decimation;
+}
+
+void serviceTelemetryHeaders() {
+  const uint8_t links = telemetryLinks();
+  const bool usb_enabled = links & DATA_OUT_USB;
+  const bool ble_enabled = links & DATA_OUT_BLE;
+  if (!usb_enabled) usb_header_sent = false;
+  if (!ble_enabled) ble_header_sent = false;
+  const bool send_usb = usb_enabled && !usb_header_sent;
+  const bool send_ble = ble_enabled && !ble_header_sent;
+  if (!send_usb && !send_ble) return;
+
+  const char* field = "thermistor";
+  const char* unit = "degC";
+  if (settings.mode == MODE_HALF_BRIDGE) {
+    field = "adc";
+    unit = "mV";
+  } else if (settings.mode == MODE_VOLTAGE) {
+    field = "bridge_diff";
+    unit = "mV";
+  } else if (settings.mode == MODE_RESISTANCE) {
+    unit = "ohm";
+  }
+
+  char header[128] = "[#] TEMPERATURE_FIELDS";
+  size_t length = strlen(header);
+  const uint32_t fields = valuesPerLine(settings);
+  for (uint32_t i = 0; i < fields; ++i) {
+    const size_t room = sizeof(header) - length - 2; // leave room for CRLF
+    const int written = snprintf(header + length, room, ",%s_%u_%s", field, (unsigned)(i + 1), unit);
+    if (written < 0 || static_cast<size_t>(written) >= room) {
+      ++formatted_lines_dropped;
+      return;
+    }
+    length += written;
+  }
+  header[length++] = '\r';
+  header[length++] = '\n';
+  if (send_usb) usb_header_sent = queueTelemetryRecord(usb_out_buff, header, length);
+  if (send_ble) ble_header_sent = queueTelemetryRecord(ble_out_buff, header, length);
+}
+
+bool telemetryRowDue(uint8_t factor, uint8_t& until_next) {
+  if (until_next) {
+    --until_next;
+    return false;
+  }
+  until_next = factor - 1;
+  return true;
+}
+
+void setDataReporting(bool enabled) {
+  if (enabled != data_reporting) {
+    usb_rows_until_telemetry = ble_rows_until_telemetry = 0;
+    usb_header_sent = ble_header_sent = false;
+  }
+  data_reporting = enabled;
+}
+
+// Append samples in the same queue order as the header and command replies.
+void queueLine(uint8_t links, const char* line, size_t len) {
+  if (links & DATA_OUT_USB) {
+    if (!usb_header_sent || !queueTelemetryRecord(usb_out_buff, line, len)) ++usb_lines_dropped;
+  }
+  if ((links & DATA_OUT_BLE) && bleSessionReady()) {
+    if (!ble_header_sent || !queueTelemetryRecord(ble_out_buff, line, len)) ++ble_lines_dropped;
   }
 }
 
 // Move buffered bytes to the links, as much as they accept right now
 void drainUsb() {
-  if (!(settings.data_out & DATA_OUT_USB)) { usb_out_buff.clear(); return; }
-  size_t room = Serial.availableForWrite();
+  if (!Serial || !usb_out_buff.available()) return;
+  const int room = Serial.availableForWrite();
+  if (room <= 0) return;
   char chunk[OUT_CHUNK_BYTES];
-  while (room > 0 && usb_out_buff.available() > 0) {
-    size_t m = usb_out_buff.peek(chunk, min(room, sizeof(chunk)));
-    size_t w = Serial.write((const uint8_t*)chunk, m);
-    usb_out_buff.consume(w);
-    room -= w;
-    if (w < m) break;
-  }
+  const size_t pending = usb_out_buff.peek(chunk, min(static_cast<size_t>(room), sizeof(chunk)));
+  if (pending) usb_out_buff.consume(Serial.write(reinterpret_cast<const uint8_t*>(chunk), pending));
 }
 
 void drainBle() {
-  if (!(settings.data_out & DATA_OUT_BLE) || !ble_on || !ble.isSubscribed()) { ble_out_buff.clear(); return; }
+  const size_t queued = ble_out_buff.available();
+  if (!queued) {
+    ble_batch_started_us = 0;
+    return;
+  }
+  if (!bleSessionReady()) return;
+
+  // At higher row rates, wait briefly to send several rows in one notification.
+  // Drain through a queued reply immediately, in the original FIFO order.
+  if (batchBleTelemetry()) {
+    const uint32_t now = micros();
+    if (!ble_batch_started_us) ble_batch_started_us = now;
+    if (queued < BLE_BATCH_BYTES && now - ble_batch_started_us < BLE_BATCH_MAX_WAIT_US) return;
+  }
   if (!ble.writeReady()) return;
-  size_t room = ble.writeAvailable();
   char chunk[OUT_CHUNK_BYTES];
-  while (room > 0 && ble_out_buff.available() > 0) {
-    size_t m = ble_out_buff.peek(chunk, min(room, sizeof(chunk)));
-    size_t w = ble.writeNonBlocking((const uint8_t*)chunk, m);
-    ble_out_buff.consume(w);
-    ble_bytes_sent += w;
-    room -= w;
-    if (w < m) break;
+  const size_t pending = ble_out_buff.peek(chunk, min(ble.writeAvailable(), sizeof(chunk)));
+  if (pending) {
+    const size_t sent = ble.writeNonBlocking(reinterpret_cast<const uint8_t*>(chunk), pending);
+    ble_out_buff.consume(sent);
+    ble_reply_through -= min(ble_reply_through, sent);
+    if (sent == queued) ble_batch_started_us = 0;
+    ble_bytes_sent += sent;
+    if (sent) ble_session_wrote = true;
   }
 }
 
@@ -807,24 +1110,162 @@ const char* bleModeName(int mode) {
 }
 
 // Starts the BLE serial link: advertising and the command and data service. ble_on tells if it runs.
-// A background task moves the data between the BLE stack and the BLESerial buffers.
-void bleStart() {
-  if (ble_on) return;
-  ble.setPumpMode(BLESerial::PumpMode::Task);
+bool bleStart(const BleRadioConfig& config) {
+  if (ble_on) return true;
+  // Keep TX in the foreground so session cleanup runs before the BLE pump.
+  // Polling also works on the single-core C5.
+  ble.setPumpMode(BLESerial::PumpMode::Polling);
+  ble.setDiagnosticOutput(diagnostics);
+  ble.setOnClientDisconnect([](const std::string&, uint16_t) {
+    ++ble_peer_disconnects;
+    ++ble_session_changes;
+  });
+  ble.setOnSubscribeChanged([](bool subscribed) { if (!subscribed) ++ble_session_changes; });
   static const BLESerial::Mode modes[4] = {BLESerial::Mode::Fast, BLESerial::Mode::LowPower, BLESerial::Mode::LongRange, BLESerial::Mode::Balanced};
-  ble_on = ble.begin(modes[settings.ble_mode], settings.ble_name, BLESerial::Security::None);
-  if (!ble_on) { LOGE("BLESerial begin() failed"); return; }   // USB keeps working
-  if (settings.ble_pwr != BLE_PWR_AUTO) ble.setPower(settings.ble_pwr, PWR_ALL);   // instead of the default power of the mode
+  ble_on = ble.begin(modes[config.mode], config.name, BLESerial::Security::None);
+  if (!ble_on) { ble.end(); return false; }   // release partial initialization
+  active_ble_config = config;
+  if (config.power != BLE_PWR_AUTO && !NimBLEDevice::setPower(config.power, PWR_ALL)) {
+    active_ble_config.power = BLE_PWR_AUTO;
+    LOGE("Failed to apply BLE transmit power %d dBm", (int)config.power);
+    return false;
+  }
+  return true;
+}
+
+bool bleStart() {
+  BleRadioConfig config{};
+  strlcpy(config.name, settings.ble_name, sizeof(config.name));
+  config.mode = settings.ble_mode;
+  config.power = settings.ble_pwr;
+  return bleStart(config);
 }
 
 // Stops the BLE serial link completely: a connected client is disconnected and the radio is switched off.
 void bleStop() {
-  if (!ble_on) return;
-  ble.flush();                                     // let a reply to a command received over BLE go out
-  ble.end();
+  if (ble_on) ble.end();
   ble_on = false;
   ble_out_buff.clear();
+  ble_batch_started_us = 0;
+  ble_reply_through = 0;
+  ble_header_sent = false;
   ble_lr.reset();
+  ble_rows_until_telemetry = 0;
+  handled_ble_session = ble_session_changes.load();
+  handled_ble_disconnects = ble_peer_disconnects.load();
+  ble_waiting_for_disconnect = ble_session_wrote = false;
+}
+
+void requestBlePeerClose() {
+  ble_waiting_for_disconnect = true;
+  ble_close_requested_ms = millis();
+  if (!ble.disconnectClient()) LOGW("BLE peer disconnect failed, retrying");
+}
+
+void refreshBleSession() {
+  const uint32_t changes = ble_session_changes.load();
+  if (changes != handled_ble_session) {
+    handled_ble_session = changes;
+    const uint32_t disconnects = ble_peer_disconnects.load();
+    const bool peer_disconnected = disconnects != handled_ble_disconnects;
+    handled_ble_disconnects = disconnects;
+    ble_lr.reset();
+    ble_out_buff.clear();
+    ble_batch_started_us = 0;
+    ble_reply_through = 0;
+    ble_header_sent = false;
+    ble_rows_until_telemetry = 0;
+    if (!ble_on) return;
+    for (size_t unread = ble.getRxUsed(); unread && ble.read() >= 0; --unread) {}
+    ble.discardPendingTx();
+
+    if (peer_disconnected || !ble.isConnected()) {
+      ble_waiting_for_disconnect = false;
+    } else if (ble_session_wrote) {
+      // The controller may still have notifications accepted before the
+      // unsubscribe. Only closing the connection clears that backlog.
+      if (!ble_waiting_for_disconnect) requestBlePeerClose();
+    }
+    ble_session_wrote = false;
+  }
+
+  if (ble_waiting_for_disconnect && millis() - ble_close_requested_ms >= BLE_PEER_CLOSE_RETRY_MS) {
+    ble_close_requested_ms = millis();
+    ble.disconnectClient();
+  }
+}
+
+void scheduleAction(CommandAction action, CommandSource source);
+void scheduleAction(CommandAction action, CommandSource source) {
+  pending_action = action;
+  action_source = source;
+  action_started_ms = millis();
+  action_closing_peer = false;
+}
+
+void applyPendingProfile();
+void finishShutdown(bool sleep);
+bool wakeButtonReleased();
+
+bool shutdownPending() {
+  return pending_action == CommandAction::Reboot || pending_action == CommandAction::Sleep;
+}
+
+void serviceCommandAction() {
+  if (pending_action == CommandAction::None) return;
+  const uint32_t elapsed_ms = millis() - action_started_ms;
+  const bool source_waiting = action_source == CommandSource::Usb ? usb_out_buff.available() != 0 :
+      ble_on && ble.isSubscribed() && (ble_out_buff.available() || ble.getTxUsed());
+  if (!action_closing_peer) {
+    if (pending_action == CommandAction::Sleep && elapsed_ms < SLEEP_NOTICE_MS) return;
+    if (source_waiting && elapsed_ms < COMMAND_DRAIN_MS) return;
+    if (ble_on && (ble.isConnected() || ble_waiting_for_disconnect)) {
+      action_closing_peer = true;
+      action_started_ms = millis();
+      if (!ble_waiting_for_disconnect) requestBlePeerClose();
+      return;
+    }
+  } else if (ble_waiting_for_disconnect || ble.isConnected()) {
+    if (elapsed_ms < BLE_ACTION_CLOSE_MS) return;
+    ble_waiting_for_disconnect = false;
+#if defined(CONFIG_IDF_TARGET_ESP32C5)
+    // NimBLE stops any remaining connection as part of controller shutdown.
+    // Let an explicit radio stop or restart proceed after the peer-close grace period.
+    if (pending_action == CommandAction::StopBle || pending_action == CommandAction::RestartBle) {
+      LOGW("BLE peer close timed out; stopping the radio");
+    } else
+#endif
+    {
+      if (shutdownPending()) display_update_requested = true;
+      if (pending_action == CommandAction::ApplyProfile) last_profile_result = "Canceled before applying: BLE peer did not disconnect";
+      pending_action = CommandAction::None;
+      last_failure = "Action canceled: BLE peer did not disconnect";
+      LOGE("%s", last_failure);
+      return;
+    }
+  }
+
+#if !defined(CONFIG_IDF_TARGET_ESP32C5)
+  // EXT0 is level-triggered. Keep the shutdown pending until the press ends.
+  if (pending_action == CommandAction::Sleep && !sleep_low_battery && !wakeButtonReleased()) return;
+#endif
+  const CommandAction action = pending_action;
+  pending_action = CommandAction::None;
+  if (action == CommandAction::Sleep || action == CommandAction::Reboot) {
+    finishShutdown(action == CommandAction::Sleep);
+    return;
+  }
+  if (action == CommandAction::ApplyProfile) {
+    applyPendingProfile();
+    return;
+  }
+  bleStop();
+  if (action == CommandAction::RestartBle) {
+    if (!bleStart()) {
+      last_failure = "BLE restart failed";
+      LOGE("%s", last_failure);
+    }
+  }
 }
 
 /* ============================================================================================================================ */
@@ -834,132 +1275,481 @@ void bleStop() {
 const char* modeName(uint8_t mode) {
   switch (mode) {
     case MODE_VOLTAGE:     return "voltage difference in mV";
+    case MODE_HALF_BRIDGE: return "half bridge, each ADC input in mV";
     case MODE_RESISTANCE:  return "thermistor resistance in Ohm";
     default:               return "temperature in C";
   }
 }
 
-void printSystemInfo() {
-  LOGln("System: %s", SYS.name);
-  LOGln("  Bits per conversion       : %u", SYS.adc_bit_width);
-  LOGln("  Bytes per conversion result: %u", SYS.adc_result_bytes);
-  LOGln("  Max frame                 : %lu bytes = %lu samples", (unsigned long)SYS.max_frame_bytes, (unsigned long)SYS.max_frame_samples);
-  LOGln("  Total ADC rate            : %lu..%lu Hz", (unsigned long)SYS.min_adc_rate, (unsigned long)SYS.max_adc_rate);
-  LOGln("  ADC channels              : max %u, max %u with I2C on", SYS.max_adc_channels, SYS.max_adc_channels_i2c);
-  LOGln("  USB                       : %s, default %lu bytes/s", SYS.usb_native ? "native, baud rate ignored" : "UART bridge", (unsigned long)SYS.usb_default_bps);
-  LOGln("  BLE                       : default %lu bytes/s", (unsigned long)SYS.ble_default_bps);
-  LOGln("  Text line                 : about %lu chars at the selected channels", (unsigned long)serialLineChars(settings));
-  LOGln("Limits for the current settings:");
-  printLimits(settings);
-  LOGln("Outputs:");
-  LOGln("  USB: %s, %u of %u bytes buffered, %lu lines dropped", (settings.data_out & DATA_OUT_USB) ? "on" : "off",
-        (unsigned)usb_out_buff.available(), (unsigned)usb_out_buff.capacity(), (unsigned long)usb_lines_dropped);
-  if (ble_on) LOGln("  BLE radio: mode %s, transmit power advertising %d dBm, connection %d dBm", bleModeName(settings.ble_mode),
+void printLinkStatus(Print& output, bool usb) {
+  if (usb) {
+    replyLine(output, REPLY_QUERY, "  USB: %s, %u of %u bytes buffered, %lu lines dropped", (settings.data_out & DATA_OUT_USB) ? "on" : "off",
+          (unsigned)usb_out_buff.available(), (unsigned)usb_out_buff.capacity(), (unsigned long)usb_lines_dropped);
+    return;
+  }
+  if (ble_on) replyLine(output, REPLY_QUERY, "  BLE radio: %s, mode %s, TX advertising %d dBm, connection %d dBm", active_ble_config.name, bleModeName(active_ble_config.mode),
                     (int)NimBLEDevice::getPower(PWR_ADV), (int)NimBLEDevice::getPower(PWR_CONN));
-  LOGln("  BLE: radio %s, data link %s, %s, %u of %u bytes buffered, %lu lines dropped, %lu bytes sent, %lu stall restarts",
+  replyLine(output, REPLY_QUERY, "  BLE: radio %s, data link %s, %s, %u of %u bytes buffered, %lu lines dropped, %lu bytes sent, %lu stall disconnects",
         !ble_on ? "STOPPED" : ble.isConnected() ? "connected" : "ON (advertising)", (settings.data_out & DATA_OUT_BLE) ? "on" : "off",
         (ble_on && ble.isSubscribed()) ? "subscribed" : "not subscribed",
-        (unsigned)ble_out_buff.available(), (unsigned)ble_out_buff.capacity(), (unsigned long)ble_lines_dropped, (unsigned long)ble_bytes_sent, (unsigned long)ble_stall_restarts);
+        (unsigned)ble_out_buff.available(), (unsigned)ble_out_buff.capacity(), (unsigned long)ble_lines_dropped, (unsigned long)ble_bytes_sent, (unsigned long)ble_stall_disconnects);
 }
 
-void printSettings(const Settings& s) {
-  LOGln("  Bridge           : %s (b)", s.half_bridge ? "half bridge, every ADC channel as voltage in mV" : "full bridge, channel pairs subtracted");
-  LOGln("  Output           : %s (m)%s", modeName(s.mode), s.half_bridge ? ", not used in half bridge mode" : "");
-  LOGln("  ADC channels     : %u = %u thermistors (c), I2C %s (w)", s.channels, s.channels / 2, s.i2c ? "on" : "off");
-  LOGln("  Output rate      : %u Hz per thermistor (f)", s.out_rate);
-  LOGln("  Bin size         : %u samples averaged (n), ADC rate %lu Hz", s.bin_size, (unsigned long)s.channels * s.out_rate * s.bin_size);
-  LOGln("  Attenuation      : %u = %s (g)", s.atten, ATTEN_TABLE[s.atten].range);
-  LOGln("  Data output      : USB %s, BLE %s (z)", (s.data_out & DATA_OUT_USB) ? "on" : "off", (s.data_out & DATA_OUT_BLE) ? "on" : "off");
-  LOGln("  USB limit        : %lu bytes/s (Lu)", (unsigned long)s.usb_bps);
-  LOGln("  BLE limit        : %lu bytes/s (Lr)", (unsigned long)s.ble_bps);
-  LOGln("  Serial baud rate : %lu (Ls, used after reboot)", (unsigned long)s.serial_baud);
-  LOGln("  BLE              : %s at boot (Lb), name %s (Ln), mode %s (Lm), power %s (Lt)", s.ble_en ? "ON" : "OFF", s.ble_name, bleModeName(s.ble_mode),
-        s.ble_pwr == BLE_PWR_AUTO ? "default of the mode" : (String(s.ble_pwr) + " dBm").c_str());
-  LOGln("  Log level        : %u (l) 0 debug, 1 info, 2 warning, 3 error, 4 critical, 5 none", s.log_level);
-  LOGln("  Vin              : %ld mV (v)", (long)s.v_in);
-  for (int ch = 0; ch < s.channels / 2; ch++) {
-    LOGln("  Thermistor %d R1-3: %ld, %ld, %ld Ohm (r)", ch + 1, (long)s.r[ch][0], (long)s.r[ch][1], (long)s.r[ch][2]);
+void printPanelTiming(Print& output, const char* operation, int64_t maximum_us) {
+  if (maximum_us >= 0) {
+    replyLine(output, REPLY_QUERY, "    %s: %llu us", operation, (unsigned long long)maximum_us);
+  } else {
+    replyLine(output, REPLY_QUERY, "    %s: unavailable (no samples)", operation);
   }
-  LOGln("  Steinhart-Hart   : A=%.10e B=%.10e C=%.10e (h)", s.sh[0], s.sh[1], s.sh[2]);
 }
 
-void printDataOutputSettings() {
-  LOGln("Continuous data display: %s | USB: %s | BLE: %s", data_reporting ? "ON" : "OFF",
+void printDriverDiagnostics(Print& output, const char* driver, const char* state, const DriverDiagnostics& status) {
+  replyLine(output, REPLY_QUERY, "    %s: %s | failures: %lu", driver, state, (unsigned long)status.failures);
+  if (status.operation) {
+    replyLine(output, REPLY_QUERY, "      Last failed operation: %s (%s %d) | %s", status.operation,
+              status.error.status, status.error.code, status.fault_active ? "awaiting recovery" : "recovered");
+  }
+}
+
+constexpr uint32_t RESOURCE_SAMPLE_MS = 500;
+constexpr uint32_t RESOURCE_HISTORY_MS = 10000;
+constexpr size_t RESOURCE_HISTORY_SAMPLES = RESOURCE_HISTORY_MS / RESOURCE_SAMPLE_MS;
+constexpr uint32_t RESOURCE_HEAP_CAPS = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+
+#if !CONFIG_FREERTOS_SMP && configGENERATE_RUN_TIME_STATS && INCLUDE_xTaskGetIdleTaskHandle && CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER
+#define TEMPERATURE_CPU_RUNTIME_STATS 1
+#endif
+
+struct ResourceSample {
+  int64_t end_us;
+  int64_t interval_us;
+  uint32_t loop_passes;
+#ifdef TEMPERATURE_CPU_RUNTIME_STATS
+  float cpu_busy[configNUMBER_OF_CORES]{};
+#endif
+};
+
+ResourceSample resource_history[RESOURCE_HISTORY_SAMPLES]{};
+size_t next_resource_sample = 0;
+uint32_t last_resource_sample_ms = 0;
+int64_t resource_interval_start_us = 0;
+uint32_t resource_loop_passes = 0;
+
+void sampleSystemResources(uint32_t now_ms) {
+  ++resource_loop_passes;
+  if (resource_interval_start_us && now_ms - last_resource_sample_ms < RESOURCE_SAMPLE_MS) return;
+
+  const int64_t now_us = esp_timer_get_time();
+  const int64_t interval_us = now_us - resource_interval_start_us;
+  ResourceSample sample{now_us, interval_us, resource_loop_passes};
+#ifdef TEMPERATURE_CPU_RUNTIME_STATS
+  static configRUN_TIME_COUNTER_TYPE previous_idle_us[configNUMBER_OF_CORES]{};
+  for (BaseType_t core = 0; core < configNUMBER_OF_CORES; ++core) {
+    const auto idle_us = ulTaskGetIdleRunTimeCounterForCore(core);
+    const configRUN_TIME_COUNTER_TYPE idle_delta_us = idle_us - previous_idle_us[core];
+    previous_idle_us[core] = idle_us;
+    // Runtime is credited at context switches, so an idle delta can overrun one interval.
+    if (interval_us > 0) {
+      sample.cpu_busy[core] = 100.0f * (1.0f - std::min(1.0f, static_cast<float>(idle_delta_us) / interval_us));
+    }
+  }
+#endif
+  if (resource_interval_start_us && interval_us <= int64_t(RESOURCE_HISTORY_MS) * 1000) {
+    resource_history[next_resource_sample] = sample;
+    next_resource_sample = (next_resource_sample + 1) % RESOURCE_HISTORY_SAMPLES;
+  }
+  last_resource_sample_ms = now_ms;
+  resource_interval_start_us = now_us;
+  resource_loop_passes = 0;
+}
+
+void printSystemResources(Print& output) {
+  const int64_t now_us = esp_timer_get_time();
+  replyLine(output, REPLY_QUERY, "  Uptime                    : %llu s", (unsigned long long)(now_us / 1000000));
+  replyLine(output, REPLY_QUERY, "  Internal 8-bit heap       : %zu bytes free | %zu minimum since boot | %zu largest free block",
+            heap_caps_get_free_size(RESOURCE_HEAP_CAPS), heap_caps_get_minimum_free_size(RESOURCE_HEAP_CAPS),
+            heap_caps_get_largest_free_block(RESOURCE_HEAP_CAPS));
+
+  const int64_t cutoff_us = now_us - int64_t(RESOURCE_HISTORY_MS) * 1000;
+  const auto& latest = resource_history[(next_resource_sample + RESOURCE_HISTORY_SAMPLES - 1) % RESOURCE_HISTORY_SAMPLES];
+  if (!latest.end_us || latest.end_us <= cutoff_us) {
+    replyLine(output, REPLY_QUERY, "  Loop rate and CPU history : waiting for a recent sample");
+    return;
+  }
+
+  size_t samples = 0;
+  int64_t total_us = 0;
+  uint64_t total_passes = 0;
+  const double latest_loop_hz = latest.loop_passes * 1000000.0 / latest.interval_us;
+  double min_loop_hz = latest_loop_hz;
+  double max_loop_hz = latest_loop_hz;
+#ifdef TEMPERATURE_CPU_RUNTIME_STATS
+  auto min_cpu = latest;
+  auto max_cpu = latest;
+#endif
+  for (const auto& sample : resource_history) {
+    if (!sample.end_us || sample.end_us <= cutoff_us) continue;
+    ++samples;
+    total_us += sample.interval_us;
+    total_passes += sample.loop_passes;
+    const double loop_hz = sample.loop_passes * 1000000.0 / sample.interval_us;
+    min_loop_hz = std::min(min_loop_hz, loop_hz);
+    max_loop_hz = std::max(max_loop_hz, loop_hz);
+#ifdef TEMPERATURE_CPU_RUNTIME_STATS
+    for (BaseType_t core = 0; core < configNUMBER_OF_CORES; ++core) {
+      min_cpu.cpu_busy[core] = std::min(min_cpu.cpu_busy[core], sample.cpu_busy[core]);
+      max_cpu.cpu_busy[core] = std::max(max_cpu.cpu_busy[core], sample.cpu_busy[core]);
+    }
+#endif
+  }
+
+  replyLine(output, REPLY_QUERY, "  Resource history          : last %lu s (%zu intervals), latest interval %.0f ms",
+            (unsigned long)(RESOURCE_HISTORY_MS / 1000), samples, latest.interval_us / 1000.0);
+  replyLine(output, REPLY_QUERY, "  Main loop rate            : %.0f passes/s average (%.0f..%.0f)",
+            total_passes * 1000000.0 / total_us, min_loop_hz, max_loop_hz);
+#ifdef TEMPERATURE_CPU_RUNTIME_STATS
+  for (BaseType_t core = 0; core < configNUMBER_OF_CORES; ++core) {
+    replyLine(output, REPLY_QUERY, "  CPU core %d busy           : %.1f%% latest (%.1f..%.1f%%)",
+              static_cast<int>(core), latest.cpu_busy[core], min_cpu.cpu_busy[core], max_cpu.cpu_busy[core]);
+  }
+#else
+  replyLine(output, REPLY_QUERY, "  CPU busy                  : unavailable with this FreeRTOS build");
+#endif
+}
+
+bool adcFrameAllowsWait() {
+  // The ADC configures one DMA frame for multiple bins when space permits.
+  return ADC_WAIT_TICK_US <= ADC_WAIT_MAX_TICK_US &&
+         TemperatureAdc::binsPerFrame() * configTICK_RATE_HZ >= ADC_WAIT_MIN_FRAME_TICKS * settings.out_rate;
+}
+
+void printAdcWaitStatus(Print& output) {
+  const char* state = !adc_wait_enabled ? "off" : !measurement_running ? "on (ADC stopped)" :
+                      !adcFrameAllowsWait() ? "on (timing guard, polling)" : "on";
+  replyLine(output, REPLY_QUERY, "  ADC foreground wait      : %s | %lu us tick | %llu waits since boot",
+            state, (unsigned long)ADC_WAIT_TICK_US, (unsigned long long)adc_wait_count);
+}
+
+void printSystemInfo(Print& output) {
+  replyLine(output, REPLY_QUERY, "Temperature Firmware %s on %s", FIRMWARE_VERSION, SYS.name);
+  printSystemResources(output);
+  const char* profile = "factory defaults";
+  if (boot_report.profile == ProfileSource::Legacy) profile = "schema-2 profile";
+  else if (boot_report.profile == ProfileSource::Saved) profile = "saved profile";
+  else if (boot_report.profile == ProfileSource::Invalid) profile = "factory defaults (saved profile rejected)";
+  replyLine(output, REPLY_QUERY, "  Boot profile: %s | wake cause: %d | ADC: %s", profile, (int)boot_report.wake_reason,
+        !boot_report.autostart ? "autostart off" : boot_report.adc_started ? "started" : "start failed");
+  replyLine(output, REPLY_QUERY, "  Boot BLE: %s | gauge: %s | OLED: %s",
+        !boot_report.ble_requested ? "off" : boot_report.ble_started ? "started" : "start failed",
+        boot_report.gauge_found ? "detected" : "unavailable", boot_report.display_found ? "detected" : "unavailable");
+  replyLine(output, REPLY_QUERY, "  Panel now: gauge %s | OLED %s",
+            !i2c_started ? "I2C off" : battery_available ? "online" : "unavailable (retrying)",
+            !i2c_started ? "I2C off" : display_available ? "online" : "unavailable (retrying)");
+  replyLine(output, REPLY_QUERY, "  Current: m%u %s | acquisition %s | A%u", settings.mode, modeName(settings.mode),
+        measurement_running ? "running" : "stopped", settings.autostart);
+  if (last_failure) replyLine(output, REPLY_QUERY, "  Last failure: %s", last_failure);
+  if (last_profile_result) replyLine(output, REPLY_QUERY, "  Last live profile: %s", last_profile_result);
+  replyLine(output, REPLY_QUERY, "  Driver status (failures since boot):");
+  printDriverDiagnostics(output, "ADC", TemperatureAdc::isRunning() ? "running" : "stopped",
+                         TemperatureAdc::driverDiagnostics());
+  printDriverDiagnostics(output, "I2C", i2c_started ? "running" : "off", i2c_driver);
+  const bool gauge_fresh = batterySampleState(micros()) == BatterySampleState::Fresh;
+  const char* gauge_state = battery_available ? (gauge_fresh ? "sampling" : "waiting for fresh sample") : "retrying";
+  printDriverDiagnostics(output, "MAX17048", i2c_started ? gauge_state : "I2C off", gauge_driver);
+  printDriverDiagnostics(output, "SSD1306", !i2c_started ? "I2C off" :
+                         display_available ? "online" : "retrying", oled_driver);
+  replyLine(output, REPLY_QUERY, "  Bits per conversion       : %u", SYS.adc_bit_width);
+  replyLine(output, REPLY_QUERY, "  Bytes per conversion result: %u", SYS.adc_result_bytes);
+  replyLine(output, REPLY_QUERY, "  Max frame                 : %lu bytes = %lu samples", (unsigned long)SYS.max_frame_bytes, (unsigned long)SYS.max_frame_samples);
+  replyLine(output, REPLY_QUERY, "  Total ADC rate            : %lu..%lu Hz", (unsigned long)SYS.min_adc_rate, (unsigned long)SYS.max_adc_rate);
+  replyLine(output, REPLY_QUERY, "  ADC channels              : max %u, max %u with I2C on", SYS.max_adc_channels, SYS.max_adc_channels_i2c);
+  const auto& adc_diagnostics = TemperatureAdc::statistics();
+  replyLine(output, REPLY_QUERY, "  ADC accepted bins (run)   : %llu", (unsigned long long)adc_diagnostics.accepted_bins);
+  if (measurement_running && adc_diagnostics.measured_window_us > 0) {
+    replyLine(output, REPLY_QUERY, "  ADC bin rate              : %.2f measured / %u requested Hz (%.0f ms window)",
+              1000000.0 * adc_diagnostics.measured_bins / adc_diagnostics.measured_window_us,
+              settings.out_rate, adc_diagnostics.measured_window_us / 1000.0);
+  } else {
+    replyLine(output, REPLY_QUERY, "  ADC bin rate              : unavailable (%s), %u requested Hz",
+              measurement_running ? "waiting for a full window" : "stopped", settings.out_rate);
+  }
+  if (adc_diagnostics.accepted_bins > 0) {
+    replyLine(output, REPLY_QUERY, "  ADC last bin read age     : %.2f ms",
+              (esp_timer_get_time() - adc_diagnostics.last_bin_us) / 1000.0);
+  } else {
+    replyLine(output, REPLY_QUERY, "  ADC last bin read age     : unavailable (no bins read)");
+  }
+  replyLine(output, REPLY_QUERY, "  ADC drain maxima          : %llu us start gap | %llu us read and conversion",
+            (unsigned long long)adc_diagnostics.max_drain_gap_us, (unsigned long long)adc_diagnostics.max_drain_time_us);
+  replyLine(output, REPLY_QUERY, "  ADC DMA pool overflow     : unavailable (AudioTools driver)");
+  printAdcWaitStatus(output);
+  if (i2c_started) {
+    const uint32_t clock_hz = Wire.getClock();
+    if (clock_hz) replyLine(output, REPLY_QUERY, "  I2C clock                 : %lu kHz active", (unsigned long)(clock_hz / 1000));
+    else replyLine(output, REPLY_QUERY, "  I2C clock                 : unavailable");
+  } else {
+    replyLine(output, REPLY_QUERY, "  I2C clock                 : off (%lu kHz selected)",
+              (unsigned long)(panelClockHz(settings) / 1000));
+  }
+  replyLine(output, REPLY_QUERY, "  Panel timing maxima since boot:");
+  printPanelTiming(output, "Gauge register read", max_gauge_read_us);
+  printPanelTiming(output, "OLED region transfer", max_oled_transfer_us);
+  printPanelTiming(output, "Screen render", max_screen_render_us);
+  replyLine(output, REPLY_QUERY, "  USB                       : %s, default %lu bytes/s", SYS.usb_native ? "native, baud rate ignored" : "UART bridge", (unsigned long)SYS.usb_default_bps);
+  replyLine(output, REPLY_QUERY, "  BLE                       : default %lu bytes/s", (unsigned long)SYS.ble_default_bps);
+  replyLine(output, REPLY_QUERY, "  Text line                 : about %lu chars at the selected channels", (unsigned long)serialLineChars(settings));
+  replyLine(output, REPLY_QUERY, "  Nominal telemetry rates  : USB %.2f rows/s (Lsa%u), BLE %.2f rows/s (Lba%u)",
+            (double)settings.out_rate / settings.usb_decimation, settings.usb_decimation,
+            (double)settings.out_rate / settings.ble_decimation, settings.ble_decimation);
+  replyLine(output, REPLY_QUERY, "Limits for the current settings:");
+  printLimits(output, REPLY_QUERY, settings);
+  replyLine(output, REPLY_QUERY, "Outputs:");
+  replyLine(output, REPLY_QUERY, "  Reply losses: %lu | diagnostic drops: %lu | invalid telemetry rows: %lu",
+            (unsigned long)replies_dropped, (unsigned long)diagnostics.droppedLines(),
+            (unsigned long)formatted_lines_dropped);
+  printLinkStatus(output, true);
+  printLinkStatus(output, false);
+}
+
+void printSettings(Print& output, int level, const Settings& s) {
+  replyLine(output, level, "  Autostart        : A%u (save with Ps)", s.autostart);
+  replyLine(output, level, "  Output           : m%u, %s", s.mode, modeName(s.mode));
+  replyLine(output, level, "  ADC channels     : %u = %u thermistors (c), I2C %s (w)", s.channels, s.channels / 2, s.i2c ? "on" : "off");
+  replyLine(output, level, "  Panel settings   : I2C %lu kHz (%s), OLED contrast %u (Oc)",
+            (unsigned long)(panelClockHz(s) / 1000), s.i2c_fast ? "LI" : "Li", s.oled_contrast);
+  replyLine(output, level, "  Output rate      : %u Hz per thermistor (f)", s.out_rate);
+  replyLine(output, level, "  Bin size         : %u samples averaged (n), ADC rate %lu Hz", s.bin_size, (unsigned long)s.channels * s.out_rate * s.bin_size);
+  replyLine(output, level, "  Telemetry        : Lsa%u, Lba%u", s.usb_decimation, s.ble_decimation);
+  replyLine(output, level, "  Attenuation      : %u = %s (g)", s.atten, ATTEN_TABLE[s.atten].range);
+  replyLine(output, level, "  Data output      : USB %s, BLE %s (z)", (s.data_out & DATA_OUT_USB) ? "on" : "off", (s.data_out & DATA_OUT_BLE) ? "on" : "off");
+  replyLine(output, level, "  USB limit        : %lu bytes/s (Lsu)", (unsigned long)s.usb_bps);
+  replyLine(output, level, "  BLE limit        : %lu bytes/s (Lbu)", (unsigned long)s.ble_bps);
+  replyLine(output, level, "  Serial baud rate : %lu (Ls, used after reboot)", (unsigned long)s.serial_baud);
+  replyLine(output, level, "  BLE              : %s at boot (Lb), name %s (Lbn), mode %s (Lbm), power %s (Lbp)", s.ble_en ? "ON" : "OFF", s.ble_name, bleModeName(s.ble_mode),
+        s.ble_pwr == BLE_PWR_AUTO ? "default of the mode" : (String(s.ble_pwr) + " dBm").c_str());
+  replyLine(output, level, "  Log level        : %u (l) 0 debug, 1 info, 2 warning, 3 error, 4 critical, 5 none", s.log_level);
+  replyLine(output, level, "  Vin              : %ld mV (v)", (long)s.v_in);
+  for (int ch = 0; ch < s.channels / 2; ch++) {
+    replyLine(output, level, "  Thermistor %d R1-3: %ld, %ld, %ld Ohm (r)", ch + 1, (long)s.r[ch][0], (long)s.r[ch][1], (long)s.r[ch][2]);
+  }
+  replyLine(output, level, "  Steinhart-Hart   : A=%.10e B=%.10e C=%.10e (h)", s.sh[0], s.sh[1], s.sh[2]);
+}
+
+bool profileChangesRadio(const Settings& candidate) {
+  if (ble_on != bool(candidate.ble_en)) return true;
+  return ble_on && (strcmp(active_ble_config.name, candidate.ble_name) != 0 ||
+                    active_ble_config.mode != candidate.ble_mode || active_ble_config.power != candidate.ble_pwr);
+}
+
+bool applyLiveProfile(Print& output, const Settings& candidate) {
+  const Settings previous = settings;
+  const bool was_running = measurement_running;
+  const bool was_ble_on = ble_on;
+  const BleRadioConfig previous_radio = active_ble_config;
+  const bool change_radio = profileChangesRadio(candidate);
+  if (!applySettings(output, candidate, false)) {
+    last_profile_result = "Rejected during ADC or panel configuration";
+    return false;
+  }
+
+  if (change_radio) {
+    bleStop();
+    if (settings.ble_en && !bleStart()) {
+      bleStop();
+      const bool settings_restored = restoreSettings(previous, was_running);
+      const bool radio_restored = !was_ble_on || bleStart(previous_radio);
+      last_failure = settings_restored && radio_restored ? "Profile BLE start failed; previous configuration restored" :
+                                                           "Profile BLE start failed; previous hardware recovery incomplete";
+      last_profile_result = last_failure;
+      replyLine(output, LOG_LEVEL_ERROR, "%s", last_failure);
+      return false;
+    }
+  }
+  logSetLevel(settings.log_level);
+  last_profile_result = "Applied";
+  return true;
+}
+
+void reportAppliedProfile(Print& output, bool defaults, bool name_shortened) {
+  if (name_shortened) replyLine(output, LOG_LEVEL_WARN, "Saved BLE name shortened to '%s'", settings.ble_name);
+  replyLine(output, LOG_LEVEL_INFO, "%s", defaults ? "Factory defaults loaded, use Ps to save them" : "Settings loaded");
+}
+
+void applyPendingProfile() {
+  command_reply.clear();
+  Print& output = action_source == CommandSource::Usb ? static_cast<Print&>(command_reply) : static_cast<Print&>(diagnostics);
+  if (applyLiveProfile(output, pending_profile)) {
+    reportAppliedProfile(output, pending_profile_defaults, pending_profile_name_shortened);
+    if (action_source == CommandSource::Usb) printSettings(output, LOG_LEVEL_INFO, settings);
+  }
+  if (action_source == CommandSource::Usb) command_reply.enqueue(usb_out_buff);
+}
+
+void requestProfile(Print& output, CommandSource source, const Settings& candidate, bool defaults, bool name_shortened) {
+  if (ble_on && profileChangesRadio(candidate)) {
+    pending_profile = candidate;
+    pending_profile_defaults = defaults;
+    pending_profile_name_shortened = name_shortened;
+    replyLine(output, LOG_LEVEL_INFO, "%s", source == CommandSource::Ble ?
+              "Applying profile will close BLE. Check the result over USB or reconnect and send i." : "Applying profile with a BLE radio change");
+    scheduleAction(CommandAction::ApplyProfile, source);
+  } else if (applyLiveProfile(output, candidate)) {
+    reportAppliedProfile(output, defaults, name_shortened);
+    printSettings(output, LOG_LEVEL_INFO, settings);
+  }
+}
+
+void printDataOutputSettings(Print& output, int level) {
+  replyLine(output, level, "Continuous data display: %s | USB: %s | BLE: %s", data_reporting ? "ON" : "OFF",
         (settings.data_out & DATA_OUT_USB) ? "ON" : "OFF", (settings.data_out & DATA_OUT_BLE) ? "ON" : "OFF");
 }
 
-void printSettingsHeader() {
-  LOGln("================================================================================");
-  LOGln("Current Settings:");
-  LOGln("================================================================================");
-  LOGln("Board: %s | Running: %s", SYS.name, measurement_running ? "YES" : "NO");
-  printDataOutputSettings();
-  if (battery_available) LOGln("Battery: %.0f %%, %.2f V | Charge rate: %.1f %%/hr | Display: %s", cell_percent, cell_voltage, charge_rate_percent_per_hour, display_available ? "yes" : "no");
-  else                   LOGln("Battery: not available | Display: %s%s", display_available ? "yes" : "no", settings.i2c ? "" : " (I2C off, w1 to enable)");
-  LOGln("Battery limits: low warning below %.0f %%, shutdown at %.0f %% or %.1f V after %lu s without USB host and without charging",
+void printSettingsHeader(Print& output) {
+  replyLine(output, REPLY_QUERY, "================================================================================");
+  replyLine(output, REPLY_QUERY, "Current Settings:");
+  replyLine(output, REPLY_QUERY, "================================================================================");
+  replyLine(output, REPLY_QUERY, "Board: %s | Running: %s", SYS.name, measurement_running ? "YES" : "NO");
+  printDataOutputSettings(output, REPLY_QUERY);
+  const auto battery_state = batterySampleState(micros());
+  if (battery_state == BatterySampleState::Fresh) {
+    replyLine(output, REPLY_QUERY, "Battery: %.0f %%, %.2f V | Charge rate: %.1f %%/hr | Display: %s",
+              cell_percent, cell_voltage, charge_rate_percent_per_hour, display_available ? "yes" : "no");
+  } else {
+    replyLine(output, REPLY_QUERY, "Battery: %s | Display: %s%s", battery_state == BatterySampleState::Stale ? "stale" : "unavailable",
+              display_available ? "yes" : "no", settings.i2c ? "" : " (I2C off, w1 to enable)");
+  }
+  replyLine(output, REPLY_QUERY, "Battery limits: low warning below %.0f %%, shutdown at %.0f %% or %.1f V after %lu s without USB host and without charging",
         BATTERY_LOW_PERCENT, BATTERY_SHUTDOWN_PERCENT, BATTERY_SHUTDOWN_VOLT, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
-  LOGln("--------------------------------------------------------------------------------");
-  printSettings(settings);
-  LOGln("================================================================================");
+  replyLine(output, REPLY_QUERY, "--------------------------------------------------------------------------------");
+  printSettings(output, REPLY_QUERY, settings);
+  replyLine(output, REPLY_QUERY, "================================================================================");
+  replyLine(output, REPLY_QUERY, "Commands to reapply (one per line, after the [#] prefix):");
+  if (!settings.i2c) replyLine(output, REPLY_QUERY, "w0");
+  replyLine(output, REPLY_QUERY, "c%u", settings.channels);
+  replyLine(output, REPLY_QUERY, "%s", settings.i2c_fast ? "LI" : "Li");
+  replyLine(output, REPLY_QUERY, "Oc%u", settings.oled_contrast);
+  if (settings.i2c) replyLine(output, REPLY_QUERY, "w1");
+  replyLine(output, REPLY_QUERY, "m%u", settings.mode);
+  replyLine(output, REPLY_QUERY, "f%u", settings.out_rate);
+  replyLine(output, REPLY_QUERY, "n%u", settings.bin_size);
+  replyLine(output, REPLY_QUERY, "g%u", settings.atten);
+  replyLine(output, REPLY_QUERY, "v%ld", (long)settings.v_in);
+  for (int ch = 0; ch < 3; ++ch) {
+    replyLine(output, REPLY_QUERY, "r%d,%ld,%ld,%ld", ch + 1,
+              (long)settings.r[ch][0], (long)settings.r[ch][1], (long)settings.r[ch][2]);
+  }
+  replyLine(output, REPLY_QUERY, "h%.9g,%.9g,%.9g", settings.sh[0], settings.sh[1], settings.sh[2]);
+  replyLine(output, REPLY_QUERY, "A%u", settings.autostart);
+  replyLine(output, REPLY_QUERY, "Lsa%u", settings.usb_decimation);
+  replyLine(output, REPLY_QUERY, "Lba%u", settings.ble_decimation);
+  replyLine(output, REPLY_QUERY, "Lsu%lu", (unsigned long)settings.usb_bps);
+  replyLine(output, REPLY_QUERY, "Lbu%lu", (unsigned long)settings.ble_bps);
+  replyLine(output, REPLY_QUERY, "Ls%lu", (unsigned long)settings.serial_baud);
+  replyLine(output, REPLY_QUERY, "Lbn%s", settings.ble_name);
+  replyLine(output, REPLY_QUERY, "l%u", settings.log_level);
 }
 
-void helpMenu() {
-  LOGln("================================================================================");
-  LOGln("| MediBrick 3 Channel Thermistor Board                                         |");
-  LOGln("================================================================================");
-  LOGln("| GENERAL COMMANDS                       | DATA COMMANDS                       |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| ?: help screen                         | z: toggle data reporting on/off     |");
-  LOGln("| s: show current settings               | z[s|b|a]: USB, BLE, both, off       |");
-  LOGln("| i: show system info and limits         | z[S|B|A]: USB, BLE, both, on        |");
-  LOGln("| x: reboot                              |                                     |");
-  LOGln("| Button: short = screen, long = sleep   |                                     |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| PERSISTENCE                            | START/STOP                          |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| Ps: save NVS settings                  | .: toggle start/stop                |");
-  LOGln("| Pl: load NVS settings                  | >: start measurement                |");
-  LOGln("| Pd: print NVS settings                 | <: stop measurement                 |");
-  LOGln("| Pc: clear NVS settings                 |                                     |");
-  LOGln("| Pr: reset to factory defaults          |                                     |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| MEASUREMENT (EXPERIMENT)               | CALIBRATION                         |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| m<0-2>: 0 mV, 1 Ohm, 2 temp C          | v<mV>: bridge supply voltage        |");
-  LOGln("| f<Hz>: output rate per thermistor      | r<th>,<R1>,<R2>,<R3>: resistors     |");
-  LOGln("| n<bin>: no. of samples averaged        | h<A>,<B>,<C>: Steinhart-Hart coeffs |");
-  LOGln("| b<0|1>: 0 full bridge, 1 half bridge   |                                     |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| ENGINEERING: ADC                       | ENGINEERING: LINKS AND LOG          |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| c<2|4|6>: ADC channels (2 per resistor)| Lu<B/s>: USB data rate limit        |");
-  LOGln("| w<0|1>: I2C off/on (S3 6 ch: off)      | Lr<B/s>: BLE data rate limit        |");
-  LOGln("| g<0-3>: range 0 to 1.1, 1.5, 2.2, 3.9 V| l<0-5>: log level 0 debug .. 5 none |");
-  LOGln("|                                        | Ls<baud>: serial baud (needs Ps, x) |");
-  LOGln("================================================================================");
-  LOGln("| ENGINEERING: BLUETOOTH SERIAL (on by default)                                |");
-  LOGln("|------------------------------------------------------------------------------|");
-  LOGln("| Lb / LB: BLE stop / start (Ps: boot)   | Lm<0-3>: BLE mode (BLE restarts)    |");
-  LOGln("| Ln<name>: BLE name (Ps, Lb, LB)        |   0 Fast      7.5 ms link  +9 dBm   |");
-  LOGln("| Lt<dBm>: BLE power, -24 to +9 dBm      |   1 LowPower  60-120 ms    -6 dBm   |");
-  LOGln("|   e.g. -12 -9 -6 -3 0 3 6 9            |   2 LongRange coded PHY    +9 dBm   |");
-  LOGln("| Lta: default power of the mode         |   3 Balanced  15-30 ms      0 dBm   |");
-  LOGln("| Lbs: BLE library status (to USB)       | Power shown is the link power;      |");
-  LOGln("| Default: on, mode 0, power auto        | advertising is lower in 1 and 3.    |");
-  LOGln("| A stuck BLE sender restarts BLE.       | Fast and LongRange use the most.    |");
-  LOGln("================================================================================");
-  LOGln("");
-  LOGln("Examples:");
-  LOGln("  m2       - Output temperature");
-  LOGln("  n100     - Average 100 ADC samples for each output sample");
-  LOGln("  f50      - 50 output samples per second");
-  LOGln("  .        - Start/stop measurement");
-  LOGln("  z        - Toggle continuous data display");
-  LOGln("  r1,9960,9970,9960   - Bridge resistors of thermistor 1");
-  LOGln("  h1.1e-3,2.37e-4,7.5e-8 - Steinhart-Hart coefficients");
-  LOGln("c, w, g, f and n restart the ADC and are checked against the limits shown by i. f, c, z, Lu, Lr move the bin size into range if needed.");
-  LOGln("Changes are lost on reboot unless saved with Ps.");
-  LOGln("");
+int64_t cachedBinMaxAgeUs() {
+  // DMA reads can return several bins at once, especially at low output rates.
+  return std::max<int64_t>(1000000, 3000000LL * TemperatureAdc::binsPerFrame() / settings.out_rate);
+}
+
+void printTemperatureQuery(Print& output, bool status) {
+  const int64_t limit_us = cachedBinMaxAgeUs();
+  const int64_t age_us = esp_timer_get_time() - TemperatureAdc::statistics().last_bin_us;
+  const char* state = settings.mode == MODE_HALF_BRIDGE ? "unavailable (half bridge)" :
+                      !measurement_running ? "unavailable (acquisition stopped)" :
+                      !last_value_count ? "unavailable (no current bin)" :
+                      age_us > limit_us ? "stale" : "ready";
+  if (status) {
+    replyLine(output, REPLY_QUERY, "Ts: %s | %u thermistors | stale after %.0f ms", state, settings.channels / 2, limit_us / 1000.0);
+    if (last_value_count) replyLine(output, REPLY_QUERY, "  Last bin read age %.2f ms", age_us / 1000.0);
+    return;
+  }
+  if (settings.mode == MODE_HALF_BRIDGE || !measurement_running || !last_value_count || age_us > limit_us) {
+    replyLine(output, REPLY_QUERY, "T: %s", state);
+    return;
+  }
+  for (int ch = 0; ch < last_value_count; ++ch) {
+    const int32_t resistance = calcres(last_bin_raw[ch], settings.v_in, settings.r[ch][0], settings.r[ch][1], settings.r[ch][2]);
+    const float degrees = calctemp(resistance, settings.sh[0], settings.sh[1], settings.sh[2]);
+    if (isfinite(degrees)) replyLine(output, REPLY_QUERY, "T%d: %.2f degC", ch + 1, degrees);
+    else replyLine(output, REPLY_QUERY, "T%d: unavailable (invalid reading)", ch + 1);
+  }
+}
+
+void helpMenu(Print& output) {
+  static constexpr char border[] = "===================================================================================";
+  static constexpr char rows[][sizeof(border)] = {
+    "| GENERAL COMMANDS                       | DATA AND START/STOP                    |",
+    "|----------------------------------------|----------------------------------------|",
+    "| ?: show this help                      | z: toggle reporting on selected links  |",
+    "| s: show current settings               | zS / zs: USB telemetry on / off        |",
+    "| i: show boot report, status, limits    | zB / zb: BLE telemetry on / off        |",
+    "| x: reboot                              | zA / za: both links on / off           |",
+    "| Button: tap to change display page     | .: toggle measurement                  |",
+    "| Hold 2 s to start sleep                | >: start measurement                   |",
+    "| Press again to wake                    | <: stop measurement                    |",
+    "| l / l<0-5>: show / set logger level    | A / A0 / A1: show / disable / enable   |",
+    "|  0 debug, 1 info, 2 warning, 3 error   | acquisition autostart at boot          |",
+    "|  4 critical, 5 none                    |                                        |",
+    "|========================================|========================================|",
+    "| PERSISTENCE                            | MEASUREMENT MODES                      |",
+    "|----------------------------------------|----------------------------------------|",
+    "| Ps: save current settings              | m: show selected mode and run state    |",
+    "| Pl: load saved settings                | m0: stop, keep the selected mode       |",
+    "| Pd: display saved settings             | m1: thermistor resistance (Ohm)        |",
+    "| Pc: clear the saved profile            | m2: temperature (deg C, default)       |",
+    "| Pr: apply factory defaults in RAM      | m3: bridge voltage difference (mV)     |",
+    "|                                        | m4: half bridge (each ADC input, mV)   |",
+    "|========================================|========================================|",
+    "| ENGINEERING: ADC                       | ENGINEERING: BRIDGE CALIBRATION        |",
+    "|----------------------------------------|----------------------------------------|",
+    "| c2 / c4 / c6: number of ADC channels   | v<mV>: bridge supply, 1000..5000 mV    |",
+    "| f<Hz>: output rate per thermistor      | r<th>,<R1>,<R2>,<R3>: resistors (Ohm)  |",
+    "| n<bin>: ADC samples averaged per bin   | th: thermistor number, 1..3            |",
+    "| g<0-3>: ADC attenuation index          | h<A>,<B>,<C>: Steinhart-Hart coeffs    |",
+    "| See i for rate and bin limits          | Example: r1,9960,9970,9960             |",
+    "| Lq / Lq0 / Lq1 / Lqd: ADC wait         | Example: h1.1e-3,2.37e-4,7.5e-8        |",
+    "|========================================|========================================|",
+    "| ENGINEERING: OLED                      | ENGINEERING: T                         |",
+    "|----------------------------------------|----------------------------------------|",
+    "| Panel uses I2C (w1)                    | T / Ts: cached temperature / status    |",
+    "| Oc / Oc<0-255>: OLED contrast          |                                        |",
+    "|========================================|========================================|",
+    "| LINK: I2C                                                                       |",
+    "|----------------------------------------|----------------------------------------|",
+    "| w0 / w1: panel bus off / on            | Li / LI: I2C 100 / 400 kHz             |",
+    "| ESP32-S3: c6 requires w0               |                                        |",
+    "|========================================|========================================|",
+    "| LINK: USB                                                                       |",
+    "|----------------------------------------|----------------------------------------|",
+    "| Ls<baud>: host UART rate at boot       | Native USB CDC ignores UART baud       |",
+    "| Ls: 9600..2000000, save with Ps        |                                        |",
+    "| Lsa / Lsa<n>: decimation 1..255        | Lsu / Lsu<bytes/s>: throughput est.    |",
+    "| Lss: transport status                  | Lsr: show nominal row rate             |",
+    "|========================================|========================================|",
+    "| LINK: BLUETOOTH                                                                 |",
+    "|----------------------------------------|----------------------------------------|",
+    "| Lb / LB: BLE stop / start              | Lbm<0-3>: BLE mode (restarts BLE)      |",
+    "| Lbn<name>: next start, 21 ASCII chars  | 0 Fast, 1 LowPower,                    |",
+    "| Lbp<dBm>: TX power, -24..+9 dBm        | 2 LongRange, 3 Balanced                |",
+    "| Lbpd: restore mode default power       |                                        |",
+    "| Lba / Lba<n>: decimation 1..255        | Lbu / Lbu<bytes/s>: throughput est.    |",
+    "| Lbs: transport status                  | Lbr: show nominal row rate             |",
+    "| Lsu, Lbu: 500..4000000 bytes/s         |                                        |",
+  };
+  static_assert((sizeof(rows) / sizeof(rows[0]) + 6) *
+                (sizeof(border) + sizeof(REPLY_PREFIX)) <= REPLY_BYTES,
+                "Reserve enough space for the entire help menu");
+  replyLine(output, REPLY_QUERY, "%s", border);
+  replyLine(output, REPLY_QUERY, "| MediBrick Temperature Firmware %-48s |", FIRMWARE_VERSION);
+  replyLine(output, REPLY_QUERY, "%s", border);
+  for (const auto& row : rows) replyLine(output, REPLY_QUERY, "%s", row);
+  replyLine(output, REPLY_QUERY, "%s", border);
+  replyLine(output, REPLY_QUERY, "ADC input ranges: g0 %s, g1 %s, g2 %s, g3 %s.",
+        ATTEN_TABLE[0].range, ATTEN_TABLE[1].range, ATTEN_TABLE[2].range, ATTEN_TABLE[3].range);
+  replyLine(output, REPLY_QUERY, "Save settings with Ps to restore them at boot.");
 }
 
 // Parse up to n numbers separated by commas/spaces, returns the number parsed
@@ -970,7 +1760,7 @@ int parseNumbers(const char* p, double* out, int n) {
     if (*p == '\0') break;
     char* end;
     double v = strtod(p, &end);
-    if (end == p) return -1;   // not a number
+    if (end == p || !isfinite(v)) return -1;
     out[count++] = v;
     p = end;
   }
@@ -978,85 +1768,137 @@ int parseNumbers(const char* p, double* out, int n) {
   return (*p == '\0') ? count : -1;   // trailing garbage is an error
 }
 
-void handleGeneralCommand(char c) {
+bool parseIntegerInRange(const char* text, double& value, double minimum, double maximum) {
+  return parseNumbers(text, &value, 1) == 1 && value >= minimum && value <= maximum && floor(value) == value;
+}
+
+void handleGeneralCommand(char c, Print& output, CommandSource source) {
   switch (c) {
-    case '?': helpMenu(); break;
-    case 's': printSettingsHeader(); break;
-    case 'i': printSystemInfo(); break;
+    case '?': helpMenu(output); break;
+    case 's': printSettingsHeader(output); break;
+    case 'i': printSystemInfo(output); break;
+    case 'T': printTemperatureQuery(output, false); break;
+    case 'm': replyLine(output, REPLY_QUERY, "m%u: %s | %s", settings.mode, modeName(settings.mode),
+                    measurement_running ? "running" : "stopped"); break;
+    case 'A': replyLine(output, REPLY_QUERY, "A%u: autostart %s", settings.autostart, settings.autostart ? "on" : "off"); break;
+    case 'l': replyLine(output, REPLY_QUERY, "l%u: logger level", settings.log_level); break;
     case 'z': {   // toggle data display
-      data_reporting = !data_reporting;
-      if (data_reporting && settings.data_out == 0) {   // no link selected: use all, or USB only if the BLE rate limit does not allow it
-        Settings next = settings;
-        next.data_out = DATA_OUT_ALL;
-        if (!applySettings(next)) { next.data_out = DATA_OUT_USB; applySettings(next); }
+      if (settings.data_out == 0) {
+        replyLine(output, LOG_LEVEL_ERROR, "Select a telemetry link with zS, zB or zA");
+        break;
       }
-      printDataOutputSettings();
+      setDataReporting(!data_reporting);
+      printDataOutputSettings(output, LOG_LEVEL_INFO);
       break;
     }
     case '.':
-      if (measurement_running) { stopMeasurement(); LOGln("Stopped"); }
-      else                     { LOGln(startMeasurement() ? "Started" : "Start failed, ADC configuration error"); }
-      break;
     case '>':
-      if (measurement_running) LOGln("Already running");
-      else                     LOGln(startMeasurement() ? "Started" : "Start failed, ADC configuration error");
+      if (measurement_running && c == '.') {
+        stopMeasurement();
+        replyLine(output, LOG_LEVEL_INFO, "Stopped");
+      } else if (measurement_running) replyLine(output, LOG_LEVEL_INFO, "Already running");
+      else if (startMeasurement()) replyLine(output, LOG_LEVEL_INFO, "Started");
+      else {
+        const auto& adc_driver = TemperatureAdc::driverDiagnostics();
+        if (adc_driver.fault_active) {
+          replyLine(output, LOG_LEVEL_ERROR, "ADC %s failed (%s %d)", adc_driver.operation,
+                    adc_driver.error.status, adc_driver.error.code);
+        } else replyLine(output, LOG_LEVEL_ERROR, "Start failed, ADC configuration error");
+      }
       break;
     case '<':
-      if (measurement_running) { stopMeasurement(); LOGln("Stopped"); }
-      else                     LOGln("Already stopped");
+      if (measurement_running) { stopMeasurement(); replyLine(output, LOG_LEVEL_INFO, "Stopped"); }
+      else                     replyLine(output, LOG_LEVEL_INFO, "Already stopped");
       break;
-    case 'x': LOGln("Rebooting"); Serial.flush(); ESP.restart(); break;
-    default:  LOGln("Unknown command '%c', ? for help", c); break;
+    case 'x':
+      replyLine(output, LOG_LEVEL_INFO, "Rebooting");
+      scheduleAction(CommandAction::Reboot, source);
+      break;
+    default:  replyLine(output, LOG_LEVEL_ERROR, "Unknown command '%c', ? for help", c); break;
   }
 }
 
-void handleParameterCommand(const char* cmd) {
+void handleParameterCommand(const char* cmd, CommandReply& output, CommandSource source);
+void handleParameterCommand(const char* cmd, CommandReply& output, CommandSource source) {
   const char* arg = cmd + 1;
   double v[4];
   Settings next = settings;   // candidate for settings that need checking against the limits
 
   switch (cmd[0]) {
+    case 'O': {
+      if (strcmp(cmd, "Oc") == 0) {
+        if (applied_oled_contrast >= 0) replyLine(output, REPLY_QUERY, "Oc%u selected, %d applied", settings.oled_contrast, applied_oled_contrast);
+        else replyLine(output, REPLY_QUERY, "Oc%u selected, active contrast unavailable", settings.oled_contrast);
+      } else if (cmd[1] != 'c' || !parseIntegerInRange(cmd + 2, v[0], 0, 255)) {
+        replyLine(output, LOG_LEVEL_ERROR, "Usage: Oc or Oc<0..255>");
+      } else if (!setOledContrast(static_cast<uint8_t>(v[0]))) {
+        replyLine(output, LOG_LEVEL_ERROR, "%s", last_failure);
+      } else {
+        settings.oled_contrast = static_cast<uint8_t>(v[0]);
+        replyLine(output, LOG_LEVEL_INFO, "Oc%u %s. Save with Ps.", settings.oled_contrast,
+                  display_available ? "applied" : "selected for OLED startup");
+      }
+      break;
+    }
+    case 'T':
+      if (strcmp(cmd, "Ts") == 0) printTemperatureQuery(output, true);
+      else replyLine(output, LOG_LEVEL_ERROR, "Usage: T or Ts");
+      break;
     case 'm': {
-      if (parseNumbers(arg, v, 1) != 1 || v[0] < MODE_VOLTAGE || v[0] > MODE_TEMPERATURE) { LOGln("Usage: m0 (voltage in mV), m1 (resistance in Ohm) or m2 (temperature in C)"); return; }
-      settings.mode = (uint8_t)v[0];
-      LOGln("Output: %s", modeName(settings.mode));
-      if (settings.half_bridge) LOGln("Half bridge mode (b1) always outputs ADC channel voltages in mV");
+      if (arg[0] < '0' || arg[0] > '4' || arg[1] != '\0') {
+        replyLine(output, LOG_LEVEL_ERROR, "Usage: m0 (stop), m1 (Ohm), m2 (C), m3 (bridge difference mV), m4 (ADC inputs mV)");
+        return;
+      }
+      const uint8_t mode = arg[0] - '0';
+      if (mode == MODE_STOP) {
+        stopMeasurement();
+        replyLine(output, LOG_LEVEL_INFO, "Stopped; selected mode is m%u", settings.mode);
+        break;
+      }
+      if ((settings.mode == MODE_HALF_BRIDGE) != (mode == MODE_HALF_BRIDGE)) {
+        next.mode = mode;
+        if (!applySettings(output, next, false)) break;
+      } else if (mode != settings.mode) {
+        settings.mode = mode;
+        usb_header_sent = ble_header_sent = false;
+        last_value_count = 0;
+      }
+      replyLine(output, LOG_LEVEL_INFO, "Output: %s", modeName(settings.mode));
       break;
     }
-    case 'b': {
-      if (parseNumbers(arg, v, 1) != 1 || (v[0] != 0 && v[0] != 1)) { LOGln("Usage: b0 (full bridge, channel pairs subtracted) or b1 (half bridge, every ADC channel as voltage)"); return; }
-      next.half_bridge = v[0] == 1;
-      if (applySettings(next)) { LOGln("%s bridge, %lu values per line", settings.half_bridge ? "Half" : "Full", (unsigned long)valuesPerLine(settings)); printLimits(settings); }
+    case 'A':
+      if ((arg[0] != '0' && arg[0] != '1') || arg[1] != '\0') { replyLine(output, LOG_LEVEL_ERROR, "Usage: A, A0 or A1"); return; }
+      settings.autostart = arg[0] - '0';
+      replyLine(output, LOG_LEVEL_INFO, "Autostart %s; save with Ps", settings.autostart ? "on" : "off");
       break;
-    }
     case 'c': {
-      if (parseNumbers(arg, v, 1) != 1 || (v[0] != 2 && v[0] != 4 && v[0] != 6)) { LOGln("Usage: c2, c4 or c6 (ADC channels, 2 per thermistor)"); return; }
+      if (parseNumbers(arg, v, 1) != 1 || (v[0] != 2 && v[0] != 4 && v[0] != 6)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: c2, c4 or c6 (ADC channels, 2 per thermistor)"); return; }
       next.channels = (uint8_t)v[0];
-      if (applySettings(next)) { LOGln("ADC channels %u (%u thermistors)", settings.channels, settings.channels / 2); printLimits(settings); }
+      if (applySettings(output, next)) { replyLine(output, LOG_LEVEL_INFO, "ADC channels %u (%u thermistors)", settings.channels, settings.channels / 2); printLimits(output, LOG_LEVEL_INFO, settings); }
       break;
     }
     case 'w': {
-      if (parseNumbers(arg, v, 1) != 1 || (v[0] != 0 && v[0] != 1)) { LOGln("Usage: w0 (I2C off) or w1 (I2C on)"); return; }
+      if (parseNumbers(arg, v, 1) != 1 || (v[0] != 0 && v[0] != 1)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: w0 (I2C off) or w1 (I2C on)"); return; }
       next.i2c = (v[0] == 1);
-      if (applySettings(next)) LOGln("I2C %s", settings.i2c ? "on" : "off");
+      if (applySettings(output, next)) replyLine(output, LOG_LEVEL_INFO, "I2C %s", settings.i2c ? "on" : "off");
       break;
     }
     case 'f': {
-      if (parseNumbers(arg, v, 1) != 1 || v[0] < 1 || v[0] > 65535) { LOGln("Usage: f<Hz>"); return; }
+      if (!parseIntegerInRange(arg, v[0], 1, 65535)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: f<Hz>"); return; }
       next.out_rate = (uint16_t)v[0];
-      if (applySettings(next)) { LOGln("Output rate %u Hz, bin size %u, ADC rate %lu Hz", settings.out_rate, settings.bin_size, (unsigned long)settings.channels * settings.out_rate * settings.bin_size); printLimits(settings); }
+      if (applySettings(output, next)) { replyLine(output, LOG_LEVEL_INFO, "Output rate %u Hz, bin size %u, ADC rate %lu Hz", settings.out_rate, settings.bin_size, (unsigned long)settings.channels * settings.out_rate * settings.bin_size); printLimits(output, LOG_LEVEL_INFO, settings); }
       break;
     }
     case 'n': {
-      if (parseNumbers(arg, v, 1) != 1 || v[0] < 1 || v[0] > 65535) { LOGln("Usage: n<bin>"); return; }
+      if (!parseIntegerInRange(arg, v[0], 1, 65535)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: n<bin>"); return; }
       next.bin_size = (uint16_t)v[0];
-      if (applySettings(next, false)) LOGln("Bin size %u, ADC rate %lu Hz", settings.bin_size, (unsigned long)settings.channels * settings.out_rate * settings.bin_size);
+      if (applySettings(output, next, false)) replyLine(output, LOG_LEVEL_INFO, "Bin size %u, ADC rate %lu Hz", settings.bin_size, (unsigned long)settings.channels * settings.out_rate * settings.bin_size);
       break;
     }
     case 'z': {   // data output links
       uint8_t mask = settings.data_out;
       bool report = data_reporting;
-      if (cmd[2] != '\0') { LOGln("Data reporting commands must be exactly two characters"); return; }
+      if (cmd[2] != '\0') { replyLine(output, LOG_LEVEL_ERROR, "Data reporting commands must be exactly two characters"); return; }
       switch (cmd[1]) {
         case 's': mask &= (uint8_t)~DATA_OUT_USB; break;                 // USB off
         case 'b': mask &= (uint8_t)~DATA_OUT_BLE; break;                 // BLE off
@@ -1064,186 +1906,271 @@ void handleParameterCommand(const char* cmd) {
         case 'S': mask |= DATA_OUT_USB; report = true; break;            // USB on
         case 'B': mask |= DATA_OUT_BLE; report = true; break;            // BLE on
         case 'A': mask = DATA_OUT_ALL;  report = true; break;            // both on
-        default:  LOGln("Unknown data reporting command, z[s|b|a] switch off, z[S|B|A] switch on USB, BLE, all"); return;
+        default:  replyLine(output, LOG_LEVEL_ERROR, "Unknown data reporting command, z[s|b|a] switch off, z[S|B|A] switch on USB, BLE, all"); return;
       }
       if (mask == 0) report = false;
-      next.data_out = mask;
-      if (applySettings(next)) { data_reporting = report; printDataOutputSettings(); printLimits(settings); }
+      const uint8_t changed_links = settings.data_out ^ mask;
+      if (changed_links & DATA_OUT_USB) usb_rows_until_telemetry = 0;
+      if (changed_links & DATA_OUT_BLE) ble_rows_until_telemetry = 0;
+      settings.data_out = mask;
+      setDataReporting(report);
+      printDataOutputSettings(output, LOG_LEVEL_INFO);
       break;
     }
     case 'L': {
-      if (cmd[1] == 's') {   // serial baud rate, applied at next boot
-        if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 9600 || v[0] > 2000000) { LOGln("Usage: Ls<baud>, 9600..2000000"); return; }
-        settings.serial_baud = (uint32_t)v[0];
-        LOGln("Serial baud rate %lu, save with Ps and reboot with x to apply, then reconnect the terminal at the new rate", (unsigned long)settings.serial_baud);
+      if (strcmp(cmd, "Lq") == 0) {
+        printAdcWaitStatus(output);
         break;
       }
-      if (cmd[1] == 'n') {   // BLE name, kept as typed (case and inner spaces), applied at next boot
-        const char* name = cmd + 2;
+      if (cmd[1] == 'q') {
+        if (strcmp(cmd, "Lq1") == 0) adc_wait_enabled = true;
+        else if (strcmp(cmd, "Lq0") == 0) adc_wait_enabled = false;
+        else if (strcmp(cmd, "Lqd") == 0) adc_wait_enabled = ADC_WAIT_DEFAULT_ENABLED;
+        else {
+          replyLine(output, LOG_LEVEL_ERROR, "Usage: Lq, Lq0 (poll), Lq1 (wait), Lqd (boot default)");
+          break;
+        }
+        replyLine(output, LOG_LEVEL_INFO, "ADC foreground wait %s until reboot", adc_wait_enabled ? "enabled" : "disabled");
+        break;
+      }
+      if (strcmp(cmd, "Li") == 0 || strcmp(cmd, "LI") == 0) {
+        const bool fast = cmd[1] == 'I';
+        const uint32_t hz = fast ? PANEL_I2C_FAST_HZ : PANEL_I2C_STANDARD_HZ;
+        if (i2c_started && !setPanelClock(hz)) {
+          replyLine(output, LOG_LEVEL_ERROR, "%s", last_failure);
+          break;
+        }
+        settings.i2c_fast = fast;
+        replyLine(output, LOG_LEVEL_INFO, "I2C clock %lu kHz %s. Save with Ps.",
+                  (unsigned long)(hz / 1000), i2c_started ? "applied" : "selected for panel startup");
+        break;
+      }
+      const bool usb = cmd[1] == 's';
+      const bool ble_link = cmd[1] == 'b';
+      if ((usb || ble_link) && cmd[2] == 'a') {
+        uint8_t& factor = usb ? settings.usb_decimation : settings.ble_decimation;
+        uint8_t& until_next = usb ? usb_rows_until_telemetry : ble_rows_until_telemetry;
+        if (cmd[3] == '\0') {
+          replyLine(output, REPLY_QUERY, "L%ca%u", cmd[1], factor);
+        } else if (!parseIntegerInRange(cmd + 3, v[0], 1, 255)) {
+          replyLine(output, LOG_LEVEL_ERROR, "Usage: L%ca or L%ca<1..255>", cmd[1], cmd[1]);
+        } else {
+          factor = static_cast<uint8_t>(v[0]);
+          until_next = 0;
+          replyLine(output, LOG_LEVEL_INFO, "L%ca%u. Save with Ps.", cmd[1], factor);
+        }
+        break;
+      }
+      if ((usb || ble_link) && cmd[2] == 'u') {
+        uint32_t& estimate = usb ? settings.usb_bps : settings.ble_bps;
+        if (cmd[3] == '\0') {
+          replyLine(output, REPLY_QUERY, "L%cu: %lu bytes/s estimated usable payload", cmd[1], (unsigned long)estimate);
+        } else if (!parseIntegerInRange(cmd + 3, v[0], 500, 4000000)) {
+          replyLine(output, LOG_LEVEL_ERROR, "Usage: L%cu or L%cu<500..4000000 bytes/s>", cmd[1], cmd[1]);
+        } else {
+          estimate = static_cast<uint32_t>(v[0]);
+          replyLine(output, LOG_LEVEL_INFO, "L%cu%lu bytes/s. Save with Ps.", cmd[1], (unsigned long)estimate);
+        }
+        break;
+      }
+      if ((usb || ble_link) && cmd[2] == 'r' && cmd[3] == '\0') {
+        const uint8_t factor = usb ? settings.usb_decimation : settings.ble_decimation;
+        replyLine(output, REPLY_QUERY, "L%cr: %.2f nominal rows/s (L%ca%u)", cmd[1],
+                  (double)settings.out_rate / factor, cmd[1], factor);
+        break;
+      }
+      if ((usb || ble_link) && cmd[2] == 's' && cmd[3] == '\0') {
+        printLinkStatus(output, usb);
+        if (ble_link && ble_on) output.printBleStats(ble);
+        break;
+      }
+      if (cmd[1] == 's') {   // serial baud rate, applied at next boot
+        if (!parseIntegerInRange(cmd + 2, v[0], 9600, 2000000)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: Ls<baud>, 9600..2000000"); return; }
+        settings.serial_baud = (uint32_t)v[0];
+        replyLine(output, LOG_LEVEL_INFO, "Serial baud rate %lu, save with Ps and reboot with x to apply, then reconnect the terminal at the new rate", (unsigned long)settings.serial_baud);
+        break;
+      }
+      if (ble_link && cmd[2] == 'n') {   // BLE name, applied at the next radio start
+        const char* name = cmd + 3;
         while (*name == ' ' || *name == '\t') name++;
         const size_t n = strlen(name);
-        bool ok = n > 0 && n <= BLE_NAME_MAX;
-        for (size_t i = 0; ok && i < n; i++) ok = (name[i] >= 0x20 && name[i] < 0x7F);
-        if (!ok) { LOGln("Usage: Ln<name>, 1..%d printable ASCII characters", BLE_NAME_MAX); return; }
-        strlcpy(settings.ble_name, name, sizeof(settings.ble_name));
-        LOGln("BLE name '%s', save with Ps and reboot with x to apply", settings.ble_name);
-        break;
-      }
-      if (cmd[1] == 'b' && cmd[2] == 's' && cmd[3] == '\0') {   // Lbs: status of the BLE library (printed on USB)
-        if (ble_on) ble.printStats(Serial);
-        else        LOGln("BLE is stopped");
+        if (!isPrintableBleName(name, n)) {
+          replyLine(output, LOG_LEVEL_ERROR, "Usage: Lbn<name> with printable ASCII characters");
+          return;
+        }
+        strlcpy(settings.ble_name, name, BLE_NAME_LIMIT + 1);
+        if (n > BLE_NAME_LIMIT) replyLine(output, LOG_LEVEL_WARN, "BLE name shortened to '%s'", settings.ble_name);
+        replyLine(output, LOG_LEVEL_INFO, "BLE name '%s' applies at the next radio start. Save with Ps.", settings.ble_name);
         break;
       }
       if ((cmd[1] == 'b' || cmd[1] == 'B') && cmd[2] == '\0') {   // Lb: BLE stop, LB: BLE start now; the boot default is saved with Ps
         settings.ble_en = (cmd[1] == 'B');
         if (settings.ble_en) {
-          bleStart();
-          LOGln(ble_on ? "BLE started as '%s', save with Ps to start it at boot" : "BLE start failed", settings.ble_name);
+          if (bleStart()) replyLine(output, LOG_LEVEL_INFO, "BLE enabled as '%s', save with Ps", settings.ble_name);
+          else replyLine(output, LOG_LEVEL_ERROR, "BLE start failed");
         } else {
-          LOGln("BLE stopped, save with Ps to keep it off after a reboot");   // before the stop: this may be the reply to a BLE command
-          bleStop();
+          replyLine(output, LOG_LEVEL_INFO, "BLE stopping, save with Ps to keep it off after reboot");
+          scheduleAction(CommandAction::StopBle, source);
         }
         break;
       }
-      if (cmd[1] == 'm') {   // BLE mode, BLE is restarted if it runs
-        if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 0 || v[0] > 3 || v[0] != floor(v[0])) { LOGln("Usage: Lm0 Fast, Lm1 LowPower, Lm2 LongRange, Lm3 Balanced"); return; }
+      if (ble_link && cmd[2] == 'm') {   // BLE mode, BLE is restarted if it runs
+        if (!parseIntegerInRange(cmd + 3, v[0], 0, 3)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: Lbm0 Fast, Lbm1 LowPower, Lbm2 LongRange, Lbm3 Balanced"); return; }
         settings.ble_mode = (uint8_t)v[0];
-        LOGln("BLE mode = %s, %s", bleModeName(settings.ble_mode), ble_on ? "BLE restarts" : "save with Ps");   // before the restart: this may be the reply to a BLE command
-        if (ble_on) { bleStop(); bleStart(); }
+        const bool restart = ble_on && settings.ble_mode != active_ble_config.mode;
+        replyLine(output, LOG_LEVEL_INFO, "BLE mode = %s, %s", bleModeName(settings.ble_mode),
+                  restart ? "BLE restarts" : ble_on ? "already active" : "save with Ps");
+        if (restart) scheduleAction(CommandAction::RestartBle, source);
         break;
       }
-      if (cmd[1] == 't') {   // BLE transmit power
-        const bool autoPwr = (cmd[2] == 'a' && cmd[3] == '\0');
-        if (!autoPwr && (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < BLE_PWR_MIN || v[0] > BLE_PWR_MAX || v[0] != floor(v[0]))) {
-          LOGln("Usage: Lt<%d..%d dBm>, Lta = default power of the BLE mode", BLE_PWR_MIN, BLE_PWR_MAX); return;
+      if (ble_link && cmd[2] == 'p') {   // BLE transmit power
+        const bool autoPwr = (cmd[3] == 'd' && cmd[4] == '\0');
+        if (!autoPwr && !parseIntegerInRange(cmd + 3, v[0], BLE_PWR_MIN, BLE_PWR_MAX)) {
+          replyLine(output, LOG_LEVEL_ERROR, "Usage: Lbp<%d..%d dBm>, Lbpd = default power of the BLE mode", BLE_PWR_MIN, BLE_PWR_MAX); return;
+        }
+        if (ble_on && !autoPwr && !NimBLEDevice::setPower((int8_t)v[0], PWR_ALL)) {
+          replyLine(output, LOG_LEVEL_ERROR, "Failed to apply BLE transmit power");
+          return;
         }
         settings.ble_pwr = autoPwr ? (int8_t)BLE_PWR_AUTO : (int8_t)v[0];
-        if (autoPwr) LOGln("BLE power = default of the mode, %s", ble_on ? "BLE restarts" : "save with Ps");
-        else         LOGln("BLE power = %d dBm, %s", settings.ble_pwr, ble_on ? "applied now" : "save with Ps");
-        if (ble_on && autoPwr) { bleStop(); bleStart(); }
-        else if (ble_on)       ble.setPower(settings.ble_pwr, PWR_ALL);
+        if (autoPwr) replyLine(output, LOG_LEVEL_INFO, "BLE power = default of the mode, %s", ble_on ? "BLE restarts" : "save with Ps");
+        else         replyLine(output, LOG_LEVEL_INFO, "BLE power = %d dBm, %s", settings.ble_pwr, ble_on ? "applied now" : "save with Ps");
+        if (ble_on && autoPwr) scheduleAction(CommandAction::RestartBle, source);
+        else if (ble_on)       active_ble_config.power = settings.ble_pwr;
         break;
       }
-      const bool usb = (cmd[1] == 'u');
-      if ((!usb && cmd[1] != 'r') || parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 500 || v[0] > 4000000) { LOGln("Usage: Lu<bytes/s> or Lr<bytes/s>, 500..4000000. Lb, Lm, Lt, Lta, Lbs, Ln, Ls: BLE and serial, see ?"); return; }
-      if (usb) next.usb_bps = (uint32_t)v[0]; else next.ble_bps = (uint32_t)v[0];
-      if (applySettings(next)) { LOGln("%s limit %lu bytes/s", usb ? "USB" : "BLE", (unsigned long)(usb ? settings.usb_bps : settings.ble_bps)); printLimits(settings); }
+      replyLine(output, LOG_LEVEL_ERROR, "Unknown link command '%s', send ? for help", cmd);
       break;
     }
     case 'l': {
-      if (parseNumbers(arg, v, 1) != 1 || v[0] < LOG_LEVEL_DEBUG || v[0] > LOG_LEVEL_NONE) { LOGln("Usage: l<0-5>  0 debug, 1 info, 2 warning, 3 error, 4 critical, 5 none"); return; }
+      if (!parseIntegerInRange(arg, v[0], LOG_LEVEL_DEBUG, LOG_LEVEL_NONE)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: l<0-5>  0 debug, 1 info, 2 warning, 3 error, 4 critical, 5 none"); return; }
       settings.log_level = (uint8_t)v[0];
-      applyLogLevel(settings.log_level);
-      switch (settings.log_level) {
-        case 0:
-          LOGln("Log level DEBUG: %u", settings.log_level);
-          break;
-        case 2:
-          LOGln("Log level WARNING: %u", settings.log_level);
-          break;
-        case 3:
-          LOGln("Log level ERRORS: %u", settings.log_level);
-          break;
-        case 4:
-          LOGln("Log level CRITICAL: %u", settings.log_level);
-          break;
-        case 5:
-          LOGln("Log level NONE: %u", settings.log_level);
-          break;
-        default:   // 1
-          LOGln("Log level INFO: %u", settings.log_level);
-          break;
-      }
+      logSetLevel(settings.log_level);
+      replyLine(output, LOG_LEVEL_INFO, "Log level %u", settings.log_level);
       break;
     }
     case 'g': {
-      if (parseNumbers(arg, v, 1) != 1 || v[0] < 0 || v[0] > 3) {
-        LOGln("Usage: g<0-3>  0:%s 1:%s 2:%s 3:%s", ATTEN_TABLE[0].range, ATTEN_TABLE[1].range,
+      if (!parseIntegerInRange(arg, v[0], 0, 3)) {
+        replyLine(output, LOG_LEVEL_ERROR, "Usage: g<0-3>  0:%s 1:%s 2:%s 3:%s", ATTEN_TABLE[0].range, ATTEN_TABLE[1].range,
               ATTEN_TABLE[2].range, ATTEN_TABLE[3].range);
         return;
       }
       next.atten = (uint8_t)v[0];
-      if (applySettings(next)) LOGln("Attenuation %u (%s)", settings.atten, ATTEN_TABLE[settings.atten].range);
+      if (applySettings(output, next)) replyLine(output, LOG_LEVEL_INFO, "Attenuation %u (%s)", settings.atten, ATTEN_TABLE[settings.atten].range);
       break;
     }
     case 'v': {
-      if (parseNumbers(arg, v, 1) != 1 || v[0] < 1000 || v[0] > 5000) { LOGln("Usage: v<mV>, 1000..5000"); return; }
+      if (!parseIntegerInRange(arg, v[0], 1000, 5000)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: v<mV>, 1000..5000"); return; }
       settings.v_in = (int32_t)v[0];
-      LOGln("Vin %ld mV", (long)settings.v_in);
+      last_value_count = 0;
+      replyLine(output, LOG_LEVEL_INFO, "Vin %ld mV", (long)settings.v_in);
       break;
     }
     case 'r': {
-      if (parseNumbers(arg, v, 4) != 4 || v[0] < 1 || v[0] > 3 || v[1] < 1 || v[2] < 1 || v[3] < 1) {
-        LOGln("Usage: r<thermistor 1..3>,<R1>,<R2>,<R3> resistors in Ohm"); return;
+      if (parseNumbers(arg, v, 4) != 4 || v[0] < 1 || v[0] > 3 || floor(v[0]) != v[0] ||
+          v[1] < 1 || v[1] > MAX_BRIDGE_RESISTOR || floor(v[1]) != v[1] ||
+          v[2] < 1 || v[2] > MAX_BRIDGE_RESISTOR || floor(v[2]) != v[2] ||
+          v[3] < 1 || v[3] > MAX_BRIDGE_RESISTOR || floor(v[3]) != v[3]) {
+        replyLine(output, LOG_LEVEL_ERROR, "Usage: r<thermistor 1..3>,<R1>,<R2>,<R3> resistors in Ohm"); return;
       }
       const int ch = (int)v[0] - 1;
       settings.r[ch][0] = (int32_t)v[1]; settings.r[ch][1] = (int32_t)v[2]; settings.r[ch][2] = (int32_t)v[3];
-      LOGln("Thermistor %d R1-3: %ld, %ld, %ld Ohm", ch + 1, (long)settings.r[ch][0], (long)settings.r[ch][1], (long)settings.r[ch][2]);
+      last_value_count = 0;
+      replyLine(output, LOG_LEVEL_INFO, "Thermistor %d R1-3: %ld, %ld, %ld Ohm", ch + 1, (long)settings.r[ch][0], (long)settings.r[ch][1], (long)settings.r[ch][2]);
       break;
     }
     case 'h': {
-      if (parseNumbers(arg, v, 3) != 3 || v[0] == 0 || v[1] == 0 || v[2] == 0) { LOGln("Usage: h<A>,<B>,<C>, e.g. h1.1e-3,2.37e-4,7.5e-8"); return; }
-      settings.sh[0] = (float)v[0]; settings.sh[1] = (float)v[1]; settings.sh[2] = (float)v[2];
-      LOGln("Steinhart-Hart A=%.10e B=%.10e C=%.10e", settings.sh[0], settings.sh[1], settings.sh[2]);
+      if (parseNumbers(arg, v, 3) != 3 || v[0] == 0 || v[1] == 0 || v[2] == 0) { replyLine(output, LOG_LEVEL_ERROR, "Usage: h<A>,<B>,<C>, e.g. h1.1e-3,2.37e-4,7.5e-8"); return; }
+      float coefficients[3];
+      for (int i = 0; i < 3; i++) {
+        if (fabs(v[i]) > FLT_MAX) { replyLine(output, LOG_LEVEL_ERROR, "Coefficient out of range"); return; }
+        coefficients[i] = (float)v[i];
+        if (coefficients[i] == 0.0f) { replyLine(output, LOG_LEVEL_ERROR, "Coefficient must be nonzero"); return; }
+      }
+      memcpy(settings.sh, coefficients, sizeof(coefficients));
+      last_value_count = 0;
+      replyLine(output, LOG_LEVEL_INFO, "Steinhart-Hart A=%.10e B=%.10e C=%.10e", settings.sh[0], settings.sh[1], settings.sh[2]);
       break;
     }
     case 'P': {
       if (cmd[1] == 's' && cmd[2] == '\0') {
-        LOGln(saveSettings() ? "Settings saved" : "Saving settings failed");
+        if (saveSettings()) replyLine(output, LOG_LEVEL_INFO, "Settings saved");
+        else replyLine(output, LOG_LEVEL_ERROR, "Saving settings failed");
       } else if (cmd[1] == 'l' && cmd[2] == '\0') {
-        Settings loaded = settings;
-        if (!readSettings(loaded)) { LOGln("No saved settings found"); return; }
-        if (!applySettings(loaded, false)) return;
-        applyLogLevel(settings.log_level);
-        LOGln("Settings loaded");
-        printSettings(settings);
+        Settings loaded;
+        bool ble_name_shortened;
+        const ProfileSource profile_source = readSettings(loaded, ble_name_shortened);
+        if (profile_source == ProfileSource::Defaults) { replyLine(output, LOG_LEVEL_ERROR, "No saved settings found"); return; }
+        if (profile_source == ProfileSource::Invalid) {
+          last_profile_result = last_failure = "Saved settings failed validation";
+          replyLine(output, LOG_LEVEL_ERROR, "%s", last_failure);
+          return;
+        }
+        requestProfile(output, source, loaded, false, ble_name_shortened);
       } else if (cmd[1] == 'd' && cmd[2] == '\0') {
         Settings stored; setDefaults(stored);
-        if (!readSettings(stored)) { LOGln("No saved settings found"); return; }
-        LOGln("Saved settings:");
-        printSettings(stored);
+        bool ble_name_shortened;
+        const ProfileSource source = readSettings(stored, ble_name_shortened);
+        if (source == ProfileSource::Defaults) { replyLine(output, REPLY_QUERY, "No saved settings found"); return; }
+        if (source == ProfileSource::Invalid) { replyLine(output, REPLY_QUERY, "Saved settings failed validation"); return; }
+        if (ble_name_shortened) replyLine(output, LOG_LEVEL_WARN, "Saved BLE name shortened to '%s'", stored.ble_name);
+        replyLine(output, REPLY_QUERY, "Saved settings:");
+        printSettings(output, REPLY_QUERY, stored);
       } else if (cmd[1] == 'c' && cmd[2] == '\0') {
-        LOGln(clearSettings() ? "Saved settings cleared, defaults apply after reboot" : "Clearing settings failed");
+        if (clearSettings()) replyLine(output, LOG_LEVEL_INFO, "Saved settings cleared, defaults apply after reboot");
+        else replyLine(output, LOG_LEVEL_ERROR, "Clearing settings failed");
       } else if (cmd[1] == 'r' && cmd[2] == '\0') {
         Settings defaults; setDefaults(defaults);
-        if (!applySettings(defaults, false)) return;
-        applyLogLevel(settings.log_level);
-        LOGln("Factory defaults loaded, use Ps to save them");
-        printSettings(settings);
+        requestProfile(output, source, defaults, true, false);
       } else {
-        LOGln("Usage: Ps (save), Pl (load), Pd (print saved), Pc (clear saved), Pr (reset to factory defaults)");
+        replyLine(output, LOG_LEVEL_ERROR, "Usage: Ps (save), Pl (load), Pd (print saved), Pc (clear saved), Pr (reset to factory defaults)");
       }
       break;
     }
     default:
-      LOGln("Unknown command '%s', ? for help", cmd);
+      replyLine(output, LOG_LEVEL_ERROR, "Unknown command '%s', ? for help", cmd);
       break;
   }
 }
 
-void processCommand(const char* input, CommandSource source) {
-  while (*input == ' ' || *input == '\t') input++;
-  char cmd[128];
-  size_t len = strnlen(input, sizeof(cmd) - 1);
-  memcpy(cmd, input, len);
-  cmd[len] = '\0';
-  while (len > 0 && (cmd[len - 1] == ' ' || cmd[len - 1] == '\t')) cmd[--len] = '\0';
-  if (len == 0) return;
-  logSetOutput(source == CommandSource::Ble ? (Print&)ble : (Print&)Serial);   // answer on the link the command came from
-  if (len == 1) handleGeneralCommand(cmd[0]);
-  else          handleParameterCommand(cmd);
+void serviceCommands(Stream& stream, LineReader<128>& reader, char* input, OutputQueue& queue, CommandSource source);
+void serviceCommands(Stream& stream, LineReader<128>& reader, char* input, OutputQueue& queue, CommandSource source) {
+  if (pending_action != CommandAction::None || queue.capacity() - queue.available() < REPLY_BYTES) return;
+  const bool from_ble = source == CommandSource::Ble;
+  if (from_ble && ble_session_changes.load() != handled_ble_session) return;
+
+  const auto result = reader.pollResult(stream, input, 128, COMMAND_BYTES_PER_PASS);
+  if (result == LineReader<128>::Result::Pending ||
+      (from_ble && ble_session_changes.load() != handled_ble_session)) return;
+
+  command_reply.clear();
+  if (result == LineReader<128>::Result::Rejected) {
+    replyLine(command_reply, LOG_LEVEL_ERROR, "Invalid or oversized command. Send ? for help.");
+  } else {
+    while (*input == ' ' || *input == '\t') ++input;
+    size_t length = strlen(input);
+    while (length && (input[length - 1] == ' ' || input[length - 1] == '\t')) input[--length] = '\0';
+    if (!length) return;
+    if (length == 1) handleGeneralCommand(input[0], command_reply, source);
+    else handleParameterCommand(input, command_reply, source);
+  }
+  if (!from_ble || ble_session_changes.load() == handled_ble_session) {
+    const size_t before = queue.available();
+    command_reply.enqueue(queue);
+    if (from_ble && queue.available() > before) ble_reply_through = queue.available();
+  }
 }
 
-// Boot helper - prints message and waits until timeout or user input
-void serialTrigger(const char* mess, int timeout) {
-  uint32_t startTime = millis();
-  LOGln("");
-  LOGln("%s", mess);
-  while (!Serial.available() && ((millis() - startTime) < timeout)) {
-    delay(100);
+void serialTrigger(uint32_t timeout_ms) {
+  if (timeout_ms == 0) return;
+  LOGln("Waiting up to %lu ms for terminal input", (unsigned long)timeout_ms);
+  const uint32_t started = millis();
+  while (!Serial.available() && millis() - started < timeout_ms) {
+    diagnostics.drain(usb_out_buff);
+    drainUsb();
+    delay(1);
   }
-  // Clear the serial input buffer
-  while (Serial.available()) { Serial.read(); }
+  for (int pending = Serial.available(); pending > 0; pending--) Serial.read();
 }
 
 /* ============================================================================================================================ */
@@ -1255,64 +2182,301 @@ void serialTrigger(const char* mess, int timeout) {
 // Battery gauge and OLED are on the I2C bus, they are only used while I2C is on (w1).
 /* ============================================================================================================================ */
 
+DriverError readGaugeRegister(uint8_t reg, uint16_t& value) {
+  Wire.beginTransmission(MAX1704x_ADDRESS);
+  const size_t written = Wire.write(reg);
+  const uint8_t status = Wire.endTransmission(written != 1);
+  if (status != 0) return {"Wire status", status};
+  if (written != 1) return {"bytes queued", static_cast<int>(written)};
+  const size_t received = Wire.requestFrom(MAX1704x_ADDRESS, 2);
+  if (received != 2) return {"bytes received", static_cast<int>(received)};
+  value = (uint16_t(Wire.read()) << 8) | uint8_t(Wire.read());
+  return {};
+}
+
+DriverError writeGaugeRegister(uint8_t reg, uint16_t value) {
+  Wire.beginTransmission(MAX1704x_ADDRESS);
+  const uint8_t data[] = {reg, uint8_t(value >> 8), uint8_t(value)};
+  const size_t written = Wire.write(data, sizeof(data));
+  const uint8_t status = Wire.endTransmission();
+  if (status != 0) return {"Wire status", status};
+  if (written != sizeof(data)) return {"bytes queued", static_cast<int>(written)};
+  return {};
+}
+
+void markGaugeUnavailable(uint32_t now_us, const char* operation, DriverError error) {
+  const bool fault = battery_available || gauge_startup != GaugeStartup::Probe;
+  gauge_driver.fail("MAX17048", operation, error, fault ? LOG_LEVEL_WARN : LOG_LEVEL_INFO);
+  if (fault) last_failure = "MAX17048 unavailable";
+  battery_available = false;
+  battery_sample_current = false;
+  battery_read_phase = 0;
+  battery_empty_timing = false;
+  gauge_startup = GaugeStartup::Probe;
+  last_gauge_attempt_us = now_us;
+  if (display_mode != DISPLAY_DATA) display_update_requested = true;
+}
+
+void markGaugeReady(uint32_t now_us) {
+  if (!gauge_driver.fault_active) LOGI("MAX17048 initialized and awake");
+  battery_available = true;
+  last_battery_us = now_us - BATTERY_UPDATE_INTERVAL_US;
+}
+
+// One checked Wire exchange per pass, including the MAX17048 wake sequence.
+bool serviceGaugeStartup(uint32_t now_us) {
+  if (battery_available) return false;
+  uint16_t value;
+  switch (gauge_startup) {
+    case GaugeStartup::Probe: {
+      if (now_us - last_gauge_attempt_us < PANEL_RETRY_US) return false;
+      const DriverError error = readGaugeRegister(MAX17043_VERSION, value);
+      if (error) markGaugeUnavailable(now_us, "read version", error);
+      else if (!(value & 0x0010)) markGaugeUnavailable(now_us, "probe", {"unexpected version", value});
+      else gauge_startup = GaugeStartup::ReadConfig;
+      break;
+    }
+    case GaugeStartup::ReadConfig: {
+      const DriverError error = readGaugeRegister(MAX17043_CONFIG, value);
+      if (error) markGaugeUnavailable(now_us, "read config", error);
+      else if (value & MAX17043_CONFIG_SLEEP) {
+        gauge_awake_config = value & ~MAX17043_CONFIG_SLEEP;
+        gauge_needs_mode_clear = true;
+        gauge_startup = GaugeStartup::ClearSleep;
+      } else if (gauge_needs_mode_clear) gauge_startup = GaugeStartup::ClearEnSleep;
+      else markGaugeReady(now_us);
+      break;
+    }
+    case GaugeStartup::ClearSleep: {
+      const DriverError error = writeGaugeRegister(MAX17043_CONFIG, gauge_awake_config);
+      if (error) markGaugeUnavailable(now_us, "clear sleep", error);
+      else gauge_startup = GaugeStartup::ClearEnSleep;
+      break;
+    }
+    case GaugeStartup::ClearEnSleep: {
+      const DriverError error = writeGaugeRegister(MAX17043_MODE, 0);
+      if (error) markGaugeUnavailable(now_us, "clear sleep enable", error);
+      else {
+        gauge_needs_mode_clear = false;
+        gauge_startup = GaugeStartup::VerifyAwake;
+      }
+      break;
+    }
+    case GaugeStartup::VerifyAwake: {
+      const DriverError error = readGaugeRegister(MAX17043_CONFIG, value);
+      if (error) markGaugeUnavailable(now_us, "verify wake", error);
+      else if (value & MAX17043_CONFIG_SLEEP) markGaugeUnavailable(now_us, "verify wake", {"sleep bit still set", value});
+      else markGaugeReady(now_us);
+      break;
+    }
+  }
+  return true;
+}
+
+DriverError writeOled(uint8_t control, const uint8_t* bytes, size_t length) {
+  Wire.beginTransmission(SCREEN_ADDRESS);
+  size_t written = Wire.write(control);
+  if (written == 1) written += Wire.write(bytes, length);
+  const uint8_t status = Wire.endTransmission();
+  if (status != 0) return {"Wire status", status};
+  if (written != length + 1) return {"bytes queued", static_cast<int>(written)};
+  return {};
+}
+
+void markOledUnavailable(const char* reason, const char* operation, DriverError error) {
+  oled_driver.fail("SSD1306", operation, error, reason ? LOG_LEVEL_WARN : LOG_LEVEL_INFO);
+  if (reason) last_failure = reason;
+  display_available = false;
+  applied_oled_contrast = -1;
+  oled_needs_enable = false;
+  oled_frame_known = false;
+  oled_offset = OLED_FRAME_BYTES;
+  last_oled_attempt_us = micros();
+}
+
+// The 128x32, internal-charge-pump initialization uses the same settings as
+// Adafruit_SSD1306::begin(), split into checked command groups. Drawing still
+// uses the library framebuffer, and each startup pass gets one Wire write.
+bool serviceOledStartup(uint32_t now_us) {
+  if (display_available) return false;
+  if (!oled_needs_enable) {
+    if (now_us - last_oled_attempt_us < PANEL_RETRY_US) return false;
+    const uint8_t setup[] = {
+      SSD1306_DISPLAYOFF, SSD1306_SETDISPLAYCLOCKDIV, 0x80,
+      SSD1306_SETMULTIPLEX, SCREEN_HEIGHT - 1, SSD1306_SETDISPLAYOFFSET, 0,
+      SSD1306_SETSTARTLINE, SSD1306_CHARGEPUMP, 0x14, SSD1306_MEMORYMODE, 0,
+      SSD1306_SEGREMAP | 1, SSD1306_COMSCANDEC, SSD1306_SETCOMPINS, 0x02,
+      SSD1306_SETPRECHARGE, 0xF1, SSD1306_SETVCOMDETECT, 0x40
+    };
+    const DriverError error = writeOled(0x00, setup, sizeof(setup));
+    if (error) markOledUnavailable(nullptr, "write setup", error);
+    else if (!display.allocateFrame()) {
+      markOledUnavailable("OLED framebuffer allocation failed", "allocate framebuffer",
+                          {esp_err_to_name(ESP_ERR_NO_MEM), ESP_ERR_NO_MEM});
+    }
+    else oled_needs_enable = true;
+    return true;
+  }
+
+  const uint8_t enable[] = {SSD1306_SETCONTRAST, settings.oled_contrast, SSD1306_DISPLAYALLON_RESUME,
+                            SSD1306_NORMALDISPLAY, SSD1306_DEACTIVATE_SCROLL, SSD1306_DISPLAYON};
+  const DriverError error = writeOled(0x00, enable, sizeof(enable));
+  if (error) {
+    markOledUnavailable("OLED startup command failed", "enable display", error);
+    return true;
+  }
+  display_available = true;
+  applied_oled_contrast = settings.oled_contrast;
+  oled_needs_enable = false;
+  last_oled_attempt_us = micros();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextWrap(false);
+  display_update_requested = true;
+  if (!oled_driver.fault_active) LOGI("SSD1306 initialized");
+  return true;
+}
+
+bool setOledContrast(uint8_t contrast) {
+  if (!display_available || applied_oled_contrast == contrast) return true;
+  const uint8_t command[] = {SSD1306_SETCONTRAST, contrast};
+  const DriverError error = writeOled(0x00, command, sizeof(command));
+  if (error) {
+    markOledUnavailable("OLED contrast write failed", "write contrast", error);
+    return false;
+  }
+  applied_oled_contrast = contrast;
+  return true;
+}
+
+bool setPanelClock(uint32_t hz) {
+  const uint32_t previous_hz = Wire.getClock();
+  if (previous_hz != hz && !Wire.setClock(hz)) {
+    const bool restored = previous_hz && Wire.setClock(previous_hz);
+    last_failure = restored ? "I2C clock change failed; previous clock restored" :
+                              "I2C clock change failed; previous clock could not be confirmed";
+    i2c_driver.fail("I2C", "set clock", {"Wire.setClock result", 0});
+    return false;
+  }
+  i2c_driver.recover("I2C");
+  return true;
+}
+
+void sendOledChunk() {
+  if (oled_offset == OLED_FRAME_BYTES) return;
+  const uint8_t* data = display.getBuffer() + oled_offset;
+  const uint8_t column = oled_offset % SCREEN_WIDTH;
+  const uint8_t page = oled_offset / SCREEN_WIDTH;
+  const size_t length = min(OLED_CHUNK_BYTES, size_t(SCREEN_WIDTH - column));
+  if (!oled_frame_known || memcmp(oled_last_frame + oled_offset, data, length) != 0) {
+    const uint8_t address[] = {SSD1306_PAGEADDR, page, page, SSD1306_COLUMNADDR, column, uint8_t(column + length - 1)};
+    const int64_t started_us = esp_timer_get_time();
+    const DriverError address_error = writeOled(0x00, address, sizeof(address));
+    const DriverError error = address_error ? address_error : writeOled(0x40, data, length);
+    max_oled_transfer_us = std::max(max_oled_transfer_us, esp_timer_get_time() - started_us);
+    if (error) {
+      markOledUnavailable("OLED frame transfer failed", address_error ? "set frame address" : "write frame data", error);
+      return;
+    }
+    last_oled_attempt_us = micros();
+    memcpy(oled_last_frame + oled_offset, data, length);
+  }
+  oled_offset += length;
+  if (oled_offset == OLED_FRAME_BYTES) {
+    oled_frame_known = true;
+    oled_driver.recover("SSD1306");
+  }
+}
+
+bool serviceOledPresence(uint32_t now_us) {
+  if (!display_available || now_us - last_oled_attempt_us < PANEL_RETRY_US) return false;
+  last_oled_attempt_us = now_us;
+  Wire.beginTransmission(SCREEN_ADDRESS);
+  const uint8_t status = Wire.endTransmission();
+  if (status != 0) markOledUnavailable("OLED presence check failed", "check presence", {"Wire status", status});
+  return true;
+}
+
+void clearBatterySample() {
+  cell_percent = cell_voltage = charge_rate_percent_per_hour = NAN;
+  last_battery_sample_us = 0;
+  battery_sample_current = false;
+  battery_empty_timing = false;
+}
+
 // Start Wire, battery gauge and display
-void startI2c() {
+bool startI2c() {
 #ifdef I2C_POWER
   gpio_hold_dis((gpio_num_t)I2C_POWER);
   pinMode(I2C_POWER, OUTPUT);
-  digitalWrite(I2C_POWER, HIGH);   // power to the STEMMA QT connector
+  digitalWrite(I2C_POWER, HIGH);
   delay(10);
 #endif
-  Wire.begin();
-  Wire.setClock(400000);
+  const uint32_t hz = panelClockHz(settings);
+  if (!Wire.begin(-1, -1, hz)) {
+    last_failure = "Panel I2C start failed";
+    i2c_driver.fail("I2C", "start", {"Wire.begin result", 0}, LOG_LEVEL_ERROR);
+    return false;
+  }
+  Wire.setTimeOut(PANEL_I2C_TIMEOUT_MS);
   i2c_started = true;
+  if (!setPanelClock(hz)) return false;
 
-  battery_available = lipo.begin();
-  if (battery_available) {
-    cell_percent = lipo.getSOC();
-    cell_voltage = lipo.getVoltage();
-    charge_rate_percent_per_hour = lipo.getChangeRate();
-    LOGI("MAX17048 initialized");
-  } else {
-    LOGI("MAX17048 not detected, battery monitoring disabled");
-  }
-
-  Wire.beginTransmission(SCREEN_ADDRESS);
-  const bool display_detected = (Wire.endTransmission() == 0);
-  display_available = display_detected && display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS, true, false);
-  if (display_available) {
-    display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.print("Display Starting...");
-    display.display();
-    display_update_requested = true;
-  } else {
-    LOGI("SSD1306 not detected, display disabled");
-  }
+  const uint32_t now_us = micros();
+  lipo.setWirePort(Wire);  // Retain the library's sleep command for shutdown.
+  clearBatterySample();
+  battery_available = false;
+  battery_read_phase = 0;
+  battery_low_logged = false;
+  gauge_startup = GaugeStartup::Probe;
+  gauge_needs_mode_clear = false;
+  last_gauge_attempt_us = now_us - PANEL_RETRY_US;
+  display_available = false;
+  applied_oled_contrast = -1;
+  oled_needs_enable = false;
+  oled_frame_known = false;
+  oled_offset = OLED_FRAME_BYTES;
+  last_oled_attempt_us = now_us - PANEL_RETRY_US;
+  return true;
 }
 
 // Stop battery gauge and display, release the I2C pins
-void stopI2c() {
-  if (display_available) { display.clearDisplay(); display.display(); display.ssd1306_command(SSD1306_DISPLAYOFF); }
+bool stopI2c() {
+  if (display_available) {
+    const uint8_t off = SSD1306_DISPLAYOFF;
+    const DriverError error = writeOled(0x00, &off, 1);
+    if (error) {
+      last_failure = "OLED power-off command failed";
+      oled_driver.fail("SSD1306", "turn off display", error);
+    }
+  }
   display_available = false;
+  applied_oled_contrast = -1;
   battery_available = false;
-  if (i2c_started) { Wire.end(); i2c_started = false; }
+  clearBatterySample();
+  oled_offset = OLED_FRAME_BYTES;
+  if (i2c_started) {
+    if (!Wire.end()) {
+      last_failure = "Panel I2C stop failed";
+      i2c_driver.fail("I2C", "stop", {"Wire.end result", 0}, LOG_LEVEL_ERROR);
+      return false;
+    }
+    i2c_started = false;
+  }
+  return true;
 }
 
-void syncI2c() {
-  if (settings.i2c && !i2c_started) startI2c();
-  else if (!settings.i2c && i2c_started) stopI2c();
+bool syncI2c() {
+  if (!settings.i2c) return !i2c_started || stopI2c();
+  if (!i2c_started) return startI2c();
+  return setPanelClock(panelClockHz(settings)) && setOledContrast(settings.oled_contrast);
 }
 
 // Output value of one sample for the display, same conversion as the data lines
 float displayValue(int16_t raw, int ch) {
-  if (settings.half_bridge || settings.mode == MODE_VOLTAGE) return (float)raw;
+  if (settings.mode == MODE_HALF_BRIDGE || settings.mode == MODE_VOLTAGE) return (float)raw;
   const int32_t R = calcres(raw, settings.v_in, settings.r[ch][0], settings.r[ch][1], settings.r[ch][2]);
   if (settings.mode == MODE_RESISTANCE) return (float)R;
-  const int16_t T = calctemp(R, settings.sh[0], settings.sh[1], settings.sh[2]);
-  return (T < 0 || T > 5000) ? NAN : float(T) / 100.0f;
+  return calctemp(R, settings.sh[0], settings.sh[1], settings.sh[2]);
 }
 
 void drawBatteryIndicator(int x, int y, float percent) {
@@ -1336,18 +2500,67 @@ void drawChargingIndicator(int x, int y, int width, int height, float percent_pe
   else             display.fillRect(x + width + 2, y + 2, inner, height - 4, SSD1306_WHITE);
 }
 
+void drawStatusScreen() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  switch (boot_report.wake_reason) {
+    case ESP_SLEEP_WAKEUP_UNDEFINED: display.print("Boot status"); break;
+    case ESP_SLEEP_WAKEUP_EXT0:
+    case ESP_SLEEP_WAKEUP_GPIO:      display.print("Wake: button"); break;
+    default:
+      display.print("Wake cause: ");
+      display.print(static_cast<int>(boot_report.wake_reason));
+      break;
+  }
+
+  display.setCursor(0, 8);
+  display.print("ADC: ");
+  if (TemperatureAdc::driverDiagnostics().fault_active) display.print("fault");
+  else if (measurement_running) {
+    display.print(last_value_count ? "running m" : "waiting m");
+    display.print(settings.mode);
+  } else display.print("stopped");
+
+  display.setCursor(0, 16);
+  display.print("BLE: ");
+  if (!ble_on) display.print(settings.ble_en ? "unavailable" : "off");
+  else if (ble.isSubscribed()) display.print("subscribed");
+  else display.print(ble.isConnected() ? "connected" : "advertising");
+
+  display.setCursor(0, 24);
+  switch (batterySampleState(micros())) {
+    case BatterySampleState::Missing: display.print("Gauge: missing"); break;
+    case BatterySampleState::Stale:   display.print("Gauge: stale"); break;
+    case BatterySampleState::Fresh:
+      if (cell_voltage <= 2.5f) display.print("Battery: absent");
+      else {
+        display.print("Battery: ");
+        display.print(cell_percent, 0);
+        display.print("%");
+      }
+      break;
+  }
+}
+
 void drawBatteryScreen() {
   display.clearDisplay();
+  display.setTextSize(1);
+  const auto state = batterySampleState(micros());
+  if (state != BatterySampleState::Fresh || cell_voltage <= 2.5f) {
+    display.setCursor(0, 0);
+    display.print(state == BatterySampleState::Stale ? "Gauge stale" :
+                  state == BatterySampleState::Missing ? "Gauge missing" : "No battery");
+    return;
+  }
   drawBatteryIndicator(BAT_X, BAT_Y, cell_percent);
   drawChargingIndicator(CHRG_X, CHRG_Y, BAT_W / 2, BAT_H - 2, charge_rate_percent_per_hour, 10.0f);
-  display.setTextSize(1);
   display.setCursor(BAT_X + BAT_W + 4, CHRG_Y + 3);
   if (isfinite(charge_rate_percent_per_hour)) { display.print(charge_rate_percent_per_hour, 1); display.print("%/hr"); }
   else                                        { display.print("rate n/a"); }
   display.setCursor(BAT_X + BAT_W + 4, BAT_Y + 4);
   if (isfinite(cell_percent)) { display.print(cell_percent, 0); display.print("%"); }
   else                        { display.print("bat n/a"); }
-  display.display();
 }
 
 // Run state and unit in the top row, then the latest value of every thermistor (3 rows, a second column for more than 3 values)
@@ -1357,132 +2570,290 @@ void drawMeasurementScreen() {
   display.setCursor(0, 0);
   display.print(measurement_running ? "Measuring" : "Stopped");
   display.setCursor(70, 0);
-  display.print((settings.half_bridge || settings.mode == MODE_VOLTAGE) ? "mV" : (settings.mode == MODE_RESISTANCE) ? "Ohm" : "degC");
-  if (battery_available && isfinite(cell_percent) && cell_percent < BATTERY_LOW_PERCENT) { display.setCursor(100, 0); display.print("LOW"); }
-  const int n = settings.half_bridge ? settings.channels : settings.channels / 2;
+  display.print((settings.mode == MODE_HALF_BRIDGE || settings.mode == MODE_VOLTAGE) ? "mV" : (settings.mode == MODE_RESISTANCE) ? "Ohm" : "degC");
+  if (batterySampleState(micros()) == BatterySampleState::Fresh && cell_voltage > 2.5f && cell_percent < BATTERY_LOW_PERCENT) {
+    display.setCursor(100, 0);
+    display.print("LOW");
+  }
+  const int n = valuesPerLine(settings);
+  const bool stale = esp_timer_get_time() - TemperatureAdc::statistics().last_bin_us > cachedBinMaxAgeUs();
+  const bool show_degrees = settings.mode == MODE_TEMPERATURE;
   for (int i = 0; i < n && i < 6; i++) {
     display.setCursor((i / 3) * 64, 8 * (1 + i % 3));
     display.print(i + 1);
     display.print(": ");
-    if (measurement_running && i < last_value_count && isfinite(last_values[i])) {
-      if (settings.mode == MODE_TEMPERATURE && !settings.half_bridge) display.print(last_values[i], 2);
-      else                                                              display.print((long)last_values[i]);
-    } else {
-      display.print("--");
+    const char* state = !measurement_running ? "STOPPED" : i >= last_value_count ? "MISSING" : stale ? "STALE" : nullptr;
+    char field[8];
+    if (!state) {
+      const float value = displayValue(last_bin_raw[i], i);
+      if (!isfinite(value) || (settings.mode == MODE_RESISTANCE && value <= 0)) {
+        state = "INVALID";
+      } else if (show_degrees) {
+        if (snprintf(field, sizeof(field), "%7.2f", value) >= int(sizeof(field))) state = "RANGE";
+      } else if (snprintf(field, sizeof(field), "%7.0f", value) >= int(sizeof(field))) {
+        state = "RANGE";
+      }
     }
+    if (state) snprintf(field, sizeof(field), "%7s", state);
+    display.print(field);
   }
-  display.display();
 }
 
-void enterDeepSleep(const char* reason) {
-#if defined(CONFIG_IDF_TARGET_ESP32C5)
-  const esp_err_t wake_error = esp_sleep_enable_ext1_wakeup_io(1ULL << BUTTON_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
-  if (wake_error != ESP_OK) {
-    LOGE("Cannot configure button wakeup: %s", esp_err_to_name(wake_error));
-    return;
-  }
+bool usbHostPresent() {
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 1
+  return Serial.isPlugged();
+#else
+  return false; // This USB mode cannot distinguish a host from a charger.
 #endif
-  LOGln("%s, entering deep sleep, press the button to wake up", reason);
-  stopMeasurement();
-  if (display_available) {   // show the reason for a moment
+}
+
+bool wakeButtonReleased() {
+  return button_state == HIGH && digitalRead(BUTTON_PIN) == HIGH &&
+         micros() - last_button_change_us >= BUTTON_DEBOUNCE_US;
+}
+
+void enterDeepSleep(const char* reason, bool low_battery) {
+  if (pending_action != CommandAction::None || (low_battery && !wakeButtonReleased())) return;
+  sleep_low_battery = low_battery;
+  scheduleAction(CommandAction::Sleep, CommandSource::Usb);
+  LOGI("%s, preparing deep sleep. Press the button after shutdown to wake up.", reason);
+  if (display_available) {
     display.clearDisplay();
     display.setTextSize(1);
     display.setCursor(0, 0);
     display.print("Sleeping...");
     display.setCursor(0, 8);
     display.print(reason);
-    display.display();
-    delay(800);
-    display.ssd1306_command(SSD1306_DISPLAYOFF);
+    oled_offset = 0;
+    oled_frame_known = false; // The notice can replace a partially sent frame.
   }
-  if (battery_available) { lipo.sleep(); }
-  Serial.flush();
-  bleStop();
-#ifdef NEOPIXEL_POWER
-  pinMode(NEOPIXEL_POWER, OUTPUT);
-  digitalWrite(NEOPIXEL_POWER, LOW);
-  gpio_hold_en((gpio_num_t)NEOPIXEL_POWER);
+}
+
+esp_err_t configureButtonWake() {
+  const auto pin = (gpio_num_t)BUTTON_PIN;
+#if defined(CONFIG_IDF_TARGET_ESP32C5)
+  // A falling edge wakes on a new press, even if the pin was low at sleep entry.
+  const esp_err_t error = gpio_set_pull_mode(pin, GPIO_PULLUP_ONLY);
+  if (error != ESP_OK) return error;
+  return esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(1ULL << BUTTON_PIN,
+                                                           ESP_GPIO_WAKEUP_GPIO_NEGEDGE);
+#else
+  esp_err_t error = rtc_gpio_init(pin);
+  if (error == ESP_OK) error = rtc_gpio_set_direction(pin, RTC_GPIO_MODE_INPUT_ONLY);
+  if (error == ESP_OK) error = rtc_gpio_pulldown_dis(pin);
+  if (error == ESP_OK) error = rtc_gpio_pullup_en(pin);
+  if (error != ESP_OK) return error;
+  return esp_sleep_enable_ext0_wakeup(pin, 0);
+#endif
+}
+
+void restoreWakeButton() {
+#if defined(CONFIG_IDF_TARGET_ESP32C5)
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+  gpio_wakeup_disable_on_hp_periph_powerdown_sleep((gpio_num_t)BUTTON_PIN);
+  gpio_hold_dis((gpio_num_t)BUTTON_PIN);
+#else
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+  rtc_gpio_deinit((gpio_num_t)BUTTON_PIN);
+#endif
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  button_state = button_raw_state = digitalRead(BUTTON_PIN);
+  button_ignore_release = button_state == LOW;
+  last_button_change_us = micros();
+}
+
+#if defined(ARDUINO_ESP32C5_THING_PLUS)
+esp_err_t enablePeripheralPower() {
+  // Set up the output before releasing the sleep hold.
+  esp_err_t error = gpio_set_level(PERIPHERAL_POWER_PIN, HIGH);
+  if (error == ESP_OK) error = gpio_set_direction(PERIPHERAL_POWER_PIN, GPIO_MODE_OUTPUT);
+  if (error == ESP_OK) error = gpio_hold_dis(PERIPHERAL_POWER_PIN);
+  if (error == ESP_OK) delay(10); // Allow 3.3V_P to settle before starting the panel.
+  return error;
+}
+#endif
+
+esp_err_t tryEnterSleep() {
+  esp_err_t error = configureButtonWake();
+  if (error != ESP_OK) return error;
+#if !defined(CONFIG_IDF_TARGET_ESP32C5)
+  const auto wake_pin = (gpio_num_t)BUTTON_PIN;
+  if (rtc_gpio_get_level(wake_pin) != HIGH) return ESP_ERR_SLEEP_REJECT;
 #endif
 #ifdef I2C_POWER
   digitalWrite(I2C_POWER, LOW);
-  gpio_hold_en((gpio_num_t)I2C_POWER);
+  error = gpio_hold_en((gpio_num_t)I2C_POWER);
+  if (error != ESP_OK) return error;
+#endif
+#ifdef NEOPIXEL_POWER
+  pinMode(NEOPIXEL_POWER, OUTPUT);
+  digitalWrite(NEOPIXEL_POWER, LOW);
+  error = gpio_hold_en((gpio_num_t)NEOPIXEL_POWER);
+  if (error != ESP_OK) return error;
+#endif
+#if defined(ARDUINO_ESP32C5_THING_PLUS)
+  error = gpio_set_level(PERIPHERAL_POWER_PIN, LOW);
+  if (error == ESP_OK) error = gpio_hold_en(PERIPHERAL_POWER_PIN);
+  if (error != ESP_OK) return error;
 #endif
 #if (defined(NEOPIXEL_POWER) || defined(I2C_POWER)) && !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
   gpio_deep_sleep_hold_en();
 #endif
-  // Button is released at this point, wake up when it is pressed (low)
 #if !defined(CONFIG_IDF_TARGET_ESP32C5)
-  rtc_gpio_init((gpio_num_t)BUTTON_PIN);
-  rtc_gpio_set_direction((gpio_num_t)BUTTON_PIN, RTC_GPIO_MODE_INPUT_ONLY);
-  rtc_gpio_pulldown_dis((gpio_num_t)BUTTON_PIN);
-  rtc_gpio_pullup_en((gpio_num_t)BUTTON_PIN);
-  esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, 0);
+  if (rtc_gpio_get_level(wake_pin) != HIGH) return ESP_ERR_SLEEP_REJECT;
 #endif
-  delay(20);
-  esp_deep_sleep_start();
+  return esp_deep_sleep_try_to_start();  // Returns only when sleep is rejected.
 }
 
-// Debounced button: short press switches the screen, long press (on release) goes to deep sleep
+void finishShutdown(bool sleep) {
+  if (sleep && sleep_low_battery && (!wakeButtonReleased() || usbHostPresent())) {
+    last_failure = "Sleep canceled: wake input held or USB host connected";
+    LOGW("%s", last_failure);
+    display_update_requested = true;
+    battery_empty_timing = false;
+    return;
+  }
+  const bool was_running = measurement_running;
+  const bool was_i2c_started = i2c_started;
+  const bool was_ble_on = ble_on;
+  const BleRadioConfig previous_radio = active_ble_config;
+  stopMeasurement();
+  if (sleep && battery_available) {
+    uint16_t config;
+    const int sleep_result = lipo.sleep();
+    const DriverError error = sleep_result != 0 ? DriverError{"MAX17048 sleep result", sleep_result}
+                                                : readGaugeRegister(MAX17043_CONFIG, config);
+    if (error) gauge_driver.fail("MAX17048", "enter sleep", error);
+    else if (!(config & MAX17043_CONFIG_SLEEP)) {
+      gauge_driver.fail("MAX17048", "verify sleep", {"sleep bit clear", config});
+    }
+  }
+  const bool bus_stopped = stopI2c();
+  bleStop();
+  if (!sleep) {
+    ESP.restart();
+    return;
+  }
+  const esp_err_t error = bus_stopped ? tryEnterSleep() : ESP_ERR_INVALID_STATE;
+
+  restoreWakeButton();
+#if (defined(NEOPIXEL_POWER) || defined(I2C_POWER)) && !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
+  gpio_deep_sleep_hold_dis();
+#endif
+#ifdef NEOPIXEL_POWER
+  gpio_hold_dis((gpio_num_t)NEOPIXEL_POWER);
+  pinMode(NEOPIXEL_POWER, INPUT);
+#endif
+#ifdef I2C_POWER
+  gpio_hold_dis((gpio_num_t)I2C_POWER);
+#endif
+#if defined(ARDUINO_ESP32C5_THING_PLUS)
+  const bool peripheral_power_restored = enablePeripheralPower() == ESP_OK;
+#else
+  const bool peripheral_power_restored = true;
+#endif
+  const bool panel_restored = !was_i2c_started || startI2c(); // The foreground resumes optional-device startup.
+  const bool adc_restored = !was_running || startMeasurement();
+  const bool radio_restored = !was_ble_on || bleStart(previous_radio);
+  last_failure = peripheral_power_restored && adc_restored && radio_restored && panel_restored ?
+      "Sleep rejected; previous run state restored" : "Sleep rejected; hardware recovery incomplete";
+  LOGE("%s (%s)", last_failure, esp_err_to_name(error));
+}
+
+// A tap changes the page on release. A long hold starts shutdown while pressed.
 void serviceButton(uint32_t now) {
   const int reading = digitalRead(BUTTON_PIN);
   if (reading != button_raw_state) { button_raw_state = reading; last_button_change_us = now; }
-  if (button_raw_state == button_state || (now - last_button_change_us) < BUTTON_DEBOUNCE_US) return;
-  button_state = button_raw_state;
-  if (button_state == LOW) { button_pressed_us = now; return; }
-  if (button_ignore_release) { button_ignore_release = false; return; }
-  if ((now - button_pressed_us) >= BUTTON_LONG_PRESS_US) {
-    enterDeepSleep("Long press");
-  } else if (display_available) {
-    display_mode = (display_mode == DISPLAY_BATTERY) ? DISPLAY_DATA : DISPLAY_BATTERY;
-    display_update_requested = true;
+  if (now - last_button_change_us < BUTTON_DEBOUNCE_US) return;
+  if (button_raw_state != button_state) {
+    button_state = button_raw_state;
+    if (button_state == LOW) {
+      button_pressed_us = last_button_change_us;
+    } else {
+      if (!button_ignore_release && !shutdownPending() && display_available) {
+        switch (display_mode) {
+          case DISPLAY_STATUS:  display_mode = DISPLAY_BATTERY; break;
+          case DISPLAY_BATTERY: display_mode = DISPLAY_DATA; break;
+          case DISPLAY_DATA:    display_mode = DISPLAY_STATUS; break;
+        }
+        display_update_requested = true;
+      }
+      button_ignore_release = false;
+    }
+  }
+  if (button_state == LOW && !button_ignore_release && pending_action == CommandAction::None &&
+      now - button_pressed_us >= BUTTON_LONG_PRESS_US) {
+    button_ignore_release = true;
+    enterDeepSleep("Long press", false);
   }
 }
 
-// Battery gauge readings and display refresh. A refresh is slow, so while measuring only the slow timer is used.
-void serviceBatteryAndDisplay(uint32_t now) {
-  if (battery_available && (now - last_battery_us) >= BATTERY_UPDATE_INTERVAL_US) {
-    last_battery_us = now;
-    const float rate = lipo.getChangeRate();
-    const float pct  = lipo.getSOC();
-    const float volt = lipo.getVoltage();
-    if (isfinite(rate)) charge_rate_percent_per_hour = rate;
-    if (isfinite(pct))  cell_percent = pct;
-    if (isfinite(volt)) cell_voltage = volt;
-
-    static bool low_logged = false;
-    const bool low = isfinite(cell_percent) && cell_percent < BATTERY_LOW_PERCENT;
-    if (low && !low_logged) LOGW("Low battery: %.0f %%", cell_percent);
-    low_logged = low;
-
-    // Battery empty: shut down to protect the battery and to avoid a brown-out of the 3.3 V rail. Not while a USB host is
-    // plugged in (Serial.isPlugged(), a power-only charger has no host) and not while the battery charges. The condition
-    // has to hold for BATTERY_SHUTDOWN_HOLD_MS. A voltage below 2.5 V is a gauge without battery and is ignored.
-#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 1
-    const bool usb_host = Serial.isPlugged();
-#else
-    const bool usb_host = false;                    // can not tell with this USB mode or board, only the charge rate is used
-#endif
-    const bool charging = isfinite(charge_rate_percent_per_hour) && charge_rate_percent_per_hour > 0.0f;
-    const bool empty = (isfinite(cell_percent) && cell_percent <= BATTERY_SHUTDOWN_PERCENT) ||
-                       (isfinite(cell_voltage) && cell_voltage > 2.5f && cell_voltage <= BATTERY_SHUTDOWN_VOLT);
-    static uint32_t empty_since_ms = 0;
-    const uint32_t now_ms = millis();
-    if (!empty || usb_host || charging) {
-      empty_since_ms = 0;
-    } else if (empty_since_ms == 0) {
-      empty_since_ms = now_ms | 1UL;                // |1: never 0, 0 means "not empty"
-      LOGW("Battery empty (%.0f %%, %.2f V), shutting down in %lu s unless USB or a charger is connected", cell_percent, cell_voltage, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
-    } else if (now_ms - empty_since_ms >= BATTERY_SHUTDOWN_HOLD_MS) {
-      enterDeepSleep("Battery empty");
-    }
+// Return true when this pass used the bus for one gauge register.
+bool serviceBattery(uint32_t now) {
+  if (!battery_available || (!battery_read_phase && (now - last_battery_us) < BATTERY_UPDATE_INTERVAL_US)) return false;
+  static constexpr uint8_t registers[] = {MAX17043_VCELL, MAX17043_SOC, MAX17048_CRATE};
+  const int64_t started_us = esp_timer_get_time();
+  const DriverError error = readGaugeRegister(registers[battery_read_phase], battery_raw[battery_read_phase]);
+  max_gauge_read_us = std::max(max_gauge_read_us, esp_timer_get_time() - started_us);
+  if (error) {
+    static const char* const operations[] = {"read voltage", "read charge", "read charge rate"};
+    markGaugeUnavailable(now, operations[battery_read_phase], error);
+    return true;
   }
+  if (++battery_read_phase < sizeof(registers)) return true;
+  battery_read_phase = 0;
+  last_battery_us = now;
+  if (batterySampleState(now) != BatterySampleState::Fresh) battery_empty_timing = false;
+  cell_voltage = battery_raw[0] * 0.000078125f;
+  cell_percent = battery_raw[1] / 256.0f;
+  charge_rate_percent_per_hour = int16_t(battery_raw[2]) * 0.208f;
+  last_battery_sample_us = now;
+  battery_sample_current = true;
+  gauge_driver.recover("MAX17048");
+
+  const bool battery_present = cell_voltage > 2.5f;
+  const bool low = battery_present && cell_percent < BATTERY_LOW_PERCENT;
+  if (low && !battery_low_logged) LOGW("Low battery: %.0f %%", cell_percent);
+  battery_low_logged = low;
+  const bool empty = battery_present && (cell_percent <= BATTERY_SHUTDOWN_PERCENT || cell_voltage <= BATTERY_SHUTDOWN_VOLT);
+  const uint32_t now_ms = millis();
+  if (!empty || usbHostPresent() || charge_rate_percent_per_hour > 0.0f) {
+    battery_empty_timing = false;
+  } else if (!battery_empty_timing) {
+    battery_empty_timing = true;
+    battery_empty_since_ms = now_ms;
+    LOGW("Battery empty (%.0f %%, %.2f V), shutting down in %lu s unless USB or a charger is connected",
+         cell_percent, cell_voltage, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
+  } else if (now_ms - battery_empty_since_ms >= BATTERY_SHUTDOWN_HOLD_MS) {
+    enterDeepSleep("Battery empty", true);
+  }
+  return true;
+}
+
+uint32_t displayIntervalUs() {
+  return display_mode == DISPLAY_DATA ? DISPLAY_DATA_UPDATE_INTERVAL_US : DISPLAY_BATTERY_UPDATE_INTERVAL_US;
+}
+
+void serviceBatteryAndDisplay(uint32_t now) {
+  if (!i2c_started) return;
+  if (!shutdownPending() && (serviceBattery(now) || serviceGaugeStartup(now) || serviceOledStartup(now))) return;
   if (!display_available) { display_update_requested = false; return; }
-  const uint32_t interval = (display_mode == DISPLAY_DATA) ? DISPLAY_DATA_UPDATE_INTERVAL_US : DISPLAY_BATTERY_UPDATE_INTERVAL_US;
-  if (display_update_requested || (now - last_display_us) >= interval) {
+  if (oled_offset != OLED_FRAME_BYTES) {
+    sendOledChunk();
+    return;
+  }
+  if (shutdownPending() || serviceOledPresence(now)) return;
+  if (display_update_requested || (now - last_display_us) >= displayIntervalUs()) {
     last_display_us = now;
     display_update_requested = false;
-    if (display_mode == DISPLAY_DATA) drawMeasurementScreen();
-    else                              drawBatteryScreen();
+    const int64_t started_us = esp_timer_get_time();
+    switch (display_mode) {
+      case DISPLAY_STATUS:  drawStatusScreen(); break;
+      case DISPLAY_BATTERY: drawBatteryScreen(); break;
+      case DISPLAY_DATA:    drawMeasurementScreen(); break;
+    }
+    max_screen_render_us = std::max(max_screen_render_us, esp_timer_get_time() - started_us);
+    oled_offset = 0;
   }
 }
 
@@ -1503,6 +2874,12 @@ void setup() {
 #ifdef NEOPIXEL_POWER
   gpio_hold_dis((gpio_num_t)NEOPIXEL_POWER);
 #endif
+#if defined(CONFIG_IDF_TARGET_ESP32C5)
+  gpio_hold_dis((gpio_num_t)BUTTON_PIN);
+#endif
+#if defined(ARDUINO_ESP32C5_THING_PLUS)
+  if (enablePeripheralPower() != ESP_OK) last_failure = "Peripheral power GPIO setup failed";
+#endif
   if (rtc_gpio_is_valid_gpio((gpio_num_t)BUTTON_PIN)) rtc_gpio_deinit((gpio_num_t)BUTTON_PIN);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   button_raw_state = button_state = digitalRead(BUTTON_PIN);
@@ -1514,37 +2891,54 @@ void setup() {
   Serial.setTxBufferSize(4096);   // must be before begin(), more room for the data between two passes of the main loop
 #endif
   Serial.begin(BAUDRATE);
-  serialTrigger(waitmsg, 5000); // Wait for Serial to be ready
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+  // Retry short USB writes from the output queue. Waiting inside the USB
+  // driver can stall the foreground BLE pump when the monitor is not reading.
+  Serial.setTxTimeoutMs(0);
+#endif
 
   // Logging level ---------------
-  AudioLogger::instance().begin(Serial, AudioLogger::Warning); // Debug, Warning, Info, Error
-  logSetOutput(Serial);
+  logSetOutput(diagnostics);
+  serialTrigger(SERIAL_TRIGGER_TIMEOUT_MS);
 
   // Settings -------------------
   setDefaults(settings);
-  const bool loaded = readSettings(settings);
-  applyLogLevel(settings.log_level);
+  bool ble_name_shortened;
+  boot_report.profile = readSettings(settings, ble_name_shortened);
+  boot_report.wake_reason = esp_sleep_get_wakeup_cause();
+  if (boot_report.wake_reason != ESP_SLEEP_WAKEUP_UNDEFINED) display_mode = DISPLAY_STATUS;
+  boot_report.autostart = settings.autostart;
+  boot_report.ble_requested = settings.ble_en;
+  logSetLevel(settings.log_level);
+  if (ble_name_shortened) LOGW("Saved BLE name shortened to '%s'", settings.ble_name);
 #if !defined(ARDUINO_USB_CDC_ON_BOOT) || !ARDUINO_USB_CDC_ON_BOOT   // native USB CDC has no baud rate
   if (settings.serial_baud != BAUDRATE) Serial.updateBaudRate(settings.serial_baud);
 #endif
-  if (loaded) LOGI("Loaded saved settings");
-  else        LOGI("No saved settings, using defaults");
+  if (boot_report.profile == ProfileSource::Invalid) {
+    last_failure = "Saved profile failed validation";
+    LOGW("Saved profile failed validation, using defaults");
+  }
 
   // Battery and display ----------
-  syncI2c();
+  if (syncI2c() && i2c_started) {
+    for (int step = 0; step < 5 && serviceGaugeStartup(micros()); ++step) {}
+    for (int step = 0; step < 2 && serviceOledStartup(micros()); ++step) {}
+  }
 
   // BLE Serial -----------------
-  if (settings.ble_en) bleStart();
-  else                 LOGI("BLE is off (LB starts it)");
-
-  // ADC ------------------------
-  // Calibrated readings from ESP32 ADC are in units of milli Volts
-  LOGI("Configuring ADC for %s: %u thermistors, ADC rate %lu Hz", SYS.name, settings.channels / 2, (unsigned long)settings.channels * settings.out_rate * settings.bin_size);
-  if (startMeasurement()) {
-    LOGI("ADC configured");
+  if (settings.ble_en) {
+    boot_report.ble_started = bleStart();
+    if (!boot_report.ble_started) LOGE("BLE initialization failed");
   } else {
-    LOGE("ADC configuration failed");
-    while(1) {delay(50);}
+    LOGI("BLE is off (LB starts it)");
+  }
+
+  boot_report.gauge_found = battery_available;
+  boot_report.display_found = display_available;
+
+  if (settings.autostart) {
+    boot_report.adc_started = startMeasurement();
+    if (!boot_report.adc_started && !TemperatureAdc::driverDiagnostics().fault_active) LOGE("ADC start failed; use i for status and > to retry");
   }
   LOGI("Send ? for the command menu");
 }
@@ -1553,86 +2947,121 @@ void setup() {
 // Main Loop
 /* ============================================================================================================================ */
 
+void processAdcBins(const TemperatureAdc::Batch& batch) {
+  if (batch.bins == 0) return;
+  const int values = batch.values_per_bin;
+  const int16_t* last = batch.samples + (batch.bins - 1) * values;
+  last_value_count = min(values, 6);
+  memcpy(last_bin_raw, last, last_value_count * sizeof(*last));
+  const uint8_t streaming_links = telemetryLinks();
+  if (streaming_links) {
+    const int16_t* sample_buffer = batch.samples;
+
+    for (size_t i = 0; i < batch.bins; ++i, sample_buffer += values) {
+      uint8_t due = 0;
+      if ((streaming_links & DATA_OUT_USB) && telemetryRowDue(settings.usb_decimation, usb_rows_until_telemetry)) due |= DATA_OUT_USB;
+      if ((streaming_links & DATA_OUT_BLE) && telemetryRowDue(settings.ble_decimation, ble_rows_until_telemetry)) due |= DATA_OUT_BLE;
+      if (!due) continue;
+      int n = 0;
+      const auto append = [&](const char* format, auto... values) {
+        if (n < 0 || static_cast<size_t>(n) >= sizeof(out_text_buffer)) return;
+        const int written = snprintf(out_text_buffer + n, sizeof(out_text_buffer) - n, format, values...);
+        n = written < 0 ? -1 : n + written;
+      };
+      for (int ch = 0; ch < values; ch++) {
+        const char* sep = (ch > 0) ? ", " : "";
+        if (settings.mode == MODE_HALF_BRIDGE || settings.mode == MODE_VOLTAGE) {
+          append("%s%d", sep, sample_buffer[ch]);
+        } else {
+          int32_t T_R = calcres(sample_buffer[ch], settings.v_in, settings.r[ch][0], settings.r[ch][1], settings.r[ch][2]); // resistance in Ohm
+          if (settings.mode == MODE_RESISTANCE) {
+            append("%s%ld", sep, (long)T_R);
+          } else {
+            const float T = calctemp(T_R, settings.sh[0], settings.sh[1], settings.sh[2]);
+            append("%s%5.2f", sep, T);
+          }
+        }
+      }
+      append("\r\n");
+      if (n > 0 && static_cast<size_t>(n) < sizeof(out_text_buffer)) queueLine(due, out_text_buffer, n);
+      else ++formatted_lines_dropped;
+    }
+  }
+}
+
+bool canWaitAfterAdcRead() {
+  if (!adcFrameAllowsWait() || pending_action != CommandAction::None || Serial.available() ||
+      (Serial && usb_out_buff.available()) || ble_waiting_for_disconnect ||
+      ble_session_changes.load() != handled_ble_session) return false;
+
+  const uint32_t now_us = micros();
+  if (bleSessionReady()) {
+    if (ble.getRxUsed() || ble.getTxUsed()) return false;
+    const size_t queued = ble_out_buff.available();
+    // Telemetry that is still batching has no send work until it fills or expires.
+    if (queued && (!batchBleTelemetry() || !ble_batch_started_us || queued >= BLE_BATCH_BYTES ||
+                   now_us - ble_batch_started_us >= BLE_BATCH_MAX_WAIT_US - ADC_WAIT_TICK_US)) return false;
+  }
+  if (button_raw_state != button_state ||
+      (button_state == LOW && !button_ignore_release &&
+       now_us - button_pressed_us >= BUTTON_LONG_PRESS_US - ADC_WAIT_TICK_US)) return false;
+  if (i2c_started) {
+    if (battery_read_phase || (!battery_available && gauge_startup != GaugeStartup::Probe) || oled_needs_enable) return false;
+    if (battery_available && now_us - last_battery_us >= BATTERY_UPDATE_INTERVAL_US - ADC_WAIT_TICK_US) return false;
+    if (display_available && (oled_offset != OLED_FRAME_BYTES || display_update_requested ||
+                              now_us - last_display_us >= displayIntervalUs() - ADC_WAIT_TICK_US)) return false;
+  }
+  return true;
+}
+
 void loop() {
+  // Drain available ADC data before command handlers, formatting, or panel I²C.
+  // Consume these bins with the acquisition settings in effect when they were read.
+  const auto batch = measurement_running ? TemperatureAdc::readBins() : TemperatureAdc::Batch{};
+  refreshUsbSession();
+  refreshBleSession();
+  serviceTelemetryHeaders();
+  processAdcBins(batch);
 
-  // Commands -------------------
-  if (ble_on && ble_lr.poll(ble, ble_input_buff, sizeof(ble_input_buff))) {
-    processCommand(ble_input_buff, CommandSource::Ble);
+  if (bleSessionReady()) {
+    serviceCommands(ble, ble_lr, ble_input_buff, ble_out_buff, CommandSource::Ble);
   }
-  if (serial_lr.poll(Serial, serial_input_buff, sizeof(serial_input_buff))) {
-    processCommand(serial_input_buff, CommandSource::Usb);
-  }
+  serviceCommands(Serial, serial_lr, serial_input_buff, usb_out_buff, CommandSource::Usb);
 
-  // Button, battery, display ----
   const uint32_t now_us = micros();
   serviceButton(now_us);
   serviceBatteryAndDisplay(now_us);
 
-  // Data -----------------------
-  if (measurement_running) {
-    // Read what the conversion stream has ready (the ADC read does not wait), this can be anything from nothing to several output samples
-    size_t bytes_read = convertedStream().readBytes((uint8_t*) process_buffer, buffer_bytes);
-    if (bytes_read > 0 && display_available) {   // latest sample for the display, also when data reporting is off
-      const int values = valuesPerLine(settings);
-      const size_t n_lines = bytes_read / M_BYTES_PER_SAMPLE / values;
-      if (n_lines > 0) {
-        const int16_t* last = (const int16_t*) process_buffer + (n_lines - 1) * values;
-        last_value_count = values > 6 ? 6 : values;
-        for (int ch = 0; ch < last_value_count; ch++) last_values[ch] = displayValue(last[ch], ch);
-      }
-    }
-    if (bytes_read > 0 && data_reporting) {   // when data reporting is off the data is read and discarded
-      const int num_thermistors = valuesPerLine(settings);   // half bridge: one value per ADC channel, always voltage
-      const size_t lines = bytes_read / M_BYTES_PER_SAMPLE / num_thermistors;
-      int16_t* sample_buffer = (int16_t*) process_buffer;
-
-      for (size_t i = 0; i < lines; i++) {
-        size_t n = 0;
-        for (int ch = 0; ch < num_thermistors; ch++) {
-          const char* sep = (ch > 0) ? ", " : "";
-          if (settings.half_bridge || settings.mode == MODE_VOLTAGE) {
-            n += snprintf(out_text_buffer + n, sizeof(out_text_buffer) - n, "%s%d", sep, sample_buffer[ch]);
-          } else {
-            int32_t T_R = calcres(sample_buffer[ch], settings.v_in, settings.r[ch][0], settings.r[ch][1], settings.r[ch][2]); // resistance in Ohm
-            if (settings.mode == MODE_RESISTANCE) {
-              n += snprintf(out_text_buffer + n, sizeof(out_text_buffer) - n, "%s%ld", sep, (long)T_R);
-            } else {
-              int16_t T = calctemp(T_R, settings.sh[0], settings.sh[1], settings.sh[2]);   // Temperature in centi degrees
-              // Calibration is valid between 0 and 50C
-              float T_f = (T < 0 || T > 5000) ? NAN : float(T)/100.;
-              n += snprintf(out_text_buffer + n, sizeof(out_text_buffer) - n, "%s%5.2f", sep, T_f);
-            }
-          }
-        }
-        n += snprintf(out_text_buffer + n, sizeof(out_text_buffer) - n, "\r\n");
-        queueLine(out_text_buffer, n);
-        sample_buffer += num_thermistors;
-      }
-    }
-  }
-
   // Output ---------------------
+  if (pending_action != CommandAction::Reboot) diagnostics.drain(usb_out_buff);
   drainUsb();
+  refreshBleSession();
   drainBle();
+  if (ble_on && !ble_waiting_for_disconnect && ble_session_changes.load() == handled_ble_session) ble.update();
+  serviceCommandAction();
 
   // BLE watchdog: a client is subscribed, the BLE output buffer is at least half full and no byte went out for BLE_STALL_MS.
-  // The BLE sender is stuck (e.g. after an overload), restart BLE; the client has to connect again.
+  // Close the stalled connection so the client can reconnect.
   static uint32_t ble_progress_ms = 0, ble_last_bytes = 0;
   const uint32_t now_ms = millis();
-  if (!ble_on || !ble.isSubscribed() || ble_bytes_sent != ble_last_bytes || ble_out_buff.available() < OUT_BUFFER_SIZE / 2) {
+  sampleSystemResources(now_ms);
+  if (pending_action != CommandAction::None || !bleSessionReady() ||
+      ble_bytes_sent != ble_last_bytes || ble_out_buff.available() < (OUT_BUFFER_SIZE - REPLY_BYTES) / 2) {
     ble_last_bytes = ble_bytes_sent;
     ble_progress_ms = now_ms;
   } else if (now_ms - ble_progress_ms > BLE_STALL_MS) {
-    LOGW("BLE transmit stalled, restarting BLE (connect the client again)");
-    bleStop();
-    bleStart();
-    ble_stall_restarts++;
+    LOGW("BLE transmit stalled, disconnecting the peer");
+    requestBlePeerClose();
+    ++ble_stall_disconnects;
     ble_last_bytes = ble_bytes_sent;
     ble_progress_ms = now_ms;
   }
 
   if (!measurement_running) delay(1);   // idle, give other tasks time
-  else                      yield();
+  else if (adc_wait_enabled && batch.bins == 0 && canWaitAfterAdcRead()) {
+    ++adc_wait_count;
+    vTaskDelay(1);
+  } else yield();
 }
 
 /* ============================================================================================================================ */
@@ -1649,31 +3078,27 @@ int32_t calcres(
   int32_t R2,    // Resistor 2 in Wheatstone bridge in Ohms
   int32_t R3     // Resistor 3 in Wheatstone bridge in Ohms
 ) {
-  // Implemented with integer math: We need to use uint64_t because resistors are 10,000 Ohm and Vin is 3,300 mV resulting in numbers larger than int32_t (32,000)
-  int64_t numerator = int64_t(R3) * ( (int64_t(Vin) * R2) - (int64_t(Vdiff) * (R1 + R2)) );
-  int64_t denominator = (int64_t(Vin) * R1) + (int64_t(Vdiff) * (R1 + R2));
+  // Use signed 64-bit intermediates for bridge products and negative voltage differences.
+  int64_t numerator = int64_t(R3) * ( (int64_t(Vin) * R2) + (int64_t(Vdiff) * (R1 + R2)) );
+  int64_t denominator = (int64_t(Vin) * R1) - (int64_t(Vdiff) * (R1 + R2));
   if (denominator == 0) return 0;
-  int32_t R4 = int32_t(numerator / denominator);
-  return int32_t(R4);
+  const int64_t resistance = numerator / denominator;
+  if (resistance < INT32_MIN || resistance > INT32_MAX) return 0;
+  return int32_t(resistance);
 }
 
 // Calculate the temperature based on measured component values and manufacturer data: https://en.wikipedia.org/wiki/Steinhart%E2%80%93Hart_equation
-// This is optimized to use minimal number of floating point operations and to avoid integer overflow
-int16_t calctemp(
+// Returns degrees Celsius, or NAN for invalid resistance or temperatures outside the calibrated range.
+float calctemp(
   int32_t R,     // Resistance in Ohm
   float A,       // Steinhart-Hart Coefficient A
   float B,       // Steinhart-Hart Coefficient B
   float C        // Steinhart-Hart Coefficient C
 ) {
-  if (R <= 0) return -1; // invalid resistance, reported as NAN by the caller
-  // Steinhart-Hart Equation
-  float lnR = log(float(R));
-  //LOGD("R4: %d, %f", Rr, lnR);
-  float Tinv = (A + (B * lnR) + (C * (lnR * lnR * lnR)));
-  //LOGD("Tinv %f", Tinv );
-  float T = 1.0 / Tinv;
-  T -= 273.15; // Convert Kelvin to Centigrade
-  //LOGD("T %f", T);
-  //LOGD("T %d", int16_t(T*100.0));  
-  return int16_t(T * 100.0); // Convert temperature to centidegrees Celsius
+  if (R <= 0) return NAN;
+  const float lnR = logf(float(R));
+  const float Tinv = A + (B * lnR) + (C * (lnR * lnR * lnR));
+  const float T = 1.0f / Tinv - 273.15f;
+  // Calibration is valid between 0 and 50 degrees Celsius.
+  return (T >= -50.0f && T <= 150.0f) ? T : NAN;
 }
