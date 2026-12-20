@@ -61,6 +61,15 @@ constexpr uint8_t kPressureOsrSetting = 3; // 8x
 
 constexpr uint8_t kWakeButton = 12; // Active low, Feather D12
 
+namespace Power
+{
+// Stock Activity has no VBUS sense. Set to 37 (Feather MI) only with a
+// dedicated, active-high 3.3 V VBUS detector and with SPI MISO unused.
+constexpr int8_t kUsbSense = -1;
+constexpr float kShutdownVoltage = 3.30f;
+constexpr float kRestartVoltage = 3.50f;
+}
+
 namespace Gnss
 {
 enum class Receiver { None, MaxM10s, ZedF9p };

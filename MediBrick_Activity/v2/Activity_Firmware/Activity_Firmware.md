@@ -105,7 +105,7 @@ BLE is off by default. Send `LB` over USB, then connect to **MediBrickActivity**
 | `Ls<baud>` | Set the host UART rate for the next boot, from 9600 to 2000000 baud. Save with `Ps` and reboot with `x` when using a UART bridge. |
 | `Li` / `LI` | Set the shared I²C bus to 100 kHz / 400 kHz. Save with `Ps` to use the selected speed at boot. |
 | `Lw0` / `Lw1` / `Lw2` | Use the default 2 ms panel and gauge I²C timeout, or override it with 1 ms or 2 ms for the current session. |
-| `Lp` / `Lp0` / `Lp1` | Show, pause, or resume routine OLED and battery-gauge I²C service for the current session. |
+| `Lp` / `Lp0` / `Lp1` | Show, pause, or resume OLED I²C service for the current session. Battery polling stays active. |
 | `Lir` | Restart the I²C controller and report released line levels and address probe results. |
 | `Lq` / `Lq0` / `Lq1` / `Lqd` | Show the data-ready wait, turn it off or on for the current session, or restore the mode default. |
 | `l` / `l<0–5>` | Show or set the diagnostic log level from debug through none. |
@@ -114,7 +114,7 @@ The defaults are Balanced mode, automatic transmit power, and one sensor row per
 
 Unsubscribing or disconnecting discards that subscription's partial commands and queued replies and telemetry. If notification bytes may still be in the controller when the client unsubscribes, the firmware disconnects the peer. Five seconds of queued BLE output with no notification submission progress also triggers peer disconnect. The BLE host stays active in both cases. Reconnect and subscribe to resume output. Acquisition and USB service continue during recovery.
 
-Explicit stop, radio restart, reboot, and sleep allow up to one second for output on the issuing link to drain. A connected BLE peer then gets up to 1.5 seconds to disconnect before the firmware cancels the transition. The live BLE mode and power setting remain visible, and the firmware continues asking the unresponsive peer to close. A live profile can apply its acquisition and non-radio settings before a radio transition fails. Check `i` or `Lbs` for the live radio state and last transition failure. If NimBLE remains initialized after shutdown, the firmware requires a USB reboot before another BLE start or sleep attempt.
+Explicit stop, radio restart, reboot, and manual sleep allow up to one second for output on the issuing link to drain. A connected BLE peer then gets up to 1.5 seconds to disconnect before the firmware cancels the transition. The live BLE mode and power setting remain visible, and the firmware continues asking the unresponsive peer to close. A live profile can apply its acquisition and non-radio settings before a radio transition fails. Check `i` or `Lbs` for the live radio state and last transition failure. If NimBLE remains initialized after shutdown, the firmware requires a USB reboot before another BLE start or manual sleep attempt.
 
 Existing clients can still use `Ln` → `Lbn`, `Lm` → `Lbm`, `Lt` → `Lbp`, `Lta` → `Lbpd`, `Lr` → `Lir`, and `Lc` → `Oc`, with the same arguments. `La` shows both factors and `La<n>` sets both. Loading an older profile copies the saved shared factor into each link in RAM and keeps the saved calibration and GNSS settings. `Pd` shows the migrated values. Send `Ps` to write the v15 profile.
 
@@ -122,7 +122,7 @@ Existing clients can still use `Ln` → `Lbn`, `Lm` → `Lbm`, `Lt` → `Lbp`, `
 
 The default panel and gauge timeout is 2 ms at both 100 kHz and 400 kHz. Use `Lw1` and `Lw2` to compare the timeouts at the same clock. Both overrides reserve the same interval before the next IMU sample. `i` shows the effective timeout and the I²C error counters. The IMU, magnetometer, and barometer use their existing timeout. Reboot or send `Lw0` to restore the default.
 
-For a shared-bus bench comparison, use `Lp0` to suspend display updates, display retries, and battery-gauge reads. Display and battery readings can remain visible at their last values. Sensor acquisition continues. If the bus is already stalled, send `Lir` after `Lp0`. `Lir` samples SDA and SCL with the controller detached, then reopens it and probes the expected addresses. It keeps the selected mode and cumulative counters. An acknowledgment confirms the address answered the probe. Use `i` to check whether registers are readable and samples are arriving. Send `Lp1` or reboot to resume routine panel service.
+For a shared-bus bench comparison, use `Lp0` to suspend display updates and display retries. The display can retain its last frame while sensor acquisition and battery polling continue. If the bus is already stalled, send `Lir` after `Lp0`. `Lir` samples SDA and SCL with the controller detached, then reopens it and probes the expected addresses. It keeps the selected mode and cumulative counters. An acknowledgment confirms the address answered the probe. Use `i` to check whether registers are readable and samples are arriving. Send `Lp1` or reboot to resume OLED service.
 
 `m0` lets the foreground loop block for one FreeRTOS tick when measurement and GNSS are off. In `m3`, the foreground uses the same wait while the GNSS task services its UART independently. Pending USB or BLE traffic, calibration export, reboot, and shutdown bypass the wait.
 
@@ -340,7 +340,7 @@ The battery is sampled about every five seconds. The OLED checks for changed rea
 
 Connect a momentary button between Feather **D12** and GND. Hold it for at least two seconds and release to enter deep sleep. The optional OLED prompts you to release the button. Press it again to wake on the Status page. The wake-button release leaves that page selected.
 
-Before sleeping, the firmware stops BLE and waits for the GNSS task to close UART1 and switch off the main GNSS rail. If the BLE peer fails to disconnect within the grace period or GNSS shutdown times out, the firmware cancels sleep and logs the reason over USB. After both steps succeed, it puts the sensors it initialized into the states below and turns off the OLED.
+Before sleeping, the firmware stops BLE and waits for the GNSS task to close UART1 and switch off the main GNSS rail. If the BLE peer fails to disconnect within the grace period or GNSS shutdown times out, the firmware cancels manual sleep and logs the reason over USB. It puts initialized sensors into the states below and turns off the OLED when proceeding to sleep.
 
 | Device | State during ESP32 deep sleep |
 |---|---|
@@ -353,6 +353,16 @@ Before sleeping, the firmware stops BLE and waits for the GNSS task to close UAR
 Sensor sleep failures are logged and the ESP32 can still sleep. If the ESP32 rejects deep sleep after the peripherals were prepared, the firmware restores the display, fuel gauge, and active local measurement. After a successful wake, startup wakes the fuel gauge and uses saved settings and autostart to initialize the active sensors again, including the selected BMP581 profile. BLE follows its saved startup setting.
 
 The ESP32-S3 holds D10 low through deep sleep, and startup reapplies the saved GNSS and autostart settings after wake. Activity v2 feeds the GNSS backup rail `V_BACKUP` from the battery through U3 independently of D10 so that the receiver can retain backup state. The backup domain and regulator can still draw standby current.
+
+#### Automatic low-battery shutdown
+
+The existing low-charge warning appears below 10% on the Status page. Automatic shutdown uses measured voltage. Two valid MAX17048 samples at or below **3.30 V**, at least five seconds apart, trigger a voltage recheck under the current load. If the recheck confirms low voltage, the firmware stops telemetry, shuts down the peripherals, and enters deep sleep. A BLE or GNSS shutdown timeout does not cancel low-battery sleep. D10 is held low to turn off the GNSS main rail. The saved profile is retained.
+
+Startup checks voltage before starting the sensors, BLE, or GNSS. A detected gauge gets about 1.1 seconds to refresh after startup. A battery-only cold boot at or below **3.30 V** returns to sleep. After a low-battery sleep, D12 can start the saved profile once a fresh reading reaches **3.50 V**. Until then, the brick goes back to sleep without starting those loads. If D12 is held down when automatic shutdown occurs, the brick sleeps until release and checks voltage again. `i` reports the thresholds and whether USB power is sensed.
+
+The stock board cannot sense USB power independently of serial traffic. Connect USB to charge and, if the brick is asleep, press D12 after the battery has charged to **3.50 V**. For an assembly with an active-high 3.3 V VBUS detector, configure its input in `ActivityBrickV2Board.h`. GPIO37 (Feather MI) is available if SPI MISO is unused. With the detector fitted, external power permits startup even while the battery is low. Press D12 or reset if the brick is already asleep. [Feather USB power and charging](https://learn.adafruit.com/adafruit-esp32-s3-feather/power-management) · [ESP32-S3 VBUS sensing](https://docs.espressif.com/projects/esp-usb/en/latest/esp32s3/usb_device.html)
+
+The stock firmware relies on the MAX17048 for automatic shutdown. An ordinary cold boot can still load the saved profile if the gauge is unavailable. After a low-battery shutdown, a valid restart voltage is required to resume on battery power. Use a protected LiPo pack. Deep sleep still draws battery current, including any current on the GNSS backup rail. [Shared firmware shutdown requirements](../../../Frimware_Specifications.md#automatic-low-battery-shutdown)
 
 ### USB and BLE data output
 

@@ -631,7 +631,7 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "|========================================|========================================|",
     "| DEBUGGING                              | Lq / Lq0 / Lq1: sensor wait policy     |",
     "|----------------------------------------| Lw<0-2>: panel timeout default/1/2 ms  |",
-    "| Lp / Lp0 / Lp1: panel I2C service      | Lqd: restore mode default sensor wait  |",
+    "| Lp / Lp0 / Lp1: OLED I2C service       | Lqd: restore mode default sensor wait  |",
     "===================================================================================",
     "| Save settings with Ps to restore them at boot.                                  |",
 };
@@ -1132,6 +1132,9 @@ uint32_t rebootRequestedMs = 0;
 bool reportingBeforeReboot = false;
 bool sleepPending = false;
 bool sleepPeripheralsPrepared = false;
+bool lowBatterySleep = false;
+bool batteryStartupBlocked = false;
+RTC_DATA_ATTR bool lowBatteryWakeLock = false;
 uint32_t sleepRequestedMs = 0;
 bool reportingBeforeSleep = false;
 bool gnssBeforeSleep = false;
@@ -1452,7 +1455,7 @@ void cancelSleep(const char *message);
 void cancelBleChange(const char *message) {
   recordBleFailure(message);
   bleChange = BleChange::Idle;
-  if (bleOn) {
+  if (bleOn && !lowBatterySleep) {
     settings.links.bleEnabled = true;
     settings.links.bleMode = static_cast<uint8_t>(ble.getMode());
     settings.links.blePower = bleActivePower;
@@ -1461,7 +1464,7 @@ void cancelBleChange(const char *message) {
     rebootPending = false;
     dataReporting = reportingBeforeReboot;
   }
-  if (sleepPending) cancelSleep(message);
+  if (sleepPending && !lowBatterySleep) cancelSleep(message);
 }
 
 void serviceBleChange() {
@@ -2353,6 +2356,9 @@ void printSystemInfo(Print &output) {
   } else {
     output.printf("[#] Battery %s\n", panel.hasGauge() ? "reading unavailable" : "MAX17048 unavailable");
   }
+  output.printf("[#] Battery shutdown %.2f V, restart %.2f V, USB power %s\n",
+                Board::Power::kShutdownVoltage, Board::Power::kRestartVoltage,
+                Board::Power::kUsbSense < 0 ? "unsensed" : externalPowerPresent() ? "present" : "absent");
   output.printf("[#] OLED requested %s, device %s, %lu display and %lu battery I2C errors, max panel service %lu us\n",
                 oledEnabled ? "on" : "off", panel.hasDisplay() ? "ready" : "unavailable",
                 static_cast<unsigned long>(panel.displayErrors()),
@@ -2559,7 +2565,7 @@ void handleLinkCommand(const char *command, CommandReply &output, CommandSource 
     }
   } else if (strcmp(command, "Lp") == 0 || strcmp(command, "Lp0") == 0 || strcmp(command, "Lp1") == 0) {
     if (command[2]) panelServiceEnabled = command[2] == '1';
-    replyLine(output, command[2] ? LOG_LEVEL_INFO : kReplyText, "Panel/gauge I2C service %s (current session).",
+    replyLine(output, command[2] ? LOG_LEVEL_INFO : kReplyText, "OLED I2C service %s. Battery polling remains active.",
                 panelServiceEnabled ? "enabled" : "paused");
   } else if (strncmp(command, "Lw", 2) == 0) {
     if (!parseSettingsValues(command + 2, &value, 1) || (value != 0 && value != 1 && value != 2)) {
@@ -3158,6 +3164,13 @@ constexpr gpio_num_t kRtcButton = static_cast<gpio_num_t>(Board::kWakeButton);
 constexpr gpio_num_t kRtcGnssEnable = static_cast<gpio_num_t>(GnssBoard::kPowerEnable);
 constexpr uint32_t kGnssSleepTimeoutMs = 3000;
 constexpr uint32_t kSleepNoticeMs = 150;
+constexpr uint32_t kBatteryStartupSampleMs = 1100;
+constexpr uint32_t kBatteryLowConfirmMs = ActivityPanel::kBatteryIntervalMs;
+constexpr uint32_t kBatterySampleMaxAgeMs = ActivityPanel::kBatteryIntervalMs + 1000;
+bool batteryLowTracking = false;
+bool waitingForBatteryPoweredSample = false;
+uint32_t batteryLowSinceMs = 0;
+uint32_t batteryLowLastMs = 0;
 bool buttonRawPressed = false;
 bool buttonPressed = false;
 bool ignoreButtonRelease = false;
@@ -3354,8 +3367,8 @@ void refreshPanelText(uint32_t now, bool sleepPrompt) {
   const uint32_t nowUs = micros();
   const auto guide = calibrationCapture.guide(nowUs);
   if (sleepPending) {
-    snprintf(lines[0], sizeof(lines[0]), "Going to sleep");
-    snprintf(lines[1], sizeof(lines[1]), "Press D12 to wake");
+    snprintf(lines[0], sizeof(lines[0]), "%s", lowBatterySleep ? "LOW BATTERY" : "Going to sleep");
+    snprintf(lines[1], sizeof(lines[1]), "%s", lowBatterySleep ? "Connect USB charge" : "Press D12 to wake");
   } else if (sleepPrompt) {
     snprintf(lines[0], sizeof(lines[0]), "Release button");
     snprintf(lines[1], sizeof(lines[1]), "to go to sleep");
@@ -3417,7 +3430,7 @@ bool panelHasBusWindow(uint32_t now, uint32_t budgetUs) {
 }
 
 void serviceActivityPanel() {
-  if (rebootPending || !panelServiceEnabled) return;
+  if (rebootPending) return;
   const uint32_t now = millis();
   // Keep a service window at the fastest IMU rate on the fast bus.
   const bool fastImu = imuRateHz(settings) == 400 && settings.fastI2c && acquisition.isBusClockConfirmed();
@@ -3426,7 +3439,7 @@ void serviceActivityPanel() {
   if (!panelHasBusWindow(now, budgetUs)) return;
   const bool sleepPrompt = buttonPressed && buttonRawPressed && !ignoreButtonRelease &&
                            now - buttonPressedMs >= kSleepHoldMs;
-  if (oledEnabled && panel.hasDisplay() && (panelTextDirty || sleepPrompt != panelSleepPrompt ||
+  if (panelServiceEnabled && oledEnabled && panel.hasDisplay() && (panelTextDirty || sleepPrompt != panelSleepPrompt ||
                              now - panelRefreshMs >= kPanelRefreshMs)) {
     refreshPanelText(now, sleepPrompt);
     panelSleepPrompt = sleepPrompt;
@@ -3435,7 +3448,7 @@ void serviceActivityPanel() {
     if (!panelHasBusWindow(now, budgetUs)) return;
   }
   const bool hadDisplay = panel.hasDisplay();
-  panel.service(now, !sleepPending, useShortPanelTimeout(), !sleepPending);
+  panel.service(now, !sleepPending, useShortPanelTimeout(), !sleepPending, panelServiceEnabled);
   if (!hadDisplay && panel.hasDisplay()) {
     panelTextDirty = true;
     static bool recoveryLogged = false;
@@ -3467,23 +3480,71 @@ void restoreAwakePins() {
   pinMode(Board::kWakeButton, INPUT_PULLUP);
 }
 
-void requestSleep() {
-  if (bleShutdownIncomplete) {
+bool externalPowerPresent() {
+  return Board::Power::kUsbSense >= 0 && digitalRead(Board::Power::kUsbSense) == HIGH;
+}
+
+bool batteryStartupAllowed() {
+  if (externalPowerPresent()) return true;
+  if (panel.hasGauge()) delay(kBatteryStartupSampleMs);
+  float voltage = 0;
+  const bool valid = panel.readBatteryVoltage(voltage);
+  if (externalPowerPresent()) return true;
+  if (lowBatteryWakeLock) return valid && voltage >= Board::Power::kRestartVoltage;
+  return !valid || voltage > Board::Power::kShutdownVoltage;
+}
+
+void requestSleep(bool forLowBattery) {
+  if (bleShutdownIncomplete && !forLowBattery) {
     LOGE("Sleep canceled. Reboot to recover the BLE host.");
     return;
   }
   gnssBeforeSleep = gnss.requestedOn();
   if (!gnss.requestPower(false)) {
-    LOGE("Sleep cancelled. GNSS shutdown request failed.");
-    return;
+    LOGE("GNSS shutdown request failed.");
+    if (!forLowBattery) return;
   }
+  lowBatterySleep = forLowBattery;
   sleepPending = true;
   panelTextDirty = true;
   sleepRequestedMs = millis();
   reportingBeforeSleep = dataReporting;
   dataReporting = false;
-  scheduleBleChange(CommandSource::Usb);
-  LOGI("Entering deep sleep. Press D12 to wake.");
+  if (!batteryStartupBlocked) scheduleBleChange(CommandSource::Usb);
+  if (forLowBattery) LOGW("Low battery shutdown. Connect USB to charge.");
+  else LOGI("Entering deep sleep. Press D12 to wake.");
+}
+
+void serviceBatteryProtection() {
+  if (sleepPending || rebootPending) return;
+  const auto &battery = panel.battery();
+  const uint32_t sampleMs = panel.batterySampleMs();
+  if (externalPowerPresent()) {
+    batteryLowTracking = false;
+    waitingForBatteryPoweredSample = true;
+    batteryLowLastMs = sampleMs;
+    return;
+  }
+  if (waitingForBatteryPoweredSample && sampleMs == batteryLowLastMs) return;
+  waitingForBatteryPoweredSample = false;
+  if (!battery.valid || millis() - sampleMs > kBatterySampleMaxAgeMs || battery.voltage > Board::Power::kShutdownVoltage) {
+    batteryLowTracking = false;
+    return;
+  }
+  if (!batteryLowTracking || sampleMs - batteryLowLastMs > kBatterySampleMaxAgeMs) {
+    batteryLowSinceMs = sampleMs;
+    batteryLowTracking = true;
+  }
+  batteryLowLastMs = sampleMs;
+  if (sampleMs - batteryLowSinceMs >= kBatteryLowConfirmMs) {
+    // Recheck at the operating load, before shutting down the radio or GNSS.
+    float voltage = 0;
+    if (panel.readBatteryVoltage(voltage) && voltage <= Board::Power::kShutdownVoltage && !externalPowerPresent()) {
+      requestSleep(true);
+    } else {
+      batteryLowTracking = false;
+    }
+  }
 }
 
 // Debounce both transitions and measure the hold between those edges. Ignore
@@ -3503,7 +3564,7 @@ void serviceSleepButton() {
     ignoreButtonRelease = false;
   } else if (!sleepPending && !rebootPending) {
     panelTextDirty = true;
-    if (buttonChangedMs - buttonPressedMs >= kSleepHoldMs) requestSleep();
+    if (buttonChangedMs - buttonPressedMs >= kSleepHoldMs) requestSleep(false);
     else panelPage = static_cast<PanelPage>((static_cast<unsigned>(panelPage) + 1) %
                                            static_cast<unsigned>(PanelPage::Count));
   }
@@ -3511,12 +3572,12 @@ void serviceSleepButton() {
 
 // D12 wakes on a low level. D10 stays actively low under RTC hold regardless
 // of the state of the digital GPIO controller during deep sleep.
-bool armDeepSleepPins() {
+bool armDeepSleepPins(bool wakeOnRelease) {
   return rtc_gpio_init(kRtcButton) == ESP_OK &&
          rtc_gpio_set_direction(kRtcButton, RTC_GPIO_MODE_INPUT_ONLY) == ESP_OK &&
          rtc_gpio_pullup_en(kRtcButton) == ESP_OK &&
          rtc_gpio_pulldown_dis(kRtcButton) == ESP_OK &&
-         esp_sleep_enable_ext0_wakeup(kRtcButton, 0) == ESP_OK &&
+         esp_sleep_enable_ext0_wakeup(kRtcButton, wakeOnRelease ? 1 : 0) == ESP_OK &&
          rtc_gpio_init(kRtcGnssEnable) == ESP_OK &&
          rtc_gpio_set_level(kRtcGnssEnable, 0) == ESP_OK &&
          rtc_gpio_set_direction(kRtcGnssEnable, RTC_GPIO_MODE_OUTPUT_ONLY) == ESP_OK &&
@@ -3525,6 +3586,8 @@ bool armDeepSleepPins() {
 
 void cancelSleep(const char *message) {
   sleepPending = false;
+  lowBatterySleep = false;
+  batteryLowTracking = false;
   bleChange = BleChange::Idle;
   panelTextDirty = true;
   dataReporting = reportingBeforeSleep;
@@ -3544,13 +3607,27 @@ void cancelSleep(const char *message) {
 void serviceSleepShutdown() {
   if (!sleepPending) return;
   const uint32_t elapsed = millis() - sleepRequestedMs;
-  if (!gnss.powerIsOff()) {
-    if (elapsed >= kGnssSleepTimeoutMs) cancelSleep("GNSS shutdown timed out.");
+  if (lowBatterySleep && externalPowerPresent()) {
+    if (batteryStartupBlocked) ESP.restart();
+    cancelSleep("External power detected.");
     return;
   }
-  if (bleOn || bleChange != BleChange::Idle || buttonPressed || buttonRawPressed || elapsed < kSleepNoticeMs) return;
+  if (!gnss.powerIsOff()) {
+    if (elapsed < kGnssSleepTimeoutMs) return;
+    if (!lowBatterySleep) {
+      cancelSleep("GNSS shutdown timed out.");
+      return;
+    }
+  }
+  const bool transportsBusy = bleOn || bleChange != BleChange::Idle;
+  if (elapsed < kSleepNoticeMs || (transportsBusy && (!lowBatterySleep || elapsed < kGnssSleepTimeoutMs)) ||
+      (!lowBatterySleep && (buttonPressed || buttonRawPressed))) return;
 
   if (!sleepPeripheralsPrepared) {
+    if (lowBatterySleep && !batteryStartupBlocked) {
+      if (!gnss.powerIsOff()) LOGW("GNSS shutdown timed out. Holding D10 low in sleep.");
+      if (transportsBusy) LOGW("BLE shutdown timed out. Entering deep sleep.");
+    }
     const uint16_t previousTimeout = Wire.getTimeOut();
     Wire.setTimeOut(kI2cDiagnosticTimeoutMs);
     const auto status = acquisition.prepareForDeepSleep(Wire);
@@ -3566,13 +3643,19 @@ void serviceSleepShutdown() {
     return; // Give the foreground a pass to drain shutdown diagnostics.
   }
 
-  const bool armed = armDeepSleepPins();
-  const bool buttonHeld = armed && rtc_gpio_get_level(kRtcButton) == 0;
+  // Low voltage must not leave the brick running with a stuck button. In that
+  // case wait in deep sleep for release, then run the voltage check again.
+  const bool wakeOnRelease = lowBatterySleep && digitalRead(Board::kWakeButton) == LOW;
+  const bool armed = armDeepSleepPins(wakeOnRelease);
+  const bool wakeAsserted = armed && rtc_gpio_get_level(kRtcButton) == (wakeOnRelease ? 1 : 0);
   // This only returns if sleep is rejected.
-  if (armed && !buttonHeld) esp_deep_sleep_try_to_start();
+  if (armed && !wakeAsserted) {
+    if (lowBatterySleep) lowBatteryWakeLock = true;
+    esp_deep_sleep_try_to_start();
+  }
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
   restoreAwakePins();
-  if (!buttonHeld) cancelSleep("Could not enter deep sleep.");
+  if (!wakeAsserted && !lowBatterySleep) cancelSleep("Could not enter deep sleep.");
 }
 
 // Give the operator time to open USB Serial before sensor initialization.
@@ -3604,6 +3687,7 @@ void serialTrigger(uint32_t seconds) {
 void setup() {
   acquisition.initializeDataReadyWake();
   restoreAwakePins();
+  if constexpr (Board::Power::kUsbSense >= 0) pinMode(Board::Power::kUsbSense, INPUT);
   buttonRawPressed = buttonPressed = digitalRead(Board::kWakeButton) == LOW;
   ignoreButtonRelease = buttonPressed;
   buttonChangedMs = millis();
@@ -3616,6 +3700,16 @@ void setup() {
 #if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(0);
 #endif
+  // Read the gauge before a saved profile can start high-current loads.
+  const uint32_t bootClockHz = i2cClockHz(status == SettingsRead::Loaded ? saved : settings);
+  acquisition.setBusClock(Wire, bootClockHz);
+  if (acquisition.startBus(Wire)) panel.beginBattery();
+  if (!batteryStartupAllowed()) {
+    batteryStartupBlocked = true;
+    requestSleep(true);
+    return;
+  }
+  lowBatteryWakeLock = false;
   serialTrigger(kSerialTriggerSeconds);
   commandReply.clear();
   replyLine(commandReply, LOG_LEVEL_INFO, "MediBrick Activity v2 firmware. Send ? for help.");
@@ -3624,9 +3718,6 @@ void setup() {
     replyLine(commandReply, LOG_LEVEL_INFO, "Woke from D12.");
   }
   commandReply.enqueue(usbOutput);
-  // Stage the requested clock before motion and barometer setup.
-  const uint32_t bootClockHz = i2cClockHz(status == SettingsRead::Loaded ? saved : settings);
-  acquisition.setBusClock(Wire, bootClockHz);
   commandReply.clear();
   if (status == SettingsRead::Loaded) {
     const bool applied = applyProfile(saved, commandReply, CommandSource::Usb, &bootReport.rejectedProfile, true);
@@ -3640,9 +3731,11 @@ void setup() {
     applyLocalMeasurement(commandReply, true);
     logSetLevel(settings.links.logLevel);
   }
-  // Probe the optional devices after sensor setup, using the clock of the
-  // active profile, which can differ from the saved profile after fallback.
-  if (acquisition.startBus(Wire)) panel.begin(i2cClockHz(settings));
+  // Use the final bus clock in case the saved profile fell back to defaults.
+  if (acquisition.startBus(Wire)) {
+    if (!panel.hasGauge()) panel.beginBattery();
+    panel.beginDisplay(i2cClockHz(settings));
+  }
   serviceBleChange();
   bootReport.profile = settings;
   bootReport.gnssRequested = gnss.requestedOn();
@@ -3680,6 +3773,13 @@ void setup() {
 
 // Service sensors first. Each link drains independently of the other.
 void loop() {
+  if (batteryStartupBlocked) {
+    firmwareDiagnostics.drain();
+    drainUsbOutput();
+    serviceSleepShutdown();
+    vTaskDelay(1);
+    return;
+  }
   const bool sensorWaitActive = acquisitionWaitRequested() && acquisitionWaitEligible();
   acquisition.setDataReadyWakeEnabled(sensorWaitActive);
   // Edges already signaled here are visible to the upcoming sensor reads. An
@@ -3698,6 +3798,7 @@ void loop() {
   if (acquisitionUs > maxAcquisitionUs) maxAcquisitionUs = acquisitionUs;
   serviceSensorDiagnostics();
   if (!sleepPeripheralsPrepared) serviceActivityPanel();
+  serviceBatteryProtection();
   if (paired && (!modeRunsFusion(settings.mode) || fusionUpdated)) {
     ++eligibleSensorRows;
     uint8_t links = reportingLinks();

@@ -30,12 +30,16 @@ public:
 
     static constexpr uint32_t kStandardServiceBudgetUs = 2500;
     static constexpr uint32_t kFastServiceBudgetUs = 1500;
+    static constexpr uint32_t kBatteryIntervalMs = 5000;
     static constexpr uint8_t kDefaultContrast = 0x8F; // Adafruit SSD1306 default for 128x32.
 
     void begin(uint32_t clockHz);
+    void beginBattery();
+    bool readBatteryVoltage(float& voltage);
     void beginDisplay(uint32_t clockHz);
     void show(const ActivityPanelText& text);
-    void service(uint32_t nowMs, bool pollBattery, bool shortTimeout = false, bool allowDisplayRecovery = true);
+    void service(uint32_t nowMs, bool pollBattery, bool shortTimeout = false,
+                 bool allowDisplayRecovery = true, bool serviceOled = true);
     void requestDisplayPower(bool on);
     void setDisplayPower(bool on);
     bool setBatterySleep(bool sleep);
@@ -43,6 +47,7 @@ public:
     bool contrastApplied() const;
 
     const ActivityBattery& battery() const;
+    uint32_t batterySampleMs() const { return batterySampleMs_; }
     bool latestBatteryVoltage(float& voltage) const;
     bool hasGauge() const;
     bool hasDisplay() const;
@@ -72,6 +77,7 @@ private:
     bool batteryPollStarted_ = false;
     uint8_t batteryStep_ = 0;
     uint32_t batteryPollMs_ = 0;
+    uint32_t batterySampleMs_ = 0;
     uint32_t batteryErrors_ = 0;
 
     bool busReady_ = false;

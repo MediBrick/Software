@@ -5,13 +5,13 @@
 
 namespace {
 namespace Panel = ActivityBrickV2::Panel;
-constexpr uint32_t kBatteryIntervalMs = 5000;
 constexpr uint16_t kTransferTimeoutMs = 2;
 constexpr uint16_t kDisplayInitTimeoutMs = 25;
 constexpr uint32_t kDisplayRetryMs = 1000;
 constexpr uint8_t kGaugeRegisters[] = {0x02, 0x04, 0x16}; // VCELL, SOC, CRATE
 constexpr uint8_t kGaugeVersion = 0x08;
 constexpr uint8_t kGaugeMode = 0x06;
+constexpr uint8_t kGaugeHibernate = 0x0A;
 constexpr uint8_t kGaugeConfig = 0x0C;
 constexpr uint16_t kGaugeEnableSleep = 0x2000;
 constexpr uint16_t kGaugeSleep = 0x0080;
@@ -47,6 +47,12 @@ ActivityPanel::ActivityPanel(TwoWire& wire) : wire_(wire)
 
 void ActivityPanel::begin(uint32_t clockHz)
 {
+    beginBattery();
+    beginDisplay(clockHz);
+}
+
+void ActivityPanel::beginBattery()
+{
     busReady_ = true;
     const uint16_t previousTimeout = wire_.getTimeOut();
     wire_.setTimeOut(kTransferTimeoutMs);
@@ -54,7 +60,22 @@ void ActivityPanel::begin(uint32_t clockHz)
     gaugeFound_ = readGaugeWord(kGaugeVersion, version) && (version & 0xFFF0) == 0x0010;
     wire_.setTimeOut(previousTimeout);
     setBatterySleep(false);
-    beginDisplay(clockHz);
+}
+
+bool ActivityPanel::readBatteryVoltage(float& voltage)
+{
+    if (!gaugeFound_ || gaugeWakePending_) return false;
+    const uint16_t previousTimeout = wire_.getTimeOut();
+    wire_.setTimeOut(kTransferTimeoutMs);
+    uint16_t word = 0;
+    const bool ok = readGaugeWord(kGaugeRegisters[0], word);
+    wire_.setTimeOut(previousTimeout);
+    voltage = word * 0.000078125f;
+    if (ok && voltage >= 2.5f && voltage <= 4.5f) return true;
+    ++batteryErrors_;
+    battery_.valid = batteryVoltageRead_ = false;
+    batteryStep_ = 0;
+    return false;
 }
 
 void ActivityPanel::beginDisplay(uint32_t clockHz)
@@ -161,14 +182,15 @@ void ActivityPanel::show(const ActivityPanelText& text)
     displayOffset_ = 0;
 }
 
-void ActivityPanel::service(uint32_t nowMs, bool pollBattery, bool shortTimeout, bool allowDisplayRecovery)
+void ActivityPanel::service(uint32_t nowMs, bool pollBattery, bool shortTimeout,
+                            bool allowDisplayRecovery, bool serviceOled)
 {
     if (!busReady_) return;
     const uint32_t startedUs = micros();
     const uint16_t previousTimeout = wire_.getTimeOut();
     wire_.setTimeOut(shortTimeout ? 1 : kTransferTimeoutMs);
     const bool worked = (pollBattery && serviceBattery(nowMs)) ||
-                        serviceDisplay(nowMs, allowDisplayRecovery);
+                        (serviceOled && serviceDisplay(nowMs, allowDisplayRecovery));
     wire_.setTimeOut(previousTimeout);
     if (worked)
     {
@@ -274,7 +296,7 @@ bool ActivityPanel::setBatterySleep(bool sleep)
     else if (ok)
     {
         ok = ((config & kGaugeSleep) == 0 || writeGaugeWord(kGaugeConfig, config & ~kGaugeSleep)) &&
-             writeGaugeWord(kGaugeMode, 0);
+             writeGaugeWord(kGaugeMode, 0) && writeGaugeWord(kGaugeHibernate, 0);
     }
     if (ok)
         ok = readGaugeWord(kGaugeConfig, config) && ((config & kGaugeSleep) != 0) == sleep;
@@ -302,7 +324,7 @@ bool ActivityPanel::serviceBattery(uint32_t nowMs)
     if (!readGaugeWord(kGaugeRegisters[batteryStep_], word))
     {
         ++batteryErrors_;
-        if (batteryStep_ == 0) batteryVoltageRead_ = false;
+        batteryVoltageRead_ = false;
         battery_.valid = false;
         batteryStep_ = 0;
         return true;
@@ -314,7 +336,8 @@ bool ActivityPanel::serviceBattery(uint32_t nowMs)
             batteryVoltageRead_ = true;
             if (pendingBattery_.voltage < 2.5f || pendingBattery_.voltage > 4.5f)
             {
-                battery_.valid = false;
+                ++batteryErrors_;
+                battery_.valid = batteryVoltageRead_ = false;
                 return true;
             }
             break;
@@ -325,6 +348,7 @@ bool ActivityPanel::serviceBattery(uint32_t nowMs)
             pendingBattery_.changePerHour = static_cast<int16_t>(word) * 0.208f;
             pendingBattery_.valid = true;
             battery_ = pendingBattery_;
+            batterySampleMs_ = batteryPollMs_;
             batteryStep_ = 0;
             return true;
     }
