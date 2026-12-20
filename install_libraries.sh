@@ -58,7 +58,7 @@ fetch_with_retry() {
 # incompatible API, so only 2.x is accepted. Raise the tag when the firmware needs a newer release.
 # Libraries developed by Urs Utzinger are installed as UUtzinger_<name>.
 REPOS=(
-    "https://github.com/h2zero/NimBLE-Arduino|NimBLE-Arduino|2.5.2"
+    "https://github.com/h2zero/NimBLE-Arduino|NimBLE-Arduino|2.6.0"
     "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial|2.2.0"
     "https://github.com/uutzinger/Arduino_RingBuffer|UUtzinger_RingBuffer"
     "https://github.com/uutzinger/SavitzkyGolayFilter|UUtzinger_SavitzkyGolayFilter"

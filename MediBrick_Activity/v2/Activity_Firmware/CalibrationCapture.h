@@ -148,7 +148,8 @@ private:
     void selectAccelPoses();
     AccelFitResult fitAccelerometer() const;
     MagFitResult fitMagnetometer(MagSolver solve) const;
-    bool mount(bool allowBlankInitialization);
+    enum class StorageState { Mounted, Blank, Missing, Unavailable };
+    StorageState mount(bool allowBlankInitialization);
 
     std::unique_ptr<Row[]> rows_;
     AccelSelection accelSelection_;

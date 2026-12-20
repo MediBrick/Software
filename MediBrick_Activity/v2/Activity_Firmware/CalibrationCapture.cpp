@@ -127,20 +127,31 @@ CalibrationCapture::Guide CalibrationCapture::guide(uint32_t nowUs) const {
     return {&kPoses[index], static_cast<uint8_t>(index + 1), index == 0 || elapsed % kStepUs >= kHoldOffsetUs};
 }
 
-bool CalibrationCapture::mount(bool allowBlankInitialization) {
-    if (fs_) return true;
+CalibrationCapture::StorageState CalibrationCapture::mount(bool allowBlankInitialization) {
+    if (fs_) return StorageState::Mounted;
+
+    StorageState state = StorageState::Missing;
+    const auto tryMount = [&](const esp_partition_t* partition, auto& filesystem) {
+        if (!partition || fs_) return;
+        const bool blank = erased(partition);
+        if (blank && !allowBlankInitialization) {
+            if (state == StorageState::Missing) state = StorageState::Blank;
+            return;
+        }
+        // Enable format-on-failure only after verifying the whole partition is erased.
+        if (filesystem.begin(blank)) {
+            fs_ = &filesystem;
+            state = StorageState::Mounted;
+        } else {
+            state = StorageState::Unavailable;
+        }
+    };
+
     const auto* fat = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "ffat");
-    if (fat && (FFat.begin(false) || (allowBlankInitialization && erased(fat) && FFat.begin(true)))) {
-        fs_ = &FFat;
-        return true;
-    }
+    tryMount(fat, FFat);
     const auto* spiffs = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, nullptr);
-    if (spiffs && (SPIFFS.begin(false) ||
-                   (allowBlankInitialization && erased(spiffs) && SPIFFS.begin(true)))) {
-        fs_ = &SPIFFS;
-        return true;
-    }
-    return false;
+    tryMount(spiffs, SPIFFS);
+    return state;
 }
 
 int CalibrationCapture::formatRow(char* dest, size_t capacity, const Row& row) {
@@ -151,7 +162,7 @@ int CalibrationCapture::formatRow(char* dest, size_t capacity, const Row& row) {
 
 const char* CalibrationCapture::save() {
     if (exporting_ || !pendingSave()) return "No completed RAM capture available to save.";
-    if (!mount(true)) return "Filesystem unavailable. Capture is still in RAM.";
+    if (mount(true) != StorageState::Mounted) return "Filesystem unavailable. Capture is still in RAM.";
     {
         File file = fs_->open(kTemporary, FILE_WRITE);
         if (!file) return "Could not open the temporary capture file. Capture is still in RAM.";
@@ -193,9 +204,16 @@ const char* CalibrationCapture::save() {
 const char* CalibrationCapture::startExport() {
     if (recording_ || exporting_) return "Calibration capture or export is already active.";
     if (!pendingSave()) {
-        if (!mount(false)) return "No filesystem capture available.";
-        exportFile_ = fs_->open(fs_->exists(kPath) ? kPath : kPrevious, FILE_READ);
-        if (!exportFile_) return "No saved calibration capture found.";
+        switch (mount(false)) {
+            case StorageState::Blank: return "Calibration storage is blank. Use C1 to record a capture.";
+            case StorageState::Missing: return "No SPIFFS or FFat calibration partition found.";
+            case StorageState::Unavailable: return "Calibration filesystem could not be mounted.";
+            case StorageState::Mounted: break;
+        }
+        const char* path = fs_->exists(kPath) ? kPath : kPrevious;
+        if (!fs_->exists(path)) return "No saved calibration capture found. Use C1 to record one.";
+        exportFile_ = fs_->open(path, FILE_READ);
+        if (!exportFile_) return "Could not open the saved calibration capture.";
     }
     exportIndex_ = 0;
     exportHeader_ = false;

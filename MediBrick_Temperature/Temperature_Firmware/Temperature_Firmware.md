@@ -377,7 +377,7 @@ The defaults are in the sketch (`DEFAULT_*`, `SYS`) and are used when nothing is
 
 In Arduino IDE, select SparkFun ESP32 Thing Plus C, Adafruit Feather ESP32-S3, or SparkFun ESP32-C5 Thing Plus from the Espressif ESP32 board package. For the ESP32-S3 and ESP32-C5, set **USB CDC On Boot** to **Enabled** to use native USB for commands and streaming.
 
-For SparkFun Thing Plus ESP32-C5 with Arduino ESP32 core 4.0.0, the Arduino CLI option for **Enabled** is `CDCOnBoot=default`. The C5 bench build uses NimBLE-Arduino 2.6.0 with the [host-task shutdown patch](../nimble-2.6.0-c5-shutdown.patch) and UUtzinger_BLESerial 2.2.0. The shared library installer can leave NimBLE-Arduino at 2.5.2, so select 2.6.0 in Library Manager before applying the patch. Run from the Software directory:
+For SparkFun Thing Plus ESP32-C5 with Arduino ESP32 core 4.0.0, the Arduino CLI option for **Enabled** is `CDCOnBoot=default`. The C5 bench build uses NimBLE-Arduino 2.6.0 with the [host-task shutdown patch](../nimble-2.6.0-c5-shutdown.patch) and UUtzinger_BLESerial 2.2.0. The shared installers now use NimBLE-Arduino 2.6.0 as the minimum 2.x release. Use exactly 2.6.0 for the patch below. Run from the Software directory:
 
 ```bash
 nimble_source="$HOME/Arduino/libraries/NimBLE-Arduino"

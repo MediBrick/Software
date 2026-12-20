@@ -6,6 +6,7 @@
 #include <UUtzinger_BMI323.h>
 #include <UUtzinger_BMM350.h>
 #include <UUtzinger_Fusion.h>
+#include <freertos/semphr.h>
 
 struct SensorCalibration
 {
@@ -25,7 +26,18 @@ struct SensorSampling
     uint32_t maxMagAgeUs;
 };
 
-// Interrupt handlers only record the data-ready edge count and timestamp.
+struct BarometerSampling
+{
+    uint8_t rateHz;
+    uint8_t odr;
+    uint8_t pressureOsr;
+    uint8_t temperatureOsr;
+    uint8_t pressureIir;
+
+    constexpr uint32_t periodUs() const { return 1000000UL / rateHz; }
+};
+
+// Interrupt handlers record data-ready edges and can wake the foreground task.
 class SensorAcquisition
 {
 public:
@@ -50,6 +62,9 @@ public:
         uint32_t imuErrors = 0;
         uint32_t magErrors = 0;
         uint32_t baroErrors = 0;
+        uint32_t maxImuReadLatencyUs = 0;
+        uint32_t maxMagReadLatencyUs = 0;
+        uint32_t maxBaroReadLatencyUs = 0;
         int8_t lastImuError = BMI3_OK;
         int8_t lastMagError = BMM350_OK;
         int8_t lastBaroError = BMP5_OK;
@@ -72,13 +87,34 @@ public:
     };
 
     // Bring up BMP581 independently of the BMI323/BMM350 profile.
-    void beginBarometer(TwoWire& wire);
+    void beginBarometer(TwoWire& wire, const BarometerSampling& sampling);
     void stopBarometer();
+
+    struct SleepStatus
+    {
+        int8_t imu = BMI3_OK;
+        int8_t magnetometer = BMM350_OK;
+        int8_t barometer = BMP5_OK;
+    };
+    SleepStatus prepareForDeepSleep(TwoWire& wire);
 
     // Stage the shared clock before startup or switch it between foreground reads.
     bool setBusClock(TwoWire& wire, uint32_t clockHz);
     bool isBusClockConfirmed() const;
     bool startBus(TwoWire& wire);
+    struct ReleasedBusLevels
+    {
+        bool sampled = false;
+        bool sda = false;
+        bool scl = false;
+    };
+    bool restartBus(TwoWire& wire, ReleasedBusLevels* released = nullptr);
+
+    void initializeDataReadyWake();
+    void setDataReadyWakeEnabled(bool enabled);
+    bool waitForDataReady(TickType_t timeout);
+    bool hasPendingRead() const;
+    void resetReadLatency();
 
     // Start the shared I2C bus and verify the sensor settings before enabling interrupts.
     bool begin(TwoWire& wire, const SensorCalibration& calibration, const SensorSampling& config);
@@ -148,16 +184,23 @@ private:
     bool busReady = false;
     uint32_t busClockHz = 0;
     bool busClockConfirmed = true;
+    bool imuInitialized = false;
+    bool magInitialized = false;
+    bool barometerInitialized = false;
     bool ready = false;
     const char* setupOperation = nullptr;
     int8_t setupStatus = 0;
     int8_t baroSetupStatus = BMP5_E_COM_FAIL;
     const char* baroSetupOperation = nullptr;
     BarometerSample latestBarometer{};
+    uint32_t barometerPeriodUs = 0;
     bool barometerReady = false;
     bool barometerValid = false;
 
     portMUX_TYPE interruptLock = portMUX_INITIALIZER_UNLOCKED;
+    StaticSemaphore_t dataReadySemaphoreStorage{};
+    SemaphoreHandle_t dataReadySemaphore = nullptr;
+    bool dataReadyWakeEnabled = false; // Written by the foreground under interruptLock.
     volatile ReadyEvent imuIrq{};
     volatile ReadyEvent magIrq{};
     volatile ReadyEvent baroIrq{};

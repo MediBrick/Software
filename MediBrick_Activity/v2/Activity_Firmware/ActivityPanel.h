@@ -6,8 +6,10 @@
 
 struct ActivityPanelText
 {
+    enum class Layout { Text, Battery, Clock };
+
     char lines[4][22]{};
-    bool batteryLayout = false;
+    Layout layout = Layout::Text;
     uint8_t batteryPercent = 0;
     int8_t chargeBarPixels = 0;
 };
@@ -28,12 +30,17 @@ public:
 
     static constexpr uint32_t kStandardServiceBudgetUs = 2500;
     static constexpr uint32_t kFastServiceBudgetUs = 1500;
+    static constexpr uint8_t kDefaultContrast = 0x8F; // Adafruit SSD1306 default for 128x32.
 
     void begin(uint32_t clockHz);
     void beginDisplay(uint32_t clockHz);
     void show(const ActivityPanelText& text);
     void service(uint32_t nowMs, bool pollBattery, bool shortTimeout = false, bool allowDisplayRecovery = true);
+    void requestDisplayPower(bool on);
     void setDisplayPower(bool on);
+    bool setBatterySleep(bool sleep);
+    void setContrast(uint8_t contrast);
+    bool contrastApplied() const;
 
     const ActivityBattery& battery() const;
     bool latestBatteryVoltage(float& voltage) const;
@@ -47,9 +54,11 @@ public:
 
 private:
     bool readGaugeWord(uint8_t reg, uint16_t& word);
+    bool writeGaugeWord(uint8_t reg, uint16_t word);
     bool sendDisplayBytes(uint8_t control, const uint8_t* bytes, size_t length);
     bool serviceBattery(uint32_t nowMs);
     bool serviceDisplay(uint32_t nowMs, bool allowRecovery);
+    void applyDisplayPower(uint32_t nowMs);
     void tryDisplay(uint32_t clockHz, uint16_t timeoutMs);
 
     TwoWire& wire_;
@@ -58,6 +67,7 @@ private:
     ActivityBattery battery_{};
     ActivityBattery pendingBattery_{};
     bool gaugeFound_ = false;
+    bool gaugeWakePending_ = false;
     bool batteryVoltageRead_ = false;
     bool batteryPollStarted_ = false;
     uint8_t batteryStep_ = 0;
@@ -66,6 +76,9 @@ private:
 
     bool busReady_ = false;
     bool displayWantedOn_ = true;
+    bool displayPowerPending_ = false;
+    uint8_t contrast_ = kDefaultContrast;
+    bool contrastPending_ = false;
     uint8_t displayProbeStatus_ = 0;
     uint32_t displayProbeFailures_ = 0;
     bool windowPending_ = false;
