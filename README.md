@@ -105,7 +105,7 @@ You can find the libraries original repository listed below. Items listed in bol
 - Pulse Oximeter
     - [↗Git 📂 **AFE44XX**](https://github.com/uutzinger/Arduino_AFE44XX)
 - Stethoscope
-    - [↗Git 📂 Audio Driver (ES8388)](https://github.com/pschatzmann/arduino-audio-driver)
+    - [↗Git 📂 Audio Driver fork (ES8388 standby fix)](https://github.com/uutzinger/Arduino_AudioDriver/tree/fix/es8388-standby)
     - [↗Git 📂 **MPR**](https://github.com/uutzinger/Arduino_MPR)
     - [↗Git 📂 AudioTools (test sketches)](https://github.com/pschatzmann/arduino-audio-tools)
 - Activity v1

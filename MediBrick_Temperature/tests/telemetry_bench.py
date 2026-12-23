@@ -17,13 +17,16 @@ else:
     print("The USB port is in use. Measuring BLE independently.", flush=True)
 
 pattern = re.compile(r" *(?:nan|-?\d+(?:\.\d{2})?)(?:, *(?:nan|-?\d+(?:\.\d{2})?))* *")
-def capture(command=None, seconds=1):
+def capture(command=None, seconds=1, *, command_link="BLE"):
     ble.records.clear()
     received = bytearray()
     if usb:
         usb.reset_input_buffer()
     if command:
-        ble.send(command + b"\r\n")
+        if command_link == "USB":
+            usb.write(command + b"\r\n")
+        else:
+            ble.send(command + b"\r\n")
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         service_events(.01)
@@ -42,6 +45,13 @@ def expected_for_mode(mode, count):
                    "3": ("bridge_diff", "mV"), "4": ("adc", "mV")}[mode]
     return "[#] TEMPERATURE_FIELDS," + ",".join(f"{group}_{i}_{unit}" for i in range(1, count + 1))
 
+def verify_header_queries(mode, count):
+    for issuing_link in (("BLE", "USB") if usb else ("BLE",)):
+        for name, data in capture(b"H", .65, command_link=issuing_link).items():
+            headers, _ = inspect(data)
+            expected = [expected_for_mode(mode, count)] if name == issuing_link else []
+            assert headers == expected, (issuing_link, name, headers)
+
 try:
     status = ble.query(b"s", b"Steinhart-Hart", 12)
     links = re.search(r"Continuous data display: (ON|OFF) \| USB: (ON|OFF) \| BLE: (ON|OFF)", status)
@@ -58,14 +68,15 @@ try:
     ble.query(b"m2", b"temperature", .3)
     ble.query(b"Lsa1", b"Lsa1", .3)
     ble.query(b"Lba1", b"Lba1", .3)
+    verify_header_queries("2", c // 2)
     initial = capture(b"zA" if usb else b"zB", 1.65)
     fast_counts = {}
     for name, data in initial.items():
         headers, rows = inspect(data)
-        assert headers == [expected_for_mode("2", c // 2)], (name, headers, data[:300])
+        assert not headers, (name, headers)
         assert all(len(row.split(",")) == c // 2 for row in rows)
         fast_counts[name] = len(rows)
-        print(f"{name}: temperature header, {len(rows)} rows in 1.65 s at factor 1", flush=True)
+        print(f"{name}: {len(rows)} header-free rows in 1.65 s at factor 1", flush=True)
 
     ble.query(b"Lba5", b"Lba5", .4)
     for name, data in capture(seconds=1.65).items():
@@ -92,9 +103,10 @@ try:
         fields = c if field_mode == "4" else c // 2
         for name, data in capture(command, .6).items():
             headers, rows = inspect(data)
-            assert headers == [expected_for_mode(field_mode, fields)], (name, command, headers)
+            assert not headers, (name, command, headers)
             assert rows and len(rows[-1].split(",")) == fields, (name, command, rows)
-            print(f"{name}: {command.decode()} header and {fields} value fields verified", flush=True)
+            print(f"{name}: {command.decode()} has {fields} value fields without an automatic header", flush=True)
+        verify_header_queries(field_mode, fields)
 finally:
     try:
         if snapshot:

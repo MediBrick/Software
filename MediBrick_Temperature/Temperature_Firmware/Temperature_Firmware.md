@@ -15,8 +15,8 @@ The sketch selects the configuration for the board you compile for.
 
 | | ESP32 (SparkFun Thing Plus C, WROOM) | ESP32-S3 (Adafruit Feather ESP32-S3) | ESP32-C5 (SparkFun Thing Plus) |
 |---|---|---|---|
-| Thermistors | 3 | 2, 3 only with I2C turned off | 3 with I2C on or off |
-| ADC channels | 6 | 4, 6 only with I2C turned off | 6 on ADC1 |
+| Thermistors | 3 | Up to 2 | 3 |
+| ADC channels | 6 | Up to 4 | 6 on ADC1 |
 | Default ADC channels | 6 | 4 | 6 |
 | Total ADC sampling rate (all channels together) | 20 kHz to 2 MHz | 611 Hz to 83.3 kHz | 611 Hz to 83.3 kHz |
 | Bytes per conversion result in a DMA frame | 2 | 4 | 4 |
@@ -24,7 +24,7 @@ The sketch selects the configuration for the board you compile for.
 | Bits per conversion | 12 | 12 | 12 |
 | USB | USB-UART bridge, the baud rate is the real line rate | native USB, the baud rate is ignored | native USB Serial/JTAG, the baud rate is ignored |
 
-On the ESP32-S3 the third thermistor uses GPIO4, which is the I2C clock line (SCL) of the STEMMA QT connector. It can only be used when I2C is turned off (`w0`).
+The Feather ESP32-S3 is limited to two thermistors and four ADC channels. GPIO4 is the STEMMA QT clock (SCL) and stays reserved for I²C so the MAX17048 battery gauge remains available for low-voltage detection.
 
 Each thermistor needs two ADC channels for the A and B sides of its Wheatstone bridge. The full-bridge converter subtracts the second channel from the first, giving A − B in the firmware's channel order. The table maps the thermistor board's J1 pad names to each controller's GPIOs and ADC channels. [Thermistor board assembly](https://github.com/MediBrick/Thermistor_Brick/blob/main/assembly.md)
 
@@ -39,12 +39,11 @@ Pad of the J1 header on the thermistor board and the ADC channel it is connected
 | A4 | thermistor 1, B | GPIO32, ADC1-CH4 | D10, ADC1-CH9 | A4, GPIO5, ADC1-CH4 |
 | A3 | thermistor 2, A | GPIO34, ADC1-CH6 | D5, ADC1-CH4 | A3, GPIO4, ADC1-CH3 |
 | A2 | thermistor 2, B | GPIO39, ADC1-CH3 | D6, ADC1-CH5 | A2, GPIO3, ADC1-CH2 |
-| A1 | thermistor 3, A | GPIO36, ADC1-CH0 | A5, GPIO8, ADC1-CH7 with `w0` | A1, GPIO2, ADC1-CH1 |
-| A0 | thermistor 3, B | GPIO35, ADC1-CH7 | SCL, GPIO4, ADC1-CH3 with `w0` | A0, GPIO1, ADC1-CH0 |
+| A1 | thermistor 3, A | GPIO36, ADC1-CH0 | — | A1, GPIO2, ADC1-CH1 |
+| A0 | thermistor 3, B | GPIO35, ADC1-CH7 | — | A0, GPIO1, ADC1-CH0 |
 
 For the ESP32 Thing Plus C, follow the GPIO numbers in the table when checking the firmware wiring against the board. [SparkFun Thing Plus C schematic](https://docs.sparkfun.com/SparkFun_Thing_Plus_ESP32_WROOM_C/board_files/schematic.pdf) · [Espressif ESP32 ADC channel mapping](https://docs.sparkfun.com/SparkFun_Thing_Plus_ESP32_WROOM_C/component_documentation/esp32_soc_datasheet_en.pdf)
 
-On the Feather, wire the third thermistor's bridge outputs to A5 and SCL as shown above and turn I²C off.
 D11 and D12 are analog-capable on ADC2. The firmware samples the thermistor bridges on ADC1. [Adafruit Feather ESP32-S3 pinout](https://learn.adafruit.com/adafruit-esp32-s3-feather/pinouts)
 
 On the Thing Plus ESP32-C5, Qwiic uses GPIO23 (SDA) and GPIO24 (SCL), leaving all six ADC inputs available. [SparkFun schematic](https://cdn.sparkfun.com/assets/1/9/7/4/2/SparkFun_Thing_Plus_ESP32_C5.pdf), [Espressif ADC pin assignments](https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32c5/schematic-checklist.html#adc), [ESP-IDF ADC limits](https://github.com/espressif/esp-idf/blob/v5.5/components/soc/esp32c5/include/soc/soc_caps.h).
@@ -52,10 +51,15 @@ On the Thing Plus ESP32-C5, Qwiic uses GPIO23 (SDA) and GPIO24 (SCL), leaving al
 
 ### Output
 
-Each reported sample is a CRLF-terminated CSV row sent to the selected USB and/or BLE link. When acquisition and reporting start, after a detectable reconnect, and when mode or channel count changes, each link gets a field header before rows in the new format. For example:
+Each reported sample is a CRLF-terminated CSV row sent to the selected USB and/or BLE link. Telemetry is header-free. Send `H` over USB or BLE to see the field header for the current mode and channel count on that link. For example, `H` in temperature mode with three thermistors returns
 
 ```text
 [#] TEMPERATURE_FIELDS,thermistor_1_degC,thermistor_2_degC,thermistor_3_degC
+```
+
+A sample in that configuration looks like this
+
+```text
 36.40, 35.90, 22.10
 ```
 
@@ -66,7 +70,7 @@ Each reported sample is a CRLF-terminated CSV row sent to the selected USB and/o
 | `m3`, full bridge | `bridge_diff_1_mV` through `bridge_diff_N_mV` | Signed integer millivolts, A − B in the firmware's channel order. |
 | `m4`, half bridge | `adc_1_mV` through `adc_N_mV` | Integer millivolts, one field per configured ADC input in the order shown in the board pin table. |
 
-A full bridge uses two ADC inputs per thermistor. Rows contain only new averaged samples. There is no on-wire timestamp or separate validity flag. The nominal interval between rows is the link’s decimation factor divided by `f`, in seconds. Queue drops can make the actual interval longer. A UART bridge may not expose host reconnects. Toggle reporting with `z` to request a fresh header in that case.
+A full bridge uses two ADC inputs per thermistor. Rows contain only new averaged samples. There is no on-wire timestamp or separate validity flag. The nominal interval between rows is the link’s decimation factor divided by `f`, in seconds. Queue drops can make the actual interval longer.
 
 When the nominal BLE rate exceeds 20 rows/s, the firmware batches BLE telemetry until 105 bytes are queued or the batching wait reaches 80 ms. A queued command reply bypasses that wait while preserving the order of bytes already in the queue.
 
@@ -101,7 +105,7 @@ Loop and CPU sampling runs about every 500 ms. The report uses intervals that en
 
 ### Battery, display and button
 
-With I2C on (`w1`) the firmware looks for a MAX17048 battery gauge and a 128x32 SSD1306 OLED (address 0x3C) on the STEMMA QT / QWIIC connector. Both are optional. With I2C off (`w0`) the firmware stops polling the gauge and updating the display. On the ESP32-S3 this also frees SCL for the third thermistor.
+Keep I²C active for the MAX17048 battery gauge. The optional 128×32 SSD1306 OLED at address `0x3C` shares the same STEMMA QT or Qwiic bus. The current sketch still accepts the legacy `w0` command, which stops battery monitoring. Its removal and the addition of panel-only power control are tracked in the [Temperature task list](../TaskList.md#acquisition-status-display-and-power).
 
 * **Status** opens on deep-sleep wake. It shows the wake source, current ADC state and mode, BLE link state, and battery charge or gauge status.
 * **Battery** opens on cold boot and shows battery level, charge rate in %/hr, and a charge/discharge indicator.
@@ -111,7 +115,7 @@ With I2C on (`w1`) the firmware looks for a MAX17048 battery gauge and a 128x32 
 * The SparkFun ESP32-C5 build drives GPIO26 high while awake and holds it low during deep sleep. With the factory `IO26/LP/3V3` jumper position, the peripheral regulator stays enabled. With the jumper set to `LP`, GPIO26 switches the `3.3V_P` rail. The Qwiic OLED follows that rail when `QPOW` selects `3V3P`. [SparkFun board guide](https://docs.sparkfun.com/SparkFun_Thing_Plus_ESP32-C5/hardware/hardware_overview#solder-jumpers)
 * `s` shows the battery level and charge rate.
 
-The foreground reads one MAX17048 register per pass and publishes voltage, charge, and charge rate together after a complete poll. The battery page shows **Gauge missing** until a sample is available, **Gauge stale** after a read failure or six seconds without a fresh sample, and **No battery** when the gauge reports 2.5 V or less. Automatic shutdown uses fresh readings. The low-battery warning starts below 10%. Shutdown is requested at 5% or less or at 3.4 V or less after 20 seconds with no detected USB host and a nonpositive charge rate. USB host detection requires a native Hardware CDC and JTAG build.
+The foreground reads one MAX17048 register per pass and publishes voltage, charge, and charge rate together after a complete poll. The battery page shows **Gauge missing** until a sample is available, **Gauge stale** after a read failure or six seconds without a fresh sample, and **No battery** when the gauge reports 2.5 V or less. The low-battery warning starts below 10%.
 
 An unavailable gauge or OLED is retried every five seconds while I²C is on. Startup and wake steps use one checked Wire exchange per foreground pass, with a 5 ms Wire timeout. The OLED also gets a presence check after five seconds without a frame transfer. `i` shows which devices are online or retrying. The firmware logs a device fault once per outage and reports recovery when it responds again.
 
@@ -119,7 +123,15 @@ Use `Li` for 100 kHz or `LI` for 400 kHz on the shared panel bus. `i` shows the 
 
 In `i`, **Panel timing maxima since boot** shows the longest single gauge register read, OLED region transfer, and screen render, in microseconds. OLED transfer timing includes the address and data writes for one changed region. Render timing covers drawing one frame into memory. Failed transactions count toward the maxima, and operations that have yet to run show `unavailable (no samples)`. These timings cover scheduled panel work after initialization and reset at reboot or deep-sleep wake.
 
-The sleep notice and reply drain use a timed transition. The C5 can enter button-requested sleep while the button is held. The ESP32 and ESP32-S3 wait for release. The firmware closes the BLE peer before stopping the radio, stops acquisition, and closes I²C before powering down a switched panel rail. If sleep is rejected, it attempts to restore the previous running peripherals and reports the result in `i`. Gauge initialization checks that the MAX17048 sleep bit is clear. The `x` command uses the bounded reply drain and peripheral teardown before restarting.
+The sleep notice and reply drain use a timed transition. The C5 can enter button-requested sleep while the button is held. The ESP32 and ESP32-S3 wait for release for manual sleep. The firmware closes the BLE peer before stopping the radio, stops acquisition, and closes I²C before powering down a switched panel rail. If manual sleep is rejected, it attempts to restore the previous running peripherals and reports the result in `i`. Gauge initialization checks that the MAX17048 sleep bit is clear. The `x` command uses the bounded reply drain and peripheral teardown before restarting.
+
+#### Automatic low-battery shutdown
+
+With a working MAX17048, the firmware requests deep sleep after fresh readings stay at or below **3.30 V** for at least five seconds. Readings arrive about every two seconds. It rechecks voltage before stopping acquisition, the display, and BLE. The BLE peer gets a bounded disconnect grace period. If the MCU rejects low-battery sleep, the firmware retries with the loads stopped. The saved profile is retained.
+
+Startup checks the battery before enabling the OLED, BLE, or ADC when the gauge is available. A cold boot at or below **3.30 V** returns to sleep. After low-battery shutdown, a button wake requires a fresh reading of **3.50 V** or higher to resume on battery power. A held button cannot prevent low-battery shutdown. On ESP32 and ESP32-S3, releasing a held button can trigger the next voltage check. Profiles saved with the legacy bus-off setting need migration to keep battery monitoring active. The [Temperature task list](../TaskList.md#acquisition-status-display-and-power) tracks this change.
+
+On stock boards, connect USB to charge and press the wake button once the battery reaches **3.50 V**. If the assembly has an active-high 3.3 V VBUS detector, set `USB_POWER_SENSE_PIN` to its dedicated GPIO. With verified external power, the firmware permits startup even while the cell is low. Press the wake button or reset if the board is already asleep. Use a protected LiPo pack. [SparkFun C5 charging](https://docs.sparkfun.com/SparkFun_Thing_Plus_ESP32-C5/hardware/hardware_assembly) · [Feather power management](https://learn.adafruit.com/adafruit-esp32-s3-feather/power-management) · [Shared firmware shutdown requirements](../../Frimware_Specifications.md#automatic-low-battery-shutdown)
 
 ### Limitations
 
@@ -245,13 +257,7 @@ With these resistors `g1` is accurate for thermistor resistances up to about 12 
 
 ### 5. Number of channels and I2C
 
-Each thermistor uses two ADC channels: `c2` for one, `c4` for two, `c6` for three thermistors.
-On the ESP32-S3, `c6` requires I2C to be turned off first (`w0`), because the third thermistor uses the I2C clock pin.
-
-```
-w0
-c6
-```
+Use `c2` for one thermistor or `c4` for two. Use `c6` for three thermistors on the ESP32 Thing Plus C and ESP32-C5. On the Feather ESP32-S3, use `c2` or `c4` and keep I²C active for the battery gauge.
 
 ### 6. Output rate and bin size
 
@@ -309,8 +315,7 @@ Schema-2 and schema-3 profiles retain calibration and other settings and default
 | `m1` / `m2` / `m3` | full-bridge resistance in ohms / temperature in °C / voltage difference in mV |
 | `m4` | half bridge, one voltage in mV per ADC input |
 | `A` / `A0` / `A1` | show / disable / enable acquisition autostart. Save with `Ps`. |
-| `c2`, `c4`, `c6` | number of ADC channels (2 per thermistor) |
-| `w0` / `w1` | I2C off / on (6 channels on the ESP32-S3 need I2C off) |
+| `c2`, `c4`, `c6` | Select two ADC channels per thermistor. Use `c2` or `c4` on the Feather ESP32-S3. |
 | `Li` / `LI` | select a 100 kHz / 400 kHz panel I²C clock. Save with `Ps`. |
 | `Oc` / `Oc<0–255>` | show or set OLED contrast. Save with `Ps`. |
 | `f<Hz>` | output rate per thermistor, subject to the board's ADC limits and a command maximum of 65535 Hz |
@@ -321,6 +326,7 @@ Schema-2 and schema-3 profiles retain calibration and other settings and default
 | `r<th>,<R1>,<R2>,<R3>` | bridge resistors of thermistor 1 to 3 in Ohm |
 | `h<A>,<B>,<C>` | Steinhart-Hart coefficients |
 | `z` | toggle continuous data display on / off |
+| `H` | show the configured data field header on the issuing link, even with acquisition or reporting stopped |
 | `zs` / `zb` / `za` | switch off the data output to USB / BLE / both |
 | `zS` / `zB` / `zA` | switch on the data output to USB / BLE / both (and turn the data display on) |
 | `Lsa` / `Lsa<1..255>`, `Lba` / `Lba<1..255>` | show or set the USB / BLE telemetry decimation factor independently. Save with `Ps`. |

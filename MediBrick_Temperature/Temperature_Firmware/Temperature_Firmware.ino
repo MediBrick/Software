@@ -52,9 +52,13 @@ constexpr size_t BLE_PROFILE_NAME_BYTES = 25;  // preserve the saved profile lay
 #define BLE_PWR_MAX 9                          // dBm
 #define BLE_STALL_MS 5000                      // BLE output buffer half full and nothing sent for this long: the BLE sender is stuck
 #define BATTERY_LOW_PERCENT 10.0f              // low battery warning below this level
-#define BATTERY_SHUTDOWN_PERCENT 5.0f          // shut down at or below this level or voltage ...
-#define BATTERY_SHUTDOWN_VOLT 3.4f             // (the 3.3 V regulator needs about 3.5 V under load)
-#define BATTERY_SHUTDOWN_HOLD_MS 20000UL       // ... when it lasted this long without USB host and without charging
+constexpr float BATTERY_SHUTDOWN_VOLT = 3.30f;
+constexpr float BATTERY_RESTART_VOLT = 3.50f;
+constexpr uint32_t BATTERY_SHUTDOWN_HOLD_US = 5000000;
+constexpr uint32_t GAUGE_SETTLE_US = 1100000;
+// Stock boards have no GPIO wired to VBUS. Use an unassigned input only with
+// an active-high 3.3 V USB power detector fitted to the assembly.
+constexpr int USB_POWER_SENSE_PIN = -1;
 
 // Data outputs, bit mask in the settings
 #define DATA_OUT_USB  0x01                     // send data over USB serial
@@ -383,7 +387,7 @@ PanelDisplay display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire);
 bool     i2c_started = false;               // Wire is running (I2C on)
 bool     battery_available = false;
 bool     display_available = false;
-enum class GaugeStartup : uint8_t { Probe, ReadConfig, ClearSleep, ClearEnSleep, VerifyAwake };
+enum class GaugeStartup : uint8_t { Probe, ReadConfig, ClearSleep, ClearEnSleep, VerifyAwake, DisableHibernate };
 GaugeStartup gauge_startup = GaugeStartup::Probe;
 uint16_t gauge_awake_config = 0;
 bool gauge_needs_mode_clear = false;
@@ -405,7 +409,7 @@ size_t   oled_offset = OLED_FRAME_BYTES;
 bool     oled_frame_known = false;
 uint8_t  battery_read_phase = 0;
 uint16_t battery_raw[3] = {};
-uint32_t battery_empty_since_ms = 0;
+uint32_t battery_empty_since_us = 0;
 bool     battery_empty_timing = false;
 bool     battery_low_logged = false;
 uint32_t last_display_us = 0;
@@ -475,8 +479,6 @@ bool ble_session_wrote = false;
 bool ble_waiting_for_disconnect = false;
 uint32_t ble_close_requested_ms = 0;
 bool usb_telemetry_connected = false;
-bool usb_header_sent = false;
-bool ble_header_sent = false;
 uint32_t ble_batch_started_us = 0;
 size_t ble_reply_through = 0; // Queue position immediately after the last command reply.
 uint8_t usb_rows_until_telemetry = 0;
@@ -491,6 +493,8 @@ Settings pending_profile;
 bool pending_profile_defaults = false;
 bool pending_profile_name_shortened = false;
 bool sleep_low_battery = false;
+bool battery_startup_blocked = false;
+RTC_DATA_ATTR bool low_battery_wake_lock = false;
 bool shutdownPending();
 
 void replyLine(Print& output, int level, const char* format, ...) {
@@ -769,7 +773,6 @@ bool applySettings(Print& output, Settings candidate, bool fit_bin = true) {
     return false;
   }
   if (previous.mode != candidate.mode || previous.channels != candidate.channels) {
-    usb_header_sent = ble_header_sent = false;
     last_value_count = 0;
   }
   if (previous.v_in != candidate.v_in || memcmp(previous.r, candidate.r, sizeof(previous.r)) ||
@@ -935,7 +938,6 @@ void stopMeasurement() {
   TemperatureAdc::stop();
   measurement_running = false;
   last_value_count = 0;
-  usb_header_sent = ble_header_sent = false;
 }
 
 bool startMeasurement() {
@@ -971,7 +973,6 @@ void refreshUsbSession() {
   const bool connected = static_cast<bool>(Serial);
   if (connected == usb_telemetry_connected) return;
   usb_telemetry_connected = connected;
-  usb_header_sent = false;
   usb_rows_until_telemetry = 0;
   if (!connected) {
     usb_out_buff.clear();
@@ -999,16 +1000,7 @@ bool batchBleTelemetry() {
          settings.out_rate > BLE_BATCH_MIN_ROWS_PER_SEC * settings.ble_decimation;
 }
 
-void serviceTelemetryHeaders() {
-  const uint8_t links = telemetryLinks();
-  const bool usb_enabled = links & DATA_OUT_USB;
-  const bool ble_enabled = links & DATA_OUT_BLE;
-  if (!usb_enabled) usb_header_sent = false;
-  if (!ble_enabled) ble_header_sent = false;
-  const bool send_usb = usb_enabled && !usb_header_sent;
-  const bool send_ble = ble_enabled && !ble_header_sent;
-  if (!send_usb && !send_ble) return;
-
+void printTelemetryHeaders(Print& output) {
   const char* field = "thermistor";
   const char* unit = "degC";
   if (settings.mode == MODE_HALF_BRIDGE) {
@@ -1021,22 +1013,19 @@ void serviceTelemetryHeaders() {
     unit = "ohm";
   }
 
-  char header[128] = "[#] TEMPERATURE_FIELDS";
+  char header[128] = "TEMPERATURE_FIELDS";
   size_t length = strlen(header);
   const uint32_t fields = valuesPerLine(settings);
   for (uint32_t i = 0; i < fields; ++i) {
-    const size_t room = sizeof(header) - length - 2; // leave room for CRLF
+    const size_t room = sizeof(header) - length;
     const int written = snprintf(header + length, room, ",%s_%u_%s", field, (unsigned)(i + 1), unit);
     if (written < 0 || static_cast<size_t>(written) >= room) {
-      ++formatted_lines_dropped;
+      replyLine(output, REPLY_QUERY, "Telemetry header unavailable.");
       return;
     }
     length += written;
   }
-  header[length++] = '\r';
-  header[length++] = '\n';
-  if (send_usb) usb_header_sent = queueTelemetryRecord(usb_out_buff, header, length);
-  if (send_ble) ble_header_sent = queueTelemetryRecord(ble_out_buff, header, length);
+  replyLine(output, REPLY_QUERY, "%s", header);
 }
 
 bool telemetryRowDue(uint8_t factor, uint8_t& until_next) {
@@ -1051,18 +1040,17 @@ bool telemetryRowDue(uint8_t factor, uint8_t& until_next) {
 void setDataReporting(bool enabled) {
   if (enabled != data_reporting) {
     usb_rows_until_telemetry = ble_rows_until_telemetry = 0;
-    usb_header_sent = ble_header_sent = false;
   }
   data_reporting = enabled;
 }
 
-// Append samples in the same queue order as the header and command replies.
+// Append samples in the same queue as command replies.
 void queueLine(uint8_t links, const char* line, size_t len) {
   if (links & DATA_OUT_USB) {
-    if (!usb_header_sent || !queueTelemetryRecord(usb_out_buff, line, len)) ++usb_lines_dropped;
+    if (!queueTelemetryRecord(usb_out_buff, line, len)) ++usb_lines_dropped;
   }
   if ((links & DATA_OUT_BLE) && bleSessionReady()) {
-    if (!ble_header_sent || !queueTelemetryRecord(ble_out_buff, line, len)) ++ble_lines_dropped;
+    if (!queueTelemetryRecord(ble_out_buff, line, len)) ++ble_lines_dropped;
   }
 }
 
@@ -1148,7 +1136,6 @@ void bleStop() {
   ble_out_buff.clear();
   ble_batch_started_us = 0;
   ble_reply_through = 0;
-  ble_header_sent = false;
   ble_lr.reset();
   ble_rows_until_telemetry = 0;
   handled_ble_session = ble_session_changes.load();
@@ -1173,7 +1160,6 @@ void refreshBleSession() {
     ble_out_buff.clear();
     ble_batch_started_us = 0;
     ble_reply_through = 0;
-    ble_header_sent = false;
     ble_rows_until_telemetry = 0;
     if (!ble_on) return;
     for (size_t unread = ble.getRxUsed(); unread && ble.read() >= 0; --unread) {}
@@ -1228,14 +1214,15 @@ void serviceCommandAction() {
   } else if (ble_waiting_for_disconnect || ble.isConnected()) {
     if (elapsed_ms < BLE_ACTION_CLOSE_MS) return;
     ble_waiting_for_disconnect = false;
+    bool force_close = pending_action == CommandAction::Sleep && sleep_low_battery;
 #if defined(CONFIG_IDF_TARGET_ESP32C5)
     // NimBLE stops any remaining connection as part of controller shutdown.
     // Let an explicit radio stop or restart proceed after the peer-close grace period.
-    if (pending_action == CommandAction::StopBle || pending_action == CommandAction::RestartBle) {
-      LOGW("BLE peer close timed out; stopping the radio");
-    } else
+    force_close |= pending_action == CommandAction::StopBle || pending_action == CommandAction::RestartBle;
 #endif
-    {
+    if (force_close) {
+      LOGW("BLE peer close timed out; stopping the radio");
+    } else {
       if (shutdownPending()) display_update_requested = true;
       if (pending_action == CommandAction::ApplyProfile) last_profile_result = "Canceled before applying: BLE peer did not disconnect";
       pending_action = CommandAction::None;
@@ -1618,8 +1605,9 @@ void printSettingsHeader(Print& output) {
     replyLine(output, REPLY_QUERY, "Battery: %s | Display: %s%s", battery_state == BatterySampleState::Stale ? "stale" : "unavailable",
               display_available ? "yes" : "no", settings.i2c ? "" : " (I2C off, w1 to enable)");
   }
-  replyLine(output, REPLY_QUERY, "Battery limits: low warning below %.0f %%, shutdown at %.0f %% or %.1f V after %lu s without USB host and without charging",
-        BATTERY_LOW_PERCENT, BATTERY_SHUTDOWN_PERCENT, BATTERY_SHUTDOWN_VOLT, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
+  replyLine(output, REPLY_QUERY, "Battery limits: warning below %.0f %%, shutdown at %.2f V for %lu s, restart at %.2f V | USB power: %s",
+        BATTERY_LOW_PERCENT, BATTERY_SHUTDOWN_VOLT, static_cast<unsigned long>(BATTERY_SHUTDOWN_HOLD_US / 1000000),
+        BATTERY_RESTART_VOLT, USB_POWER_SENSE_PIN < 0 ? "unsensed" : externalPowerPresent() ? "present" : "absent");
   replyLine(output, REPLY_QUERY, "--------------------------------------------------------------------------------");
   printSettings(output, REPLY_QUERY, settings);
   replyLine(output, REPLY_QUERY, "================================================================================");
@@ -1688,11 +1676,11 @@ void helpMenu(Print& output) {
     "| i: show boot report, status, limits    | zB / zb: BLE telemetry on / off        |",
     "| x: reboot                              | zA / za: both links on / off           |",
     "| Button: tap to change display page     | .: toggle measurement                  |",
-    "| Hold 2 s to start sleep                | >: start measurement                   |",
-    "| Press again to wake                    | <: stop measurement                    |",
-    "| l / l<0-5>: show / set logger level    | A / A0 / A1: show / disable / enable   |",
-    "|  0 debug, 1 info, 2 warning, 3 error   | acquisition autostart at boot          |",
-    "|  4 critical, 5 none                    |                                        |",
+    "|  hold 2 s to start sleep               | >: start measurement                   |",
+    "|  press again to wake                   | <: stop measurement                    |",
+    "| l / l<0-5>: show / set logger level    | H: show data field headers             |",
+    "|  0 debug, 1 info, 2 warning, 3 error   | A / A0 / A1: show / disable / enable   |",
+    "|  4 critical, 5 none                    |  acquisition autostart at boot         |",
     "|========================================|========================================|",
     "| PERSISTENCE                            | MEASUREMENT MODES                      |",
     "|----------------------------------------|----------------------------------------|",
@@ -1707,10 +1695,10 @@ void helpMenu(Print& output) {
     "|----------------------------------------|----------------------------------------|",
     "| c2 / c4 / c6: number of ADC channels   | v<mV>: bridge supply, 1000..5000 mV    |",
     "| f<Hz>: output rate per thermistor      | r<th>,<R1>,<R2>,<R3>: resistors (Ohm)  |",
-    "| n<bin>: ADC samples averaged per bin   | th: thermistor number, 1..3            |",
-    "| g<0-3>: ADC attenuation index          | h<A>,<B>,<C>: Steinhart-Hart coeffs    |",
-    "| See i for rate and bin limits          | Example: r1,9960,9970,9960             |",
-    "| Lq / Lq0 / Lq1 / Lqd: ADC wait         | Example: h1.1e-3,2.37e-4,7.5e-8        |",
+    "| n<bin>: ADC samples averaged per bin   |  th: thermistor number, 1..3           |",
+    "| g<0-3>: ADC attenuation index          |  example: r1,9960,9970,9960            |",
+    "|  see i for rate and bin limits         | h<A>,<B>,<C>: Steinhart-Hart coeffs    |",
+    "| Lq / Lq0 / Lq1 / Lqd: ADC wait         |  example: h1.1e-3,2.37e-4,7.5e-8       |",
     "|========================================|========================================|",
     "| ENGINEERING: OLED                      | ENGINEERING: T                         |",
     "|----------------------------------------|----------------------------------------|",
@@ -1719,21 +1707,21 @@ void helpMenu(Print& output) {
     "|========================================|========================================|",
     "| LINK: I2C                                                                       |",
     "|----------------------------------------|----------------------------------------|",
-    "| w0 / w1: panel bus off / on            | Li / LI: I2C 100 / 400 kHz             |",
-    "| ESP32-S3: c6 requires w0               |                                        |",
+    "| w0 / w1: I2C bus off / on              | Li / LI: I2C 100 / 400 kHz             |",
+    "|  c6 requires w0 on ESP32-S3            |                                        |",
     "|========================================|========================================|",
     "| LINK: USB                                                                       |",
     "|----------------------------------------|----------------------------------------|",
-    "| Ls<baud>: host UART rate at boot       | Native USB CDC ignores UART baud       |",
-    "| Ls: 9600..2000000, save with Ps        |                                        |",
+    "| Ls<baud>: boot UART, 9600..2000000     |                                        |",
+    "|  save with Ps, ignored by native USB   |                                        |",
     "| Lsa / Lsa<n>: decimation 1..255        | Lsu / Lsu<bytes/s>: throughput est.    |",
     "| Lss: transport status                  | Lsr: show nominal row rate             |",
     "|========================================|========================================|",
     "| LINK: BLUETOOTH                                                                 |",
     "|----------------------------------------|----------------------------------------|",
     "| Lb / LB: BLE stop / start              | Lbm<0-3>: BLE mode (restarts BLE)      |",
-    "| Lbn<name>: next start, 21 ASCII chars  | 0 Fast, 1 LowPower,                    |",
-    "| Lbp<dBm>: TX power, -24..+9 dBm        | 2 LongRange, 3 Balanced                |",
+    "| Lbn<name>: next start, 21 ASCII chars  |  0 Fast, 1 LowPower,                   |",
+    "| Lbp<dBm>: TX power, -24..+9 dBm        |  2 LongRange, 3 Balanced               |",
     "| Lbpd: restore mode default power       |                                        |",
     "| Lba / Lba<n>: decimation 1..255        | Lbu / Lbu<bytes/s>: throughput est.    |",
     "| Lbs: transport status                  | Lbr: show nominal row rate             |",
@@ -1775,6 +1763,7 @@ bool parseIntegerInRange(const char* text, double& value, double minimum, double
 void handleGeneralCommand(char c, Print& output, CommandSource source) {
   switch (c) {
     case '?': helpMenu(output); break;
+    case 'H': printTelemetryHeaders(output); break;
     case 's': printSettingsHeader(output); break;
     case 'i': printSystemInfo(output); break;
     case 'T': printTemperatureQuery(output, false); break;
@@ -1860,7 +1849,6 @@ void handleParameterCommand(const char* cmd, CommandReply& output, CommandSource
         if (!applySettings(output, next, false)) break;
       } else if (mode != settings.mode) {
         settings.mode = mode;
-        usb_header_sent = ble_header_sent = false;
         last_value_count = 0;
       }
       replyLine(output, LOG_LEVEL_INFO, "Output: %s", modeName(settings.mode));
@@ -2220,7 +2208,7 @@ void markGaugeUnavailable(uint32_t now_us, const char* operation, DriverError er
 void markGaugeReady(uint32_t now_us) {
   if (!gauge_driver.fault_active) LOGI("MAX17048 initialized and awake");
   battery_available = true;
-  last_battery_us = now_us - BATTERY_UPDATE_INTERVAL_US;
+  last_battery_us = now_us - BATTERY_UPDATE_INTERVAL_US + GAUGE_SETTLE_US;
 }
 
 // One checked Wire exchange per pass, including the MAX17048 wake sequence.
@@ -2232,7 +2220,7 @@ bool serviceGaugeStartup(uint32_t now_us) {
       if (now_us - last_gauge_attempt_us < PANEL_RETRY_US) return false;
       const DriverError error = readGaugeRegister(MAX17043_VERSION, value);
       if (error) markGaugeUnavailable(now_us, "read version", error);
-      else if (!(value & 0x0010)) markGaugeUnavailable(now_us, "probe", {"unexpected version", value});
+      else if ((value & 0xFFF0) != 0x0010) markGaugeUnavailable(now_us, "probe", {"unexpected version", value});
       else gauge_startup = GaugeStartup::ReadConfig;
       break;
     }
@@ -2244,7 +2232,7 @@ bool serviceGaugeStartup(uint32_t now_us) {
         gauge_needs_mode_clear = true;
         gauge_startup = GaugeStartup::ClearSleep;
       } else if (gauge_needs_mode_clear) gauge_startup = GaugeStartup::ClearEnSleep;
-      else markGaugeReady(now_us);
+      else gauge_startup = GaugeStartup::DisableHibernate;
       break;
     }
     case GaugeStartup::ClearSleep: {
@@ -2266,6 +2254,13 @@ bool serviceGaugeStartup(uint32_t now_us) {
       const DriverError error = readGaugeRegister(MAX17043_CONFIG, value);
       if (error) markGaugeUnavailable(now_us, "verify wake", error);
       else if (value & MAX17043_CONFIG_SLEEP) markGaugeUnavailable(now_us, "verify wake", {"sleep bit still set", value});
+      else gauge_startup = GaugeStartup::DisableHibernate;
+      break;
+    }
+    case GaugeStartup::DisableHibernate: {
+      // The active gauge updates VCELL every 250 ms. Hibernate can take 45 s.
+      const DriverError error = writeGaugeRegister(MAX17048_HIBRT, MAX17048_HIBRT_DISHIB);
+      if (error) markGaugeUnavailable(now_us, "disable hibernate", error);
       else markGaugeReady(now_us);
       break;
     }
@@ -2599,12 +2594,28 @@ void drawMeasurementScreen() {
   }
 }
 
-bool usbHostPresent() {
-#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 1
-  return Serial.isPlugged();
-#else
-  return false; // This USB mode cannot distinguish a host from a charger.
-#endif
+bool externalPowerPresent() {
+  return USB_POWER_SENSE_PIN >= 0 && digitalRead(USB_POWER_SENSE_PIN) == HIGH;
+}
+
+bool validCellVoltage(float voltage) {
+  return voltage > 2.5f && voltage <= 4.5f;
+}
+
+float readBatteryVoltage() {
+  uint16_t raw;
+  if (!battery_available || readGaugeRegister(MAX17043_VCELL, raw)) return NAN;
+  const float voltage = raw * 0.000078125f;
+  return validCellVoltage(voltage) ? voltage : NAN;
+}
+
+bool batteryStartupAllowed() {
+  if (externalPowerPresent()) return true;
+  if (battery_available) delay(GAUGE_SETTLE_US / 1000);
+  const float voltage = readBatteryVoltage();
+  if (externalPowerPresent()) return true;
+  if (low_battery_wake_lock) return voltage >= BATTERY_RESTART_VOLT;
+  return !isfinite(voltage) || voltage > BATTERY_SHUTDOWN_VOLT;
 }
 
 bool wakeButtonReleased() {
@@ -2613,10 +2624,11 @@ bool wakeButtonReleased() {
 }
 
 void enterDeepSleep(const char* reason, bool low_battery) {
-  if (pending_action != CommandAction::None || (low_battery && !wakeButtonReleased())) return;
+  if (pending_action != CommandAction::None) return;
   sleep_low_battery = low_battery;
   scheduleAction(CommandAction::Sleep, CommandSource::Usb);
-  LOGI("%s, preparing deep sleep. Press the button after shutdown to wake up.", reason);
+  if (low_battery) LOGW("%s, preparing deep sleep. Connect USB to charge.", reason);
+  else LOGI("%s, preparing deep sleep. Press the button after shutdown to wake up.", reason);
   if (display_available) {
     display.clearDisplay();
     display.setTextSize(1);
@@ -2629,10 +2641,11 @@ void enterDeepSleep(const char* reason, bool low_battery) {
   }
 }
 
-esp_err_t configureButtonWake() {
+esp_err_t configureButtonWake(int wake_level) {
   const auto pin = (gpio_num_t)BUTTON_PIN;
 #if defined(CONFIG_IDF_TARGET_ESP32C5)
   // A falling edge wakes on a new press, even if the pin was low at sleep entry.
+  (void)wake_level;
   const esp_err_t error = gpio_set_pull_mode(pin, GPIO_PULLUP_ONLY);
   if (error != ESP_OK) return error;
   return esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(1ULL << BUTTON_PIN,
@@ -2643,7 +2656,7 @@ esp_err_t configureButtonWake() {
   if (error == ESP_OK) error = rtc_gpio_pulldown_dis(pin);
   if (error == ESP_OK) error = rtc_gpio_pullup_en(pin);
   if (error != ESP_OK) return error;
-  return esp_sleep_enable_ext0_wakeup(pin, 0);
+  return esp_sleep_enable_ext0_wakeup(pin, wake_level);
 #endif
 }
 
@@ -2674,11 +2687,14 @@ esp_err_t enablePeripheralPower() {
 #endif
 
 esp_err_t tryEnterSleep() {
-  esp_err_t error = configureButtonWake();
+  // On level-wake targets, let a held button wake a critical shutdown on
+  // release. The startup voltage check still runs before starting any loads.
+  const int wake_level = sleep_low_battery && digitalRead(BUTTON_PIN) == LOW ? HIGH : LOW;
+  esp_err_t error = configureButtonWake(wake_level);
   if (error != ESP_OK) return error;
 #if !defined(CONFIG_IDF_TARGET_ESP32C5)
   const auto wake_pin = (gpio_num_t)BUTTON_PIN;
-  if (rtc_gpio_get_level(wake_pin) != HIGH) return ESP_ERR_SLEEP_REJECT;
+  if (rtc_gpio_get_level(wake_pin) == wake_level) return ESP_ERR_SLEEP_REJECT;
 #endif
 #ifdef I2C_POWER
   digitalWrite(I2C_POWER, LOW);
@@ -2700,18 +2716,28 @@ esp_err_t tryEnterSleep() {
   gpio_deep_sleep_hold_en();
 #endif
 #if !defined(CONFIG_IDF_TARGET_ESP32C5)
-  if (rtc_gpio_get_level(wake_pin) != HIGH) return ESP_ERR_SLEEP_REJECT;
+  if (rtc_gpio_get_level(wake_pin) == wake_level) return ESP_ERR_SLEEP_REJECT;
 #endif
+  if (sleep_low_battery) low_battery_wake_lock = true;
   return esp_deep_sleep_try_to_start();  // Returns only when sleep is rejected.
 }
 
 void finishShutdown(bool sleep) {
-  if (sleep && sleep_low_battery && (!wakeButtonReleased() || usbHostPresent())) {
-    last_failure = "Sleep canceled: wake input held or USB host connected";
-    LOGW("%s", last_failure);
-    display_update_requested = true;
-    battery_empty_timing = false;
-    return;
+  if (sleep && sleep_low_battery) {
+    const bool external = externalPowerPresent();
+    if (external && battery_startup_blocked) {
+      ESP.restart();
+      return;
+    }
+    if (external || (!battery_startup_blocked &&
+        (batterySampleState(micros()) != BatterySampleState::Fresh || !(readBatteryVoltage() <= BATTERY_SHUTDOWN_VOLT)))) {
+      last_failure = external ? "Sleep canceled: external power detected" : "Sleep canceled: low voltage not confirmed";
+      LOGW("%s", last_failure);
+      display_update_requested = true;
+      battery_empty_timing = false;
+      sleep_low_battery = false;
+      return;
+    }
   }
   const bool was_running = measurement_running;
   const bool was_i2c_started = i2c_started;
@@ -2734,9 +2760,15 @@ void finishShutdown(bool sleep) {
     ESP.restart();
     return;
   }
-  const esp_err_t error = bus_stopped ? tryEnterSleep() : ESP_ERR_INVALID_STATE;
+  const esp_err_t error = bus_stopped || sleep_low_battery ? tryEnterSleep() : ESP_ERR_INVALID_STATE;
 
   restoreWakeButton();
+  if (sleep_low_battery) {
+    battery_startup_blocked = true;
+    LOGW("Low-battery sleep rejected (%s); retrying with loads off", esp_err_to_name(error));
+    scheduleAction(CommandAction::Sleep, CommandSource::Usb);
+    return;
+  }
 #if (defined(NEOPIXEL_POWER) || defined(I2C_POWER)) && !SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP
   gpio_deep_sleep_hold_dis();
 #endif
@@ -2811,21 +2843,19 @@ bool serviceBattery(uint32_t now) {
   battery_sample_current = true;
   gauge_driver.recover("MAX17048");
 
-  const bool battery_present = cell_voltage > 2.5f;
+  const bool battery_present = validCellVoltage(cell_voltage);
   const bool low = battery_present && cell_percent < BATTERY_LOW_PERCENT;
   if (low && !battery_low_logged) LOGW("Low battery: %.0f %%", cell_percent);
   battery_low_logged = low;
-  const bool empty = battery_present && (cell_percent <= BATTERY_SHUTDOWN_PERCENT || cell_voltage <= BATTERY_SHUTDOWN_VOLT);
-  const uint32_t now_ms = millis();
-  if (!empty || usbHostPresent() || charge_rate_percent_per_hour > 0.0f) {
+  const bool empty = battery_present && cell_voltage <= BATTERY_SHUTDOWN_VOLT;
+  if (!empty || externalPowerPresent()) {
     battery_empty_timing = false;
   } else if (!battery_empty_timing) {
     battery_empty_timing = true;
-    battery_empty_since_ms = now_ms;
-    LOGW("Battery empty (%.0f %%, %.2f V), shutting down in %lu s unless USB or a charger is connected",
-         cell_percent, cell_voltage, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
-  } else if (now_ms - battery_empty_since_ms >= BATTERY_SHUTDOWN_HOLD_MS) {
-    enterDeepSleep("Battery empty", true);
+    battery_empty_since_us = now;
+    LOGW("Battery %.2f V, shutting down if voltage stays low", cell_voltage);
+  } else if (now - battery_empty_since_us >= BATTERY_SHUTDOWN_HOLD_US) {
+    enterDeepSleep("Low battery", true);
   }
   return true;
 }
@@ -2882,6 +2912,7 @@ void setup() {
 #endif
   if (rtc_gpio_is_valid_gpio((gpio_num_t)BUTTON_PIN)) rtc_gpio_deinit((gpio_num_t)BUTTON_PIN);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
+  if constexpr (USB_POWER_SENSE_PIN >= 0) pinMode(USB_POWER_SENSE_PIN, INPUT);
   button_raw_state = button_state = digitalRead(BUTTON_PIN);
   button_ignore_release = (button_state == LOW);   // still held from the wake up
   last_button_change_us = micros();
@@ -2919,9 +2950,19 @@ void setup() {
     LOGW("Saved profile failed validation, using defaults");
   }
 
-  // Battery and display ----------
-  if (syncI2c() && i2c_started) {
-    for (int step = 0; step < 5 && serviceGaugeStartup(micros()); ++step) {}
+  // Check the battery before starting BLE, the OLED, or acquisition. A saved
+  // w0 still needs a temporary gauge check to clear a known low-battery wake.
+  if ((settings.i2c || (low_battery_wake_lock && !externalPowerPresent())) && startI2c()) {
+    for (int step = 0; step < 6 && serviceGaugeStartup(micros()); ++step) {}
+  }
+  if (!batteryStartupAllowed()) {
+    battery_startup_blocked = true;
+    enterDeepSleep("Low battery", true);
+    return;
+  }
+  low_battery_wake_lock = false;
+  if (!settings.i2c && i2c_started) syncI2c();
+  if (settings.i2c && i2c_started) {
     for (int step = 0; step < 2 && serviceOledStartup(micros()); ++step) {}
   }
 
@@ -3015,12 +3056,18 @@ bool canWaitAfterAdcRead() {
 }
 
 void loop() {
+  if (battery_startup_blocked) {
+    diagnostics.drain(usb_out_buff);
+    drainUsb();
+    serviceCommandAction();
+    delay(1);
+    return;
+  }
   // Drain available ADC data before command handlers, formatting, or panel I²C.
   // Consume these bins with the acquisition settings in effect when they were read.
   const auto batch = measurement_running ? TemperatureAdc::readBins() : TemperatureAdc::Batch{};
   refreshUsbSession();
   refreshBleSession();
-  serviceTelemetryHeaders();
   processAdcBins(batch);
 
   if (bleSessionReady()) {

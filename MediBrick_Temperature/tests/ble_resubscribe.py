@@ -44,8 +44,14 @@ try:
         raise RuntimeError("Telemetry is already on. Stop reporting before starting the test.")
     restore = links.groups()[1:], decimation.groups()
     session.query(b"Lba5", b"Lba5", 6)
-    start = session.query(b"zB", b"TEMPERATURE_FIELDS", 8)
-    schema = next(line for line in start.splitlines() if line.startswith("[#] TEMPERATURE_FIELDS,"))
+    header_reply = session.query(b"H", b"TEMPERATURE_FIELDS", 8)
+    headers = [line for line in header_reply.splitlines() if line.startswith("[#] TEMPERATURE_FIELDS,")]
+    if len(headers) != 1:
+        raise RuntimeError(f"Expected one field header while reporting is off: {header_reply[:300]}")
+    schema = headers[0]
+    session.query(b"zB", timeout=.4)
+    if b"TEMPERATURE_FIELDS" in session.records:
+        raise RuntimeError("Starting BLE telemetry printed an unsolicited field header")
     session.records.clear()
     session.send(b"?\r\n")
     deadline = time.monotonic() + 3
@@ -93,17 +99,20 @@ try:
         service_events(.025)
     lines = bytes(session.records).decode(errors="replace").split("\n")[:-1]
     lines = [line.rstrip("\r") for line in lines]
-    if not lines or lines[0] != schema or len(lines) < 2 or any(not numeric.fullmatch(line) for line in lines[1:]):
-        raise RuntimeError(f"Resubscribed data did not start with a fresh header and clean rows: {len(lines)} lines; first={lines[:8]}; last={lines[-6:]}")
+    if len(lines) < 2 or any(not numeric.fullmatch(line) for line in lines):
+        raise RuntimeError(f"Resubscribed data did not start with clean numeric rows: {len(lines)} lines; first={lines[:8]}; last={lines[-6:]}")
     sample_at = time.monotonic()
     reply = session.query(b"A", b"autostart", 8)
     if not re.search(r"^\[#\] A[01]: autostart", reply, re.M):
         raise RuntimeError(f"No fresh autostart reply: {reply[:500]}")
-    if any(line.startswith("[#]") and not line.startswith(("[#] TEMPERATURE_FIELDS,", "[#] A0:", "[#] A1:"))
+    if any(line.startswith("[#]") and not line.startswith(("[#] A0:", "[#] A1:"))
            for line in reply.splitlines()):
         raise RuntimeError(f"Old reply bytes in new session: {reply[:500]}")
-    print(f"Output checks passed. Fresh schema and {len(lines)-1} rows after "
-          f"{sample_at-resubscribe_at:.2f}s. A reply took {time.monotonic()-sample_at:.2f}s.", flush=True)
+    reply_elapsed = time.monotonic() - sample_at
+    header_reply = session.query(b"H", b"TEMPERATURE_FIELDS", 8)
+    assert [line for line in header_reply.splitlines() if line.startswith("[#] TEMPERATURE_FIELDS,")] == [schema], header_reply[:500]
+    print(f"Output checks passed. {len(lines)} header-free rows after "
+          f"{sample_at-resubscribe_at:.2f}s. A reply took {reply_elapsed:.2f}s. H returned the configured fields.", flush=True)
 finally:
     if restore:
         links, (usb_factor, ble_factor) = restore

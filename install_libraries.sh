@@ -51,7 +51,7 @@ fetch_with_retry() {
 }
 
 # Keep in sync with README.md (duplicates removed).
-# Entries are "url" (folder = repository name), "url|folder" or "url|folder|tag".
+# Entries are "url" (folder = repository name), "url|folder", "url|folder|tag", or "url|folder||branch".
 # With a tag the library is pinned: that release or a newer release of the same major version is accepted (it is never
 # replaced by an older one), a clone or an update goes to the tag. This also accepts a copy from the Arduino Library
 # Manager (not a git checkout, possibly under an old folder name, see LEGACY). NimBLE-Arduino master is 3.0 with an
@@ -74,7 +74,7 @@ REPOS=(
     https://github.com/uutzinger/UUtzinger_ELVH
     "https://github.com/uutzinger/Arduino_AFE44XX|UUtzinger_AFE44XX"
     https://github.com/pschatzmann/arduino-audio-tools
-    https://github.com/pschatzmann/arduino-audio-driver
+    "https://github.com/uutzinger/Arduino_AudioDriver|arduino-audio-driver||fix/es8388-standby"
     "https://github.com/uutzinger/Arduino_MPR|UUtzinger_MPR"
     https://github.com/sparkfun/SparkFun_ICM-20948_ArduinoLibrary
     "https://github.com/uutzinger/Arduino_BMP581|SparkFun_BMP581_Arduino_Library"
@@ -134,10 +134,11 @@ if [ "$CHECK" -eq 0 ]; then
 fi
 
 for entry in "${REPOS[@]}"; do
-    IFS='|' read -r url name tag <<< "$entry"
+    IFS='|' read -r url name tag branch <<< "$entry"
     [ -n "$name" ] || name="$(basename "$url")"
     dir="$LIBDIR/$name"
-    cl=(--depth 1); [ -n "$tag" ] && cl+=(--branch "$tag")
+    ref="${tag:-$branch}"
+    cl=(--depth 1); [ -n "$ref" ] && cl+=(--branch "$ref")
 
     # Pinned library: already installed at the tag or newer (this folder or an old folder name of the same library)?
     if [ -n "$tag" ]; then
@@ -180,45 +181,104 @@ for entry in "${REPOS[@]}"; do
             upstream_repo=sparkfun/SparkFun_BMP581_Arduino_Library ;;
         arduino-i2c-sfm3000)
             upstream_repo=Sensirion/arduino-i2c-sfm3000 ;;
+        arduino-audio-driver)
+            upstream_repo=pschatzmann/arduino-audio-driver ;;
         *) upstream_repo="" ;;
     esac
+    migrate=0
     if [ -n "$upstream_repo" ]; then
         fork_repo="${url#https://github.com/}"
         installed_origin="$(git -C "$dir" config --get remote.origin.url 2>/dev/null)"
         case "${installed_origin%.git}" in
             "https://github.com/$upstream_repo"|"git@github.com:$upstream_repo"|"ssh://git@github.com/$upstream_repo")
-                if ! changes="$(git -C "$dir" status --porcelain)" || [ -n "$changes" ] || [ "$(git -C "$dir" branch --show-current)" != main ]; then
-                    echo "[SKIP]     $name needs a clean main branch to switch to the MediBrick fork"
-                    n_skip=$((n_skip+1)); continue
+                migrate=1
+                if [ -z "$branch" ]; then
+                    if ! changes="$(git -C "$dir" status --porcelain)" || [ -n "$changes" ] || [ "$(git -C "$dir" branch --show-current)" != main ]; then
+                        echo "[SKIP]     $name needs a clean main branch to switch to the MediBrick fork"
+                        n_skip=$((n_skip+1)); continue
+                    fi
+                    if [ "$CHECK" -eq 1 ]; then
+                        echo "[OUTDATED] $name still uses $upstream_repo as origin. Run the installer to switch to the MediBrick fork."
+                        n_upd=$((n_upd+1)); continue
+                    fi
+                    if ! fetch_with_retry "$name" -C "$dir" fetch --quiet "$url" refs/heads/main ||
+                       ! fork_rev="$(git -C "$dir" rev-parse --verify 'FETCH_HEAD^{commit}')"; then
+                        echo "[FAIL]     $name could not fetch the MediBrick fork"
+                        n_fail=$((n_fail+1)); continue
+                    fi
+                    if ! git -C "$dir" merge-base --is-ancestor HEAD "$fork_rev"; then
+                        echo "[SKIP]     $name cannot fast-forward to the MediBrick fork"
+                        n_skip=$((n_skip+1)); continue
+                    fi
+                    echo "[UPDATE]   $name -> MediBrick fork"
+                    if git -C "$dir" merge --quiet --ff-only "$fork_rev" &&
+                       git -C "$dir" update-ref refs/remotes/origin/main "$fork_rev" &&
+                       git -C "$dir" remote set-url origin "$url"; then
+                        n_upd=$((n_upd+1))
+                    else
+                        echo "[FAIL]     $name could not switch to the MediBrick fork"
+                        n_fail=$((n_fail+1))
+                    fi
+                    continue
                 fi
-                if [ "$CHECK" -eq 1 ]; then
-                    echo "[OUTDATED] $name still uses $upstream_repo as origin. Run the installer to switch to the MediBrick fork."
-                    n_upd=$((n_upd+1)); continue
-                fi
-                if ! fetch_with_retry "$name" -C "$dir" fetch --quiet "$url" refs/heads/main ||
-                   ! fork_rev="$(git -C "$dir" rev-parse --verify 'FETCH_HEAD^{commit}')"; then
-                    echo "[FAIL]     $name could not fetch the MediBrick fork"
-                    n_fail=$((n_fail+1)); continue
-                fi
-                if ! git -C "$dir" merge-base --is-ancestor HEAD "$fork_rev"; then
-                    echo "[SKIP]     $name cannot fast-forward to the MediBrick fork"
-                    n_skip=$((n_skip+1)); continue
-                fi
-                echo "[UPDATE]   $name -> MediBrick fork"
-                if git -C "$dir" merge --quiet --ff-only "$fork_rev" &&
-                   git -C "$dir" update-ref refs/remotes/origin/main "$fork_rev" &&
-                   git -C "$dir" remote set-url origin "$url"; then
-                    n_upd=$((n_upd+1))
-                else
-                    echo "[FAIL]     $name could not switch to the MediBrick fork"
-                    n_fail=$((n_fail+1))
-                fi
-                continue
                 ;;
             "$url"|"git@github.com:$fork_repo"|"ssh://git@github.com/$fork_repo") ;;
             *) echo "[SKIP]     $name has a different origin. Expected $url"
                n_skip=$((n_skip+1)); continue ;;
         esac
+    fi
+
+    # Track an explicit branch when the required fix is awaiting an upstream merge.
+    if [ -n "$branch" ]; then
+        current="$(git -C "$dir" branch --show-current)"
+        branch_ref="refs/heads/$branch"
+        remote_ref="refs/remotes/origin/$branch"
+        if [ "$CHECK" -eq 1 ]; then
+            if ! remote_head="$(timeout 30 git -C "$dir" ls-remote --exit-code "$url" "$branch_ref")"; then
+                echo "[FAIL]     $name could not check $branch"; n_fail=$((n_fail+1))
+            elif [ "$migrate" -eq 0 ] && [ "$current" = "$branch" ] &&
+                 [ "${remote_head%%[[:space:]]*}" = "$(git -C "$dir" rev-parse HEAD)" ]; then
+                echo "[OK]       $name is current on $branch"; n_ok=$((n_ok+1))
+            else
+                echo "[OUTDATED] $name needs the MediBrick fork's $branch branch"; n_upd=$((n_upd+1))
+            fi
+            continue
+        fi
+        if { [ "$current" != main ] && [ "$current" != "$branch" ]; } ||
+           ! changes="$(git -C "$dir" status --porcelain)" || [ -n "$changes" ]; then
+            echo "[SKIP]     $name needs a clean main or $branch branch"; n_skip=$((n_skip+1)); continue
+        fi
+        if ! fetch_with_retry "$name" -C "$dir" fetch --quiet "$url" "$branch_ref" ||
+           ! fork_rev="$(git -C "$dir" rev-parse --verify 'FETCH_HEAD^{commit}')"; then
+            echo "[FAIL]     $name could not fetch $branch"; n_fail=$((n_fail+1)); continue
+        fi
+        if ! git -C "$dir" merge-base --is-ancestor HEAD "$fork_rev" ||
+           { git -C "$dir" show-ref --verify --quiet "$branch_ref" &&
+             ! git -C "$dir" merge-base --is-ancestor "$branch_ref" "$fork_rev"; }; then
+            echo "[SKIP]     $name has local commits outside $branch"; n_skip=$((n_skip+1)); continue
+        fi
+        if [ "$migrate" -eq 0 ] && [ "$current" = "$branch" ] &&
+           [ "$(git -C "$dir" rev-parse HEAD)" = "$fork_rev" ] &&
+           [ "$(git -C "$dir" rev-parse --symbolic-full-name '@{u}' 2>/dev/null)" = "$remote_ref" ]; then
+            echo "[OK]       $name is current on $branch"; n_ok=$((n_ok+1)); continue
+        fi
+        echo "[UPDATE]   $name -> MediBrick fork ($branch)"
+        if { if git -C "$dir" show-ref --verify --quiet "$branch_ref"; then
+                 git -C "$dir" switch --quiet "$branch"
+             else
+                 git -C "$dir" switch --quiet --no-track -c "$branch" "$fork_rev"
+             fi } &&
+           git -C "$dir" merge --quiet --ff-only "$fork_rev" &&
+           { [ "$migrate" -eq 0 ] || git -C "$dir" remote set-url origin "$url"; } &&
+           git -C "$dir" update-ref "$remote_ref" "$fork_rev" &&
+           { [ "$(git -C "$dir" rev-parse --symbolic-full-name '@{u}' 2>/dev/null)" = "$remote_ref" ] ||
+             { git -C "$dir" remote set-branches --add origin "$branch" &&
+               git -C "$dir" branch --set-upstream-to="origin/$branch" >/dev/null; }; }; then
+            n_upd=$((n_upd+1))
+        else
+            echo "[FAIL]     $name could not switch to $branch"; n_fail=$((n_fail+1))
+        fi
+        continue
     fi
 
     # Pinned library: must be at the tag's commit, whatever branch or release it was cloned from.

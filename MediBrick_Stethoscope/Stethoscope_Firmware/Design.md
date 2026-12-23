@@ -1,3 +1,5 @@
+This document preserves earlier design decisions, commands, and bench captures. Use the [firmware guide](Stethoscope_Firmware.md) for current commands and [TaskList.md](TaskList.md#proposed-bench-procedures-and-pass-criteria) for the candidate bench procedures and pass criteria.
+
 ## Software Updates
 
 Read help screen for MAX30001G Firmware
@@ -512,6 +514,8 @@ Pass criteria: the left pitch is 1000 Hz within what the ear or the plot shows (
   - Test (OPEN): boot with each part (OLED, battery gauge, MPRLS, codec) disconnected in turn (the SDA/SCL pull-ups stay on the board): the matching warning appears once in the log after the 5 s wait, the other parts are not reported, and with the battery gauge or the MPRLS missing the rest of the firmware starts normally.
 
 ## Test Procedure
+
+These procedures document the earlier build. Use the current [bench procedures and pass criteria](TaskList.md#proposed-bench-procedures-and-pass-criteria) when testing the candidate firmware.
 
 Test procedure for newly built systems inspired by Design.md file.
 

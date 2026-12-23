@@ -39,13 +39,14 @@ Keep the brick still during Fusion startup. The default profile uses BMI323 at 1
 | `>` / `<` / `.` | Start, stop, or toggle measurement in the selected mode. |
 | `A` / `A0` / `A1` | Show the measurement status or set boot autostart off or on. Save with `Ps`. |
 | `z` | Toggle telemetry on the selected links. Reporting starts off. |
+| `H` | Show the configured sensor and GNSS field headers on the issuing link, even when acquisition or telemetry is stopped. |
 | `zS` / `zs` | Turn USB telemetry on / off. |
 | `zB` / `zb` | Turn BLE telemetry on / off. |
 | `zA` / `za` | Turn telemetry on / off for both links. |
 | `x` | Reboot. |
 | `Ps`, `Pl`, `Pd` | Save settings to ESP32 flash, load and apply saved settings, or display the saved settings. |
 | `Pc` | Clear the saved settings. The running profile stays active until you change it or reboot. |
-| `Pr`, `Pr1` | Apply the board defaults. Send `Ps` if you want to save them. |
+| `Pr` | Apply the board defaults. Send `Ps` if you want to save them. |
 
 ### Measurement modes
 
@@ -116,7 +117,18 @@ Unsubscribing or disconnecting discards that subscription's partial commands and
 
 Explicit stop, radio restart, reboot, and manual sleep allow up to one second for output on the issuing link to drain. A connected BLE peer then gets up to 1.5 seconds to disconnect before the firmware cancels the transition. The live BLE mode and power setting remain visible, and the firmware continues asking the unresponsive peer to close. A live profile can apply its acquisition and non-radio settings before a radio transition fails. Check `i` or `Lbs` for the live radio state and last transition failure. If NimBLE remains initialized after shutdown, the firmware requires a USB reboot before another BLE start or manual sleep attempt.
 
-Existing clients can still use `Ln` → `Lbn`, `Lm` → `Lbm`, `Lt` → `Lbp`, `Lta` → `Lbpd`, `Lr` → `Lir`, and `Lc` → `Oc`, with the same arguments. `La` shows both factors and `La<n>` sets both. Loading an older profile copies the saved shared factor into each link in RAM and keeps the saved calibration and GNSS settings. `Pd` shows the migrated values. Send `Ps` to write the v15 profile.
+Use `Lsa` and `Lba` to query or set the USB and BLE decimation factors independently. Loading an older profile copies its shared factor into each link in RAM and preserves its calibration and GNSS settings. `Pd` shows the migrated values. Send `Ps` to write the v15 profile.
+
+Update older terminal scripts with these replacements.
+
+| Retired spelling | Current spelling |
+|---|---|
+| `Ln<name>`, `Lm<n>`, `Lt<dBm>`, `Lta` | `Lbn<name>`, `Lbm<n>`, `Lbp<dBm>`, `Lbpd` |
+| `Lr`, `Lc` / `Lc<n>` | `Lir`, `Oc` / `Oc<n>` |
+| `La` / `La<n>` | Send `Lsa` and `Lba` to query both links, or `Lsa<n>` and `Lba<n>` to set both |
+| `Ir<Hz>` | `R<Hz>` |
+| `Fm0` / `Fm1`, `Fc0` / `Fc1` | `Fm` / `FM`, `Fc` / `FC` |
+| `Pr1`, `FS` | `Pr`, `Fs` |
 
 `Ls` affects UART bridges. Native USB CDC ignores the setting. The MAX-M10S remains on its separate 9600-baud UART. `Li` and `LI` select the clock for the sensors, battery gauge, and OLED between foreground reads. `i` shows the current selection, and `Pd` shows what is saved in flash.
 
@@ -135,7 +147,7 @@ The foreground waits for a sensor interrupt or a two-tick timeout when there are
 | Command | Values |
 |---|---|
 | `I` / `M` | Show the magnitude and body XYZ components of the latest BMI323 acceleration and angular rate, or BMM350 magnetic field. |
-| `R<Hz>` | Set the paired BMI323 rate to 25, 50, 100, 200, or 400 Hz. Activity uses hertz. `Ir<Hz>` is an alias. |
+| `R<Hz>` | Set the paired BMI323 rate to 25, 50, 100, 200, or 400 Hz. |
 | `Ia<g>,<avg>,<mode>,<bw>` | Set accelerometer range to 2, 4, 8, or 16 g and select averaging, power mode, and bandwidth. |
 | `Ig<dps>,<avg>,<mode>,<bw>` | Set gyro range to 125, 250, 500, 1000, or 2000 °/s and select averaging, power mode, and bandwidth. |
 | `Mr<Hz>,<avg>` | Set BMM350 rate to 1.5625, 3.125, 6.25, 12.5, 25, 50, 100, 200, or 400 Hz and averaging to 1, 2, 4, or 8. |
@@ -144,7 +156,7 @@ For BMI323, use modes 3 (low power), 4 (normal), or 7 (high performance). Use ba
 
 The board defaults are `R100`, `Ia4,4,3,4`, `Ig500,4,3,4`, `Mr25,4`, and `Li` for 100 kHz I²C. Applying sensor settings briefly pauses acquisition and restarts Fusion. Keep the board still while Fusion reconverges. The firmware tries to restore the previous profile if a write or readback fails. It loads saved settings at boot and falls back to defaults if it cannot apply them. The selectable rates are for engineering tests. Start hardware bring-up at 100 kHz and compare `LI` at the same sample rates if the timing measurements justify trying 400 kHz.
 
-Activity uses Hz for `R` and its alias `Ir`. Stethoscope uses kHz for `R`. Sensor settings entered while acquisition is stopped take effect when the sensors start.
+Activity uses Hz for `R`. Stethoscope uses kHz for `R`. Sensor settings entered while acquisition is stopped take effect when the sensors start.
 
 ### Fusion and sensor calibration
 
@@ -152,8 +164,8 @@ In `m5`–`m7`, send `F` for the latest Euler angles (roll, pitch, yaw in degree
 
 | Command | Function and default |
 |---|---|
-| `Fm` / `FM` | Disable / enable magnetic input to Fusion. Default `FM`. With `Fm`, yaw is relative and can drift. BMM350 readings remain available through `M` and the Body Sensors stream. `Fm0` and `Fm1` are aliases. |
-| `Fc` / `FC` | Bypass / apply the entered calibration coefficients to Body Sensors measurements and Fusion inputs. Default `FC`. The coefficients are retained when bypassed. Board axis mapping stays active in both sets of modes, and the filter still estimates gyro bias in Fusion modes. `Fc0` and `Fc1` are aliases. |
+| `Fm` / `FM` | Disable / enable magnetic input to Fusion. Default `FM`. With `Fm`, yaw is relative and can drift. BMM350 readings remain available through `M` and the Body Sensors stream. |
+| `Fc` / `FC` | Bypass / apply the entered calibration coefficients to Body Sensors measurements and Fusion inputs. Default `FC`. The coefficients are retained when bypassed. Board axis mapping stays active in both sets of modes, and the filter still estimates gyro bias in Fusion modes. |
 | `Fao<x,y,z>` | Accelerometer offset in g. Default `0,0,0`. |
 | `Fas<x,y,z>` | Accelerometer sensitivity multipliers. Default `1,1,1`. |
 | `Fgr<m/s²>` | Local gravity used by Fusion for subtraction and stillness detection. Default `9.80665` m/s². Save it with `Ps`. |
@@ -299,7 +311,7 @@ The saved GNSS and autostart settings determine whether firmware requests GNSS p
 
 | Command | Function |
 |---|---|
-| `G` | Show the `[#] GNSS_FIELDS` header and the latest fresh `[#] GNSS` record. If no fresh record is available, show a status message. |
+| `G` | Show the latest fresh `[#] GNSS` record. If no fresh record is available, show a status message. |
 | `Gs` | Show power, receiver and fix state, NAV-PVT data age, requested and configured rates, and observed samples per second. Firmware version appears when available. |
 | `Gr<Hz>` | Request a NAV-PVT update rate of 1, 2, or 3 Hz. For example, `Gr2` requests 2 Hz. Applies while running or at the next GNSS start if off. Use `Ps` to save the preference. |
 | `G1` | Request GNSS power on. Save with `Ps` for autostart. |
@@ -366,7 +378,7 @@ The stock firmware relies on the MAX17048 for automatic shutdown. An ordinary co
 
 ### USB and BLE data output
 
-Each link queues one row per four eligible samples by default, about 25 rows per second at 100 Hz. Body Sensors rows use the acquired samples directly. Fusion rows also require a successful filter update. For example, `Lsa4` and `Lba10` yield nominal rates of 25 and 10 sensor rows per second at 100 Hz while acquisition, averaging, Fusion, display updates, and the separate GNSS stream keep their own timing. Each link receives column names when reporting starts or resumes after connecting, when changing modes, and when toggling motion fields in a Fusion mode. Sensor CSV headers begin with `# time_us`. Select lines that begin with a numeric timestamp to parse sensor CSV. Query replies and diagnostics use bracketed prefixes such as `[#] ` and `[ERROR] `.
+Each link queues one row per four eligible samples by default, about 25 rows per second at 100 Hz. Body Sensors rows use the acquired samples directly. Fusion rows also require a successful filter update. For example, `Lsa4` and `Lba10` yield nominal rates of 25 and 10 sensor rows per second at 100 Hz while acquisition, averaging, Fusion, display updates, and the separate GNSS stream keep their own timing. Telemetry is header-free. Send `H` to see field names for the selected sensor mode, optional Fusion motion fields, and configured GNSS output. Select lines that begin with a numeric timestamp to parse sensor CSV. Query replies and diagnostics use bracketed prefixes such as `[#] ` and `[ERROR] `.
 
 For a dual-link check, select `m4`, send `LB`, and subscribe to BLE notifications. Send `Lsa4`, `Lba10`, and `zA`. Use `Lsr` and `Lbr` for the nominal rates and `Lss` and `Lbs` for queue and drop counters. Compare those with the rows received by each client. Send `za` to stop both streams.
 
@@ -405,7 +417,7 @@ USB and BLE have independent output queues. When one fills, the firmware drops w
 
 #### GNSS CSV fields
 
-While telemetry is enabled and the receiver is running, the selected links receive independent `# GNSS` records at the configured NAV-PVT rate, including while acquiring. The `G` command returns the same fields with a `[#] GNSS` prefix. Both use the `[#] GNSS_FIELDS` header and the field order below.
+While telemetry is enabled and the receiver is running, the selected links receive independent `# GNSS` records at the configured NAV-PVT rate, including while acquiring. The `G` command returns the same fields with a `[#] GNSS` prefix. When GNSS is configured, `H` includes the `[#] GNSS_FIELDS` line in the field order below.
 
 | CSV fields in order | Values |
 |---|---|

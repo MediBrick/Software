@@ -23,12 +23,19 @@ Anthropic Claude assisted development
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <MPR.h>                                // UUtzinger_MPR, github.com/uutzinger/Arduino_MPR
+#include <driver/gpio.h>
 #include <driver/rtc_io.h>
 #include <driver/i2s_std.h>
+#include <esp_heap_caps.h>
+#include <esp_timer.h>
 #include <AudioBoard.h>
 #include <SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library.h>
 #include <Preferences.h>
 #include <math.h>
+#include <cerrno>
+#include <cstdarg>
+#include <atomic>
+#include <type_traits>
 #include <BLESerial.h>
 #include <logger.h>
 #include <Linereader.h>
@@ -37,12 +44,15 @@ Anthropic Claude assisted development
 #define APP_VERSION 1.6
 #define BAUDRATE 500000                        // baud rate of the USB serial port (ignored by native USB)
 #define BLE_NAME "MediBrickStethoscope"        // default BLE device name
-#define BLE_NAME_MAX 24                        // longest BLE device name the Ln command accepts
+constexpr size_t BLE_NAME_MAX = 21;
+constexpr size_t STORED_BLE_NAME_MAX = 24;
+static_assert(sizeof(BLE_NAME) - 1 <= BLE_NAME_MAX, "Factory BLE name must fit the scan response");
+constexpr uint8_t OLED_DEFAULT_CONTRAST = 0x8F; // SSD1306 default for a 128x32 panel
 #define BLE_MODE_DEFAULT 3                     // 0 Fast, 1 LowPower, 2 LongRange, 3 Balanced (same order as the library's Mode enum)
 #define BLE_PWR_AUTO 127                       // BLE transmit power: the default of the BLE mode
 #define BLE_PWR_MIN (-24)                      // dBm
 #define BLE_PWR_MAX 9                          // dBm
-#define BLE_STALL_MS 5000                      // BLE output buffer half full and nothing sent for this long: the BLE sender is stuck
+#define BLE_STALL_MS 5000                      // Pending BLE output without notification progress for this long is stalled
 #define PREF_NAMESPACE "mb-stetho"
 #define OUT_BUFFER_SIZE 16384                  // bytes of data lines waiting for one link (power of 2)
 #define OUT_CHUNK_BYTES   128                  // bytes moved from the output buffer to a link in one step
@@ -51,6 +61,11 @@ Anthropic Claude assisted development
 #define DATA_OUT_USB  0x01                     // send data over USB serial
 #define DATA_OUT_BLE  0x02                     // send data over BLE serial
 #define DATA_OUT_ALL  (DATA_OUT_USB | DATA_OUT_BLE)
+constexpr uint8_t TELEMETRY_LINKS[] = {DATA_OUT_USB, DATA_OUT_BLE};
+constexpr uint32_t DEFAULT_USB_PAYLOAD_BPS = 200000;
+constexpr uint32_t DEFAULT_BLE_PAYLOAD_BPS = 30000;
+constexpr uint32_t MIN_PAYLOAD_BPS = 500;
+constexpr uint32_t MAX_PAYLOAD_BPS = 4000000;
 #define AUDIO_TASK_STACK 8192                  // bytes
 #define AUDIO_TASK_PRIORITY 5                  // above the Arduino loop task (1), the task mostly waits for the I2S DMA
 #define AUDIO_TASK_CORE     1
@@ -95,15 +110,14 @@ static const int MY_I2C_SCL    =         SCL;
 
 // ===================== I2C Settings =====================
 
-// Clock rate of the I2C bus for all devices (codec, OLED, pressure sensor, battery gauge), kept low because of the filters on SDA and SCL
-// Fast   400000
-// Normal 100000
-// Slow    50000
-static const int MY_I2CSPEED   =      100000; 
+// Default for the shared bus, including boards with filters on SDA and SCL.
+constexpr uint32_t I2C_DEFAULT_HZ = 100000;
+constexpr uint32_t I2C_FAST_HZ = 400000;
 // I2C clock stretch limit
 // Default 50ms
 // Long 200ms
 static const int MY_I2CCLOCKSTRETCH =     50;
+constexpr uint16_t I2C_RECOVERY_PROBE_TIMEOUT_MS = 3;
 
 static const int MY_ES8388ADDR =        0x10; // Address of ES8388 I2C port
 
@@ -116,11 +130,28 @@ static const int MY_ES8388ADDR =        0x10; // Address of ES8388 I2C port
 #define OLED_RESET                        -1
 #define OLED_ADDR                       0x3C
 #define OLED_INTERVAL_MS                 200
+#ifndef STETHOSCOPE_BOOT_PAUSE_MS
+#define STETHOSCOPE_BOOT_PAUSE_MS            0
+#endif
+constexpr uint32_t OLED_RETRY_MS = 5000;
+constexpr uint16_t OLED_I2C_TIMEOUT_MS = 3;
+constexpr size_t OLED_CHUNK_BYTES = 12;
+constexpr size_t OLED_FRAME_BYTES = OLED_SCREEN_WIDTH * (OLED_SCREEN_HEIGHT / 8);
+constexpr uint32_t OLED_SLEEP_NOTICE_MS = 180;
 #define BATTERY_INTERVAL_MS             5000
 #define BATTERY_LOW_PERCENT             10.0f       // warning on the status screen below this level
-#define BATTERY_SHUTDOWN_PERCENT         5.0f       // shut down at or below this level or voltage ...
-#define BATTERY_SHUTDOWN_VOLT            3.4f       // (the 3.3 V regulator needs about 3.5 V under load)
-#define BATTERY_SHUTDOWN_HOLD_MS       20000UL      // ... when it lasted this long without USB host and without charging
+constexpr float BATTERY_SHUTDOWN_VOLT = 3.30f;
+constexpr float BATTERY_RESTART_VOLT = 3.50f;
+constexpr uint32_t BATTERY_SHUTDOWN_HOLD_MS = 20000;
+constexpr uint32_t BATTERY_SAMPLE_MAX_GAP_MS = BATTERY_INTERVAL_MS + 1000;
+constexpr uint32_t GAUGE_WAKE_SAMPLE_MS = 1100;
+constexpr uint32_t GAUGE_RETRY_MS = 5000;
+constexpr uint16_t GAUGE_I2C_TIMEOUT_MS = 2;
+// Set only for a board with a wired, logic-level, active-high VBUS sense input.
+#ifndef STETHOSCOPE_VBUS_SENSE_PIN
+#define STETHOSCOPE_VBUS_SENSE_PIN -1
+#endif
+constexpr int VBUS_SENSE_PIN = STETHOSCOPE_VBUS_SENSE_PIN;
 #define BUTTON_DEBOUNCE_US            50000UL
 #define BUTTON_LONG_PRESS_US        2000000UL       // hold the button this long and release it to go to sleep
 #define AUTO_SHUTOFF_MS            16200000UL       // 4.5 hours
@@ -133,7 +164,18 @@ static const int MY_ES8388ADDR =        0x10; // Address of ES8388 I2C port
 #define CHRG_X 1
 #define CHRG_Y 1
 
-Adafruit_SSD1306 display(OLED_SCREEN_WIDTH, OLED_SCREEN_HEIGHT, &Wire, OLED_RESET, MY_I2CSPEED, MY_I2CSPEED);   // clock during and after a display transfer
+class SharedBusOLED : public Adafruit_SSD1306 {
+ public:
+  using Adafruit_SSD1306::Adafruit_SSD1306;
+
+  bool beginOnSharedBus(uint32_t clockHz) {
+    // SSD1306::begin sets the clock for its transfers and restores it afterward.
+    wireClk = restoreClk = clockHz;
+    return begin(SSD1306_SWITCHCAPVCC, OLED_ADDR, false, false);
+  }
+};
+
+SharedBusOLED display(OLED_SCREEN_WIDTH, OLED_SCREEN_HEIGHT, &Wire, OLED_RESET);
 
 // ===================== PRESSURE SENSOR DECLARATIONS =====================
 // The MPR driver converts in the background (EOC interrupt, or status polling if EOC is not wired), drops bad readings,
@@ -152,7 +194,29 @@ Adafruit_SSD1306 display(OLED_SCREEN_WIDTH, OLED_SCREEN_HEIGHT, &Wire, OLED_RESE
 // mmHg = (counts - zero) * 300 / (maxCounts - minCounts) * (1 / p_cal), the calibration factor is given to the driver.
 MPRBuffer<32> mpr(MprRange::R_0300YG, MprTransfer::B, MprUnit::MMHG, MPR_I2C_ADDRESS, MY_MPRLS_EOC, MY_MPRLS_RST);
 
-volatile bool  newPressure         =   false;
+struct PressureTelemetry {
+  float mmHg = 0.0f;
+  uint32_t sequence = 0;
+  uint32_t sampleUs = 0;
+  bool valid = false;
+};
+PressureTelemetry pressureTelemetry;
+portMUX_TYPE pressureTelemetryLock = portMUX_INITIALIZER_UNLOCKED;
+
+struct FrameDecimator {
+  uint16_t factor = 1;
+  int phase = 0;
+
+  int firstDue(uint16_t requestedFactor, bool active, int frames) {
+    if (!active || requestedFactor != factor) phase = 0;
+    factor = requestedFactor;
+    if (!active) return frames;
+    const int first = factor - phase - 1;
+    phase = (phase + frames) % factor;
+    return first;
+  }
+};
+FrameDecimator pressureLinkDecimators[2];
 uint32_t      pressureCounts       =       0;   // last sensor reading in counts
 uint32_t      pressurePrevUs       =       0;   // time of the previous reading (driver time stamp), for the low-pass
 float         pressureFiltered     =    0.0f;   // state of the pressure low-pass
@@ -190,6 +254,8 @@ unsigned long awakeStartMs         =       0;
 #define AUDIO_BIT_DEPTH    BIT_LENGTH_16BITS
 // Input line (Line 1 / Line 2) and output line (Line 1 / Line 2) are selected at runtime (a, o commands)
 #define ES8388_ADCCONTROL2_REG          0x0A   // ADC input select: 0x00 LIN1/RIN1, 0x50 LIN2/RIN2
+#define ES8388_DACCONTROL3_REG          0x19
+#define ES8388_DAC_MUTE_BIT             0x04
 #define ES8388_DACPOWER_REG             0x04   // DAC and output power, bits 5/4/3/2 = LOUT1/ROUT1/LOUT2/ROUT2 (found on the board: the
                                                    // arduino-audio-driver enum names these the other way round)
 #define ES8388_ADC_SEL_LINE1            0x00
@@ -275,6 +341,8 @@ volatile bool     audio_run_req      = false;   // main loop -> task: run (true)
 volatile bool     audio_running      = false;   // task -> main loop: I2S is running
 volatile bool     audio_task_exit    = false;   // main loop -> task: delete yourself
 volatile uint32_t audio_blocks       = 0;       // processed blocks
+volatile uint32_t audioFramesAccepted = 0;
+volatile esp_err_t lastAudioReadError = ESP_OK, lastAudioWriteError = ESP_OK;
 volatile uint32_t audio_read_errors  = 0;
 volatile uint32_t audio_write_errors = 0;
 volatile uint32_t audio_proc_us_max  = 0;       // longest processing time of a block
@@ -298,11 +366,41 @@ volatile uint32_t audio_gap_us_max   = 0;       // longest time between two bloc
 volatile uint32_t usb_lines_dropped  = 0;       // data lines lost because the USB buffer was full
 volatile uint32_t ble_lines_dropped  = 0;       // data lines lost because the BLE buffer was full
 uint32_t          usb_bytes_sent     = 0;       // bytes written to the USB link since boot (main loop only)
-uint32_t          ble_bytes_sent     = 0;       // bytes written to the BLE link since boot (main loop only)
-uint32_t          ble_stall_restarts = 0;       // BLE restarted by the stall watchdog since boot
-volatile bool     ble_subscribed     = false;   // BLE client is listening, updated by the main loop for the audio task
-RingBuffer<char, OUT_BUFFER_SIZE> usb_out_buff; // data lines waiting for the USB link
-RingBuffer<char, OUT_BUFFER_SIZE> ble_out_buff; // data lines waiting for the BLE link
+uint32_t          ble_bytes_sent     = 0;       // bytes accepted by BLESerial since boot (main loop only)
+uint32_t          ble_stall_disconnects = 0;
+std::atomic<bool> ble_subscribed{false};         // foreground has cleared stale state and enabled this subscription
+using OutputQueue = RingBuffer<char, OUT_BUFFER_SIZE>;
+OutputQueue usb_out_buff;
+OutputQueue ble_out_buff;
+portMUX_TYPE outputProducerLock = portMUX_INITIALIZER_UNLOCKED;
+constexpr size_t REPLY_BYTES = 8192;
+constexpr int REPLY_QUERY = -1;
+constexpr size_t COMMAND_BYTES_PER_PASS = 64;
+constexpr size_t OUTPUT_BYTES_PER_PASS = 512;
+constexpr uint32_t REPLY_DRAIN_MS = 1000;
+constexpr uint32_t BLE_PEER_CLOSE_MS = 1500;
+constexpr uint32_t BLE_PEER_RETRY_MS = 250;
+constexpr uint32_t BUTTON_RELEASE_WAIT_MS = 1500;
+constexpr uint32_t SLEEP_RETRY_MS = 5000;
+constexpr uint32_t USB_DISCONNECT_MS = 100;
+uint32_t replyDrops = 0;
+std::atomic<uint32_t> bleSessionChanges{0};
+uint32_t blePeerDisconnects = 0;                 // guarded by outputProducerLock
+uint32_t handledBleSessionChanges = 0;
+uint32_t handledBlePeerDisconnects = 0;
+bool bleSessionWrote = false;
+bool blePeerClosing = false;
+uint32_t blePeerCloseAtMs = 0;
+uint32_t blePeerAttemptMs = 0;
+bool blePeerCloseTimedOut = false;
+const char *bleLastRecoveryError = nullptr;
+bool bootLoadedProfile = false;
+bool bootAudioReady = false;
+bool bootPressureReady = false;
+bool bootGaugeReady = false;
+bool bootOledDetected = false;
+bool bootBleReady = false;
+
 bool audioInitialized    =             false;
 bool codecPinsConfigured =             false;
 
@@ -324,11 +422,37 @@ struct ChannelFilterState {
 ChannelFilterState leftFilterState  = {0.0f, 0.0f, 0.0f, 0.0f};
 ChannelFilterState rightFilterState = {0.0f, 0.0f, 0.0f, 0.0f};
 
-SFE_MAX1704X maxlipo(MAX1704X_MAX17048);
 bool batteryGaugeInitialized =           false;
+bool batteryGaugeSettling = false;
+bool batteryFaultActive = false;
+uint32_t batteryGaugeAttemptMs = 0;
+uint32_t batteryGaugeReadyMs = 0;
+uint32_t batteryGaugeFailures = 0;
+const char *batteryLastFailure = nullptr;
+uint8_t batteryLastFailedRegister = 0;
+int batteryLastError = 0;
+RTC_DATA_ATTR bool lowBatteryWakeLock = false;
+bool batteryStartupBlocked = false;
+bool batterySampleValid = false;
+uint32_t batterySampleMs = 0;
+uint32_t batterySampleErrors = 0;
+bool batteryLowTracking = false;
+uint32_t batteryLowSinceMs = 0, batteryLowLastMs = 0;
 
 audio_driver::DriverPins codecPins;
 AudioBoard               audioBoard(AudioDriverES8388, codecPins);
+
+constexpr uint8_t CODEC_POWER_FIRST_REG = 0x01;
+constexpr size_t CODEC_POWER_REG_COUNT = 6;
+struct CodecSleepRegisters {
+  bool captured;
+  uint8_t readMask;
+  uint8_t values[CODEC_POWER_REG_COUNT];
+};
+// Preserve the pre-sleep values through D12 wake, before startup reconfigures the codec.
+RTC_DATA_ATTR CodecSleepRegisters codecSleepRegisters{};
+RTC_DATA_ATTR bool sleepI2cPinsIsolated = false;
+RTC_DATA_ATTR bool sleepPressurePinsIsolated = false;
 // ===================== TIMING =====================
 unsigned long lastOledMs     =               0;
 unsigned long lastBatteryMs  =               0;
@@ -344,6 +468,17 @@ float batteryChargeRate =                    NAN;       // percent per hour, pos
 enum ScreenMode { SCREEN_STATUS, SCREEN_BATTERY };
 ScreenMode screenMode = SCREEN_STATUS;              // short button press switches
 uint8_t   displayContent = 0;                       // what is on the display: 0 a message or unknown, 1 status screen, 2 battery screen
+bool      oledEnabled = true;
+bool      oledReady = false;
+uint32_t  oledAttemptMs = 0;
+size_t    oledFrameOffset = OLED_FRAME_BYTES;
+bool      oledWindowPending = false;
+uint32_t  oledFailures = 0;
+int       lastOledError = 0;
+const char *lastOledOperation = nullptr;
+enum class OledSleepResult : uint8_t { NotAttempted, Unavailable, Acknowledged, Failed };
+RTC_DATA_ATTR OledSleepResult oledSleepResult = OledSleepResult::NotAttempted;
+RTC_DATA_ATTR int oledSleepError = 0;
 int       button_raw_state = HIGH;                  // HIGH: released, LOW: pressed
 int       button_state = HIGH;                      // debounced
 bool      button_ignore_release = false;            // button was still held at boot (wake up), ignore that release
@@ -357,7 +492,7 @@ struct Settings {
   uint8_t  mode;                    // APP_MODE_OFF / PRESSURE / STETHOSCOPE / BOTH, applied at boot
   bool     autostart;               // start measuring at boot
   uint8_t  fs_khz;                  // effective audio sample rate in kHz: 1, 2, 4, 8, 16, 32 or 48
-  bool     aud_dec;                 // LH/Lh: the audio output follows the La decimation (key audDec)
+  bool     aud_dec;                 // LH/Lh playback sample-and-hold toggle (key audDec)
   uint8_t  q_bits;                  // quantizer Bq: 1..16 bits, 16 = off
   bool     aa_en;                   // alias filter (AA/Aa): 4th order low-pass at 0.4 fs before the input decimation
   uint8_t  data_out;                // DATA_OUT_USB and/or DATA_OUT_BLE: links that receive the data
@@ -371,7 +506,11 @@ struct Settings {
   uint8_t  nc_mode;                 // subtraction: 0 off, 1 result in both ears, 2 left original and right result
   float    nc_gain;                 // gain on the subtracted (left, background) channel
   float    nc_bias;                 // offset in counts added to the result
-  uint16_t audio_decim;             // audio data output decimation
+  uint16_t playback_decim;
+  uint16_t usb_decim;
+  uint16_t ble_decim;
+  uint32_t usb_payload_bps;
+  uint32_t ble_payload_bps;
   bool     p_lp_en;                 // pressure low-pass on
   float    p_lp_fc;                 // pressure low-pass cutoff in Hz
   float    p_cal;                   // pressure calibration factor, mmHg = (reading - zero) / p_cal
@@ -385,12 +524,24 @@ struct Settings {
   uint16_t tone_r_amp;              // simulated right tone peak amplitude in counts
   uint16_t noise_amp;               // simulated white noise peak amplitude in counts (added to both channels)
   uint8_t  log_level;               // LOG_LEVEL_DEBUG .. LOG_LEVEL_NONE
-  char     ble_name[BLE_NAME_MAX + 1]; // BLE device name, applied at boot
+  char     ble_name[STORED_BLE_NAME_MAX + 1]; // Keep space for legacy profiles.
   bool     ble_en;                  // BLE started at boot (advertising and the BLE serial link)
   uint8_t  ble_mode;                // BLE mode: 0 Fast, 1 LowPower, 2 LongRange, 3 Balanced
   int8_t   ble_pwr;                 // BLE transmit power in dBm (advertising, scanning and connection), BLE_PWR_AUTO = default of the mode
   uint32_t serial_baud;             // baud rate of the USB serial port, applied at boot (ignored by native USB)
+  uint8_t  oled_contrast;
+  bool     fast_i2c;
 };
+
+struct StoredProfile {
+  uint32_t version;
+  Settings values;
+};
+static_assert(std::is_trivially_copyable<StoredProfile>::value, "Profiles must be byte-copyable");
+constexpr uint32_t PROFILE_VERSION = 1;  // Bump when the on-flash layout changes.
+constexpr char ACTIVE_PROFILE_KEY[] = "activeProfile";
+constexpr const char *PROFILE_KEYS[] = {"profile0", "profile1"};
+enum class ProfileRead : uint8_t { Missing, Loaded, Invalid };
 
 Settings settings;
 // Version of `settings` for the audio task. The audio task has a higher priority than the main loop and can interrupt it
@@ -414,8 +565,203 @@ int      codec_out_vol    = -1;                  // output volume as last writte
 int      codec_in_vol     = -1;                  // input volume as last written to the codec
 uint32_t codec_i2c_errors = 0;                   // failed tries since boot, shown by the i command
 enum { CODEC_MUTE, CODEC_VOLUME, CODEC_IN_VOLUME };
+int lastCodecOperation = -1, lastCodecStatus = 0;
+int lastCodecRegister = -1;
+const char *lastSettingsFailure = nullptr;
+bool lastSettingsRollbackIncomplete = false;
+struct ProfileDeviceResult {
+  const char *failure = nullptr;
+  bool recovered = false;
+};
+ProfileDeviceResult profileClock, profilePressure, profileAudio, profileOled, profileRadio;
+char activeBleName[BLE_NAME_MAX + 1]{};
+int8_t activeBlePower = BLE_PWR_AUTO;
+struct I2cRecoveryReport {
+  uint32_t attempts = 0;
+  uint32_t controllerFailures = 0;
+  bool automatic = false;
+  bool reopened = false;
+  bool linesSampled = false;
+  bool sdaHigh = false;
+  bool sclHigh = false;
+  const char *pressure = "unchecked";
+  const char *codec = "unchecked";
+  const char *gauge = "unchecked";
+  const char *oled = "unchecked";
+};
+I2cRecoveryReport i2cRecovery;
+bool sharedI2cOnline = false;
+bool sharedI2cCheckPending = false;
+uint32_t foregroundPasses = 0, pressureAccepted = 0;
+uint32_t pressureSampleUs = 0, pressureServiceMaxUs = 0, oledServiceMaxUs = 0;
+bool pressureSampleValid = false;
+uint16_t lastMprError = 0;
+uint8_t lastMprI2cStatus = 0;
 
 // ===================== HELPERS =====================
+
+// Keep the background logger on USB. The foreground command dispatcher owns
+// this bounded staging buffer for the duration of one command.
+void replyLine(Print &output, int level, const char *format, ...) {
+  if (level != REPLY_QUERY && logGetLevel() > level) return;
+  const char *label = level == REPLY_QUERY ? "#" :
+      level == LOG_LEVEL_INFO ? "INFO" : level == LOG_LEVEL_WARN ? "WARN" : "ERROR";
+  va_list args;
+  va_start(args, format);
+  logVPrintLevellnTo(output, label, format, args);
+  va_end(args);
+}
+
+bool enqueueOutput(OutputQueue &queue, const char *data, size_t length, size_t reserve) {
+  portENTER_CRITICAL(&outputProducerLock);
+  const bool queued = queue.capacity() - queue.available() >= length + reserve &&
+                      queue.push(data, length) == length;
+  portEXIT_CRITICAL(&outputProducerLock);
+  return queued;
+}
+
+class CommandReply : public Stream {
+public:
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override {}
+  size_t write(uint8_t value) override { return write(&value, 1); }
+
+  size_t write(const uint8_t *data, size_t length) override {
+    if (!prefixLines) return append(data, length);
+    for (size_t i = 0; i < length; ++i) {
+      if (lineStart && !append(reinterpret_cast<const uint8_t *>("[#] "), 4)) return i;
+      if (!append(data + i, 1)) return i;
+      lineStart = data[i] == '\n';
+    }
+    return length;
+  }
+
+  void clear() {
+    used = 0;
+    overflow = false;
+    lineStart = true;
+  }
+
+  void printBleStats(BLESerial &radio) {
+    prefixLines = true;
+    radio.printStats(*this);
+    prefixLines = false;
+  }
+
+  void enqueue(OutputQueue &queue) {
+    if (overflow) {
+      ++replyDrops;
+      clear();
+      replyLine(*this, LOG_LEVEL_ERROR, "Command reply too long.");
+    }
+    if (used && !enqueueOutput(queue, buffer, used, 0)) ++replyDrops;
+  }
+
+private:
+  size_t append(const uint8_t *data, size_t length) {
+    if (overflow || length > sizeof(buffer) - used) {
+      overflow = true;
+      return 0;
+    }
+    memcpy(buffer + used, data, length);
+    used += length;
+    return length;
+  }
+
+  char buffer[REPLY_BYTES];
+  size_t used = 0;
+  bool overflow = false;
+  bool prefixLines = false;
+  bool lineStart = true;
+};
+
+class DiagnosticQueue : public Print {
+public:
+  size_t write(uint8_t value) override { return write(&value, 1); }
+  size_t write(const uint8_t *data, size_t length) override {
+    portENTER_CRITICAL(&lock);
+    for (size_t i = 0; i < length; ++i) {
+      if (data[i] == '\n') {
+        if (!discard && used) {
+          pending.text[used++] = '\n';
+          pending.length = used;
+          if (!lines.push(pending)) ++drops;
+        } else if (discard) {
+          ++drops;
+        }
+        used = 0;
+        discard = false;
+      } else if (data[i] != '\r') {
+        if (used < sizeof(pending.text) - 1) pending.text[used++] = data[i];
+        else discard = true;
+      }
+    }
+    portEXIT_CRITICAL(&lock);
+    return length;
+  }
+
+  void drain() {
+    Line line;
+    while (lines.peek(line) && enqueueOutput(usb_out_buff, line.text, line.length, REPLY_BYTES)) lines.consume();
+  }
+
+  uint32_t dropped() {
+    portENTER_CRITICAL(&lock);
+    const uint32_t count = drops;
+    portEXIT_CRITICAL(&lock);
+    return count;
+  }
+
+private:
+  struct Line { char text[256]; uint16_t length; };
+  RingBuffer<Line, 16> lines;
+  portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+  Line pending{};
+  size_t used = 0;
+  uint32_t drops = 0;
+  bool discard = false;
+};
+
+CommandReply commandReply;
+DiagnosticQueue firmwareDiagnostics, bleDiagnostics;
+
+enum class ReplyAction : uint8_t { None, StopBle, RestartBle, ApplyProfileRadio, Reboot, Sleep };
+std::atomic<ReplyAction> replyAction{ReplyAction::None};
+CommandSource actionSource = CommandSource::Usb;
+uint32_t actionStartedMs = 0;
+uint32_t actionReplyBusyMs = 0;
+bool actionClosingPeer = false;
+bool bleShutdownIncomplete = false;
+bool sleepRestoreBle = false;
+bool sleepForLowBattery = false;
+bool sleepRetryDeferred = false;
+uint32_t sleepRejectedMs = 0;
+
+void scheduleReplyAction(ReplyAction action, CommandSource source);
+void handleLinkCommand(const char *cmd, CommandReply &output, CommandSource source);
+void handleParameterCommand(const char *cmd, CommandReply &output, CommandSource source);
+
+void scheduleReplyAction(ReplyAction action, CommandSource source) {
+  actionSource = source;
+  actionStartedMs = actionReplyBusyMs = millis();
+  actionClosingPeer = false;
+  replyAction = action;
+}
+
+void publishPressureTelemetry(float mmHg, bool valid, uint32_t sampleUs) {
+  portENTER_CRITICAL(&pressureTelemetryLock);
+  pressureTelemetry = {mmHg, pressureTelemetry.sequence + 1, sampleUs, valid};
+  portEXIT_CRITICAL(&pressureTelemetryLock);
+}
+
+PressureTelemetry snapshotPressureTelemetry() {
+  portENTER_CRITICAL(&pressureTelemetryLock);
+  const auto sample = pressureTelemetry;
+  portEXIT_CRITICAL(&pressureTelemetryLock);
+  return sample;
+}
 
 float clampf(float value, float minValue, float maxValue) {
   if (value < minValue) return minValue;
@@ -437,17 +783,25 @@ const char *modeName(int mode) {
 // Parse up to n numbers separated by commas/spaces, returns the number parsed, -1 on garbage
 int parseNumbers(const char *p, double *out, int n) {
   int count = 0;
-  while (count < n) {
-    while (*p == ' ' || *p == ',' || *p == '\t') p++;
-    if (*p == '\0') break;
+  while (*p == ' ' || *p == '\t') p++;
+  while (*p) {
+    if (count == n) return -1;
     char *end;
+    errno = 0;
     double v = strtod(p, &end);
-    if (end == p) return -1;
+    if (end == p || errno == ERANGE || !isfinite(v)) return -1;
     out[count++] = v;
     p = end;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == ',') {
+      ++p;
+      while (*p == ' ' || *p == '\t') p++;
+      if (!*p) return -1;
+    } else if (*p && p == end) {
+      return -1;
+    }
   }
-  while (*p == ' ' || *p == '\t') p++;
-  return (*p == '\0') ? count : -1;
+  return count;
 }
 
 // ===================== SETTINGS HANDLING =====================
@@ -458,7 +812,7 @@ void setDefaults(Settings &s) {
   s.fs_khz      = FS_KHZ_DEFAULT;
   s.aa_en       = true;
   s.q_bits      = 16;
-  s.aud_dec     = false;                 // audio output stays at the full rate, La thins only the data line (LH makes the audio follow La)
+  s.aud_dec     = false;                 // playback remains full-rate until LH
   s.data_out    = DATA_OUT_USB;
   s.out_vol     = AUDIO_OUTPUT_VOLUME;
   s.in_vol      = AUDIO_INPUT_VOLUME;
@@ -470,7 +824,9 @@ void setDefaults(Settings &s) {
   s.nc_mode     = 0;
   s.nc_gain     = NOISE_LEFT_SCALE_DEFAULT;
   s.nc_bias     = 0.0f;
-  s.audio_decim = AUDIO_DECIMATION_DEFAULT;
+  s.playback_decim = s.usb_decim = s.ble_decim = AUDIO_DECIMATION_DEFAULT;
+  s.usb_payload_bps = DEFAULT_USB_PAYLOAD_BPS;
+  s.ble_payload_bps = DEFAULT_BLE_PAYLOAD_BPS;
   s.p_lp_en     = false;
   s.p_lp_fc     = P_LP_FC_DEFAULT;
   s.p_cal       = P_CAL_DEFAULT;
@@ -489,10 +845,16 @@ void setDefaults(Settings &s) {
   s.ble_mode    = BLE_MODE_DEFAULT;
   s.ble_pwr     = BLE_PWR_AUTO;
   s.serial_baud = BAUDRATE;
+  s.oled_contrast = OLED_DEFAULT_CONTRAST;
+  s.fast_i2c = false;
 }
 
 // Returns nullptr if the settings are usable, otherwise the reason they are not
 const char *settingsError(const Settings &s) {
+  if (!isfinite(s.sw_gain) || !isfinite(s.hp_fc) || !isfinite(s.lp_fc) ||
+      !isfinite(s.nc_gain) || !isfinite(s.nc_bias) || !isfinite(s.p_lp_fc) ||
+      !isfinite(s.p_cal) || !isfinite(s.tone_l_hz) || !isfinite(s.tone_r_hz))
+    return "settings must be finite";
   if (s.mode > APP_MODE_BOTH)                                  return "mode must be 0, 1, 2 or 3";
   if (s.out_vol < 0 || s.out_vol > 100)                        return "output gain must be 0..100";
   if (s.in_vol  < 0 || s.in_vol  > 100)                        return "input gain must be 0..100";
@@ -506,7 +868,9 @@ const char *settingsError(const Settings &s) {
   if (s.nc_mode > 2)                                           return "subtraction mode must be 0, 1 or 2";
   if (s.nc_gain < NOISE_LEFT_SCALE_MIN || s.nc_gain > NOISE_LEFT_SCALE_MAX) return "subtraction gain is out of range";
   if (s.nc_bias < -NC_BIAS_MAX || s.nc_bias > NC_BIAS_MAX)     return "subtraction bias is out of range";
-  if (s.audio_decim < 1 || s.audio_decim > AUDIO_DECIMATION_MAX) return "decimation is out of range";
+  if (s.playback_decim < 1 || s.playback_decim > AUDIO_DECIMATION_MAX ||
+      s.usb_decim < 1 || s.usb_decim > AUDIO_DECIMATION_MAX ||
+      s.ble_decim < 1 || s.ble_decim > AUDIO_DECIMATION_MAX) return "decimation is out of range";
   if (s.p_rate < P_RATE_MIN || s.p_rate > P_RATE_MAX)          return "pressure reading rate must be 1 to 100 per second";
   if (s.p_lp_fc < P_LP_FC_MIN || s.p_lp_fc > P_LP_FC_MAX(s.p_rate)) return "pressure low-pass cutoff is out of range for this reading rate (0.1 Hz to 0.4 x rate)";
   if (s.p_cal < P_CAL_MIN || s.p_cal > P_CAL_MAX)              return "pressure calibration factor is out of range";
@@ -536,7 +900,11 @@ void sanitizeSettings(Settings &s) {
   s.nc_gain     = clampf(s.nc_gain,  NOISE_LEFT_SCALE_MIN, NOISE_LEFT_SCALE_MAX);
   s.nc_bias     = clampf(s.nc_bias,  -NC_BIAS_MAX, NC_BIAS_MAX);
   if (s.nc_mode > 2) s.nc_mode = d.nc_mode;
-  if (s.audio_decim < 1 || s.audio_decim > AUDIO_DECIMATION_MAX) s.audio_decim = d.audio_decim;
+  if (s.playback_decim < 1 || s.playback_decim > AUDIO_DECIMATION_MAX) s.playback_decim = d.playback_decim;
+  if (s.usb_decim < 1 || s.usb_decim > AUDIO_DECIMATION_MAX) s.usb_decim = d.usb_decim;
+  if (s.ble_decim < 1 || s.ble_decim > AUDIO_DECIMATION_MAX) s.ble_decim = d.ble_decim;
+  if (s.usb_payload_bps < MIN_PAYLOAD_BPS || s.usb_payload_bps > MAX_PAYLOAD_BPS) s.usb_payload_bps = d.usb_payload_bps;
+  if (s.ble_payload_bps < MIN_PAYLOAD_BPS || s.ble_payload_bps > MAX_PAYLOAD_BPS) s.ble_payload_bps = d.ble_payload_bps;
   s.data_out   &= DATA_OUT_ALL;
   if (s.p_rate < P_RATE_MIN || s.p_rate > P_RATE_MAX) s.p_rate = d.p_rate;
   s.p_lp_fc     = clampf(s.p_lp_fc, P_LP_FC_MIN, P_LP_FC_MAX(s.p_rate));
@@ -556,162 +924,124 @@ void sanitizeSettings(Settings &s) {
   if (s.hp_en && s.lp_en && s.hp_fc >= s.lp_fc) { s.hp_fc = d.hp_fc; s.lp_fc = d.lp_fc; }
 }
 
-bool validBleName(const char *n) {
-  size_t len = strlen(n);
-  if (len == 0 || len > BLE_NAME_MAX) return false;
-  for (size_t i = 0; i < len; i++) if (n[i] < 32 || n[i] > 126) return false;
+bool setBleName(Settings &profile, const char *name, Print &output) {
+  if (!*name) return false;
+  for (const char *c = name; *c; ++c) if (*c < 32 || *c > 126) return false;
+  strlcpy(profile.ble_name, name, BLE_NAME_MAX + 1);
+  if (strlen(name) > BLE_NAME_MAX) replyLine(output, LOG_LEVEL_WARN, "BLE name shortened to '%s'", profile.ble_name);
   return true;
 }
 
 bool saveSettings(const Settings &s) {
+  if (settingsError(s)) return false;
   Preferences prefs;
   if (!prefs.begin(PREF_NAMESPACE, false)) return false;
-  prefs.putUChar ("mode",      s.mode);
-  prefs.putBool  ("autoStart", s.autostart);
-  prefs.putUChar ("fsKhz",     s.fs_khz);
-  prefs.putBool  ("aaFilt",    s.aa_en);
-  prefs.putUChar ("qBits",     s.q_bits);
-  prefs.putBool  ("audDec",    s.aud_dec);
-  prefs.putUChar ("dataOut",   s.data_out);
-  prefs.putUChar ("inSrc",     s.in_src);
-  prefs.putUChar ("outLine",   s.out_line);
-  prefs.putFloat ("tlHz",      s.tone_l_hz);
-  prefs.putFloat ("trHz",      s.tone_r_hz);
-  prefs.putUShort("tlAmp",     s.tone_l_amp);
-  prefs.putUShort("trAmp",     s.tone_r_amp);
-  prefs.putUShort("nsAmp",     s.noise_amp);
-  prefs.putInt   ("outVol",    s.out_vol);
-  prefs.putInt   ("inVol",     s.in_vol);
-  prefs.putFloat ("swGain",    s.sw_gain);
-  prefs.putBool  ("hpEn",      s.hp_en);
-  prefs.putBool  ("lpEn",      s.lp_en);
-  prefs.putFloat ("hpFc",      s.hp_fc);
-  prefs.putFloat ("lpFc",      s.lp_fc);
-  prefs.putUChar ("ncMode",    s.nc_mode);
-  prefs.putFloat ("ncScale",   s.nc_gain);
-  prefs.putFloat ("ncBias",    s.nc_bias);
-  prefs.putInt   ("plotDecim", s.audio_decim);
-  prefs.putUChar ("logLvl",    s.log_level);
-  prefs.putString("bleName",   s.ble_name);
-  prefs.putBool  ("bleEn",     s.ble_en);
-  prefs.putBool  ("pLpEn",     s.p_lp_en);
-  prefs.putFloat ("pLpFc",     s.p_lp_fc);
-  prefs.putFloat ("pCal",      s.p_cal);
-  prefs.putUShort("pDecim",    s.p_decim);
-  prefs.putUChar ("pRate",     s.p_rate);
-  prefs.putUChar ("bleMode",   s.ble_mode);
-  prefs.putChar  ("blePwr",    s.ble_pwr);
-  prefs.putUInt  ("baud",      s.serial_baud);
-  prefs.end();
-  return true;
+
+  // Verify the inactive slot before publishing its index. A reset before the
+  // index is committed leaves the previous slot (or legacy keys) selected.
+  const uint8_t active = prefs.getUChar(ACTIVE_PROFILE_KEY, 0xff);
+  const uint8_t slot = active == 0 ? 1 : 0;
+  const StoredProfile candidate{PROFILE_VERSION, s};
+  StoredProfile verified{};
+  return prefs.putBytes(PROFILE_KEYS[slot], &candidate, sizeof(candidate)) == sizeof(candidate) &&
+         prefs.getBytes(PROFILE_KEYS[slot], &verified, sizeof(verified)) == sizeof(verified) &&
+         memcmp(&candidate, &verified, sizeof(candidate)) == 0 &&
+         prefs.putUChar(ACTIVE_PROFILE_KEY, slot) == sizeof(slot);
 }
 
-// Reads saved values on top of s. Returns false if nothing is saved.
-bool readSettings(Settings &s) {
+ProfileRead readSettings(Settings &s, Print &output) {
   Preferences prefs;
-  if (!prefs.begin(PREF_NAMESPACE, true)) return false;
-  if (!prefs.isKey("outVol")) { prefs.end(); return false; }
-  s.mode        = prefs.getUChar ("mode",      s.mode);
-  s.autostart   = prefs.getBool  ("autoStart", s.autostart);
-  s.fs_khz      = prefs.getUChar ("fsKhz",     s.fs_khz);
-  s.aa_en       = prefs.getBool  ("aaFilt",    s.aa_en);
-  s.q_bits      = prefs.getUChar ("qBits",     s.q_bits);
-  s.aud_dec     = prefs.getBool  ("audDec",    s.aud_dec);
-  s.data_out    = prefs.getUChar ("dataOut",   s.data_out);
-  s.in_src      = prefs.getUChar ("inSrc",     s.in_src);
-  s.out_line    = prefs.getUChar ("outLine",   s.out_line);
-  s.tone_l_hz   = prefs.getFloat ("tlHz",      s.tone_l_hz);
-  s.tone_r_hz   = prefs.getFloat ("trHz",      s.tone_r_hz);
-  s.tone_l_amp  = prefs.getUShort("tlAmp",     s.tone_l_amp);
-  s.tone_r_amp  = prefs.getUShort("trAmp",     s.tone_r_amp);
-  s.noise_amp   = prefs.getUShort("nsAmp",     s.noise_amp);
-  s.out_vol     = prefs.getInt   ("outVol",    s.out_vol);
-  s.in_vol      = prefs.getInt   ("inVol",     s.in_vol);
-  s.sw_gain     = prefs.getFloat ("swGain",    s.sw_gain);
-  s.hp_en       = prefs.getBool  ("hpEn",      s.hp_en);
-  s.lp_en       = prefs.getBool  ("lpEn",      s.lp_en);
-  s.hp_fc       = prefs.getFloat ("hpFc",      s.hp_fc);
-  s.lp_fc       = prefs.getFloat ("lpFc",      s.lp_fc);
-  s.nc_mode     = prefs.getUChar ("ncMode",    s.nc_mode);
-  s.nc_gain     = prefs.getFloat ("ncScale",   s.nc_gain);
-  s.nc_bias     = prefs.getFloat ("ncBias",    s.nc_bias);
-  s.audio_decim = (uint16_t)prefs.getInt("plotDecim", s.audio_decim);
-  s.log_level   = prefs.getUChar ("logLvl",    s.log_level);
-  s.serial_baud = prefs.getUInt  ("baud",      s.serial_baud);
-  s.ble_en      = prefs.getBool  ("bleEn",     s.ble_en);
-  s.p_lp_en     = prefs.getBool  ("pLpEn",     s.p_lp_en);
-  s.p_lp_fc     = prefs.getFloat ("pLpFc",     s.p_lp_fc);
-  s.p_cal       = prefs.getFloat ("pCal",      s.p_cal);
-  s.p_decim     = prefs.getUShort("pDecim",    s.p_decim);
-  s.p_rate      = prefs.getUChar ("pRate",     s.p_rate);
-  s.ble_mode    = prefs.getUChar ("bleMode",   s.ble_mode);
-  s.ble_pwr     = prefs.getChar  ("blePwr",    s.ble_pwr);
-  String name   = prefs.getString("bleName",   s.ble_name);
-  prefs.end();
-  if (validBleName(name.c_str())) strlcpy(s.ble_name, name.c_str(), sizeof(s.ble_name));
-  sanitizeSettings(s);
-  return true;
+  if (!prefs.begin(PREF_NAMESPACE, true)) return ProfileRead::Missing;
+
+  Settings loaded{};
+  setDefaults(loaded);
+  if (prefs.isKey(ACTIVE_PROFILE_KEY)) {
+    const uint8_t slot = prefs.getUChar(ACTIVE_PROFILE_KEY, 0xff);
+    StoredProfile saved{};
+    if (slot >= 2 || prefs.getBytesLength(PROFILE_KEYS[slot]) != sizeof(saved) ||
+        prefs.getBytes(PROFILE_KEYS[slot], &saved, sizeof(saved)) != sizeof(saved) ||
+        saved.version != PROFILE_VERSION || settingsError(saved.values) ||
+        saved.values.serial_baud < 9600 || saved.values.serial_baud > 2000000 ||
+        saved.values.log_level > LOG_LEVEL_NONE || (saved.values.data_out & ~DATA_OUT_ALL) ||
+        saved.values.usb_payload_bps < MIN_PAYLOAD_BPS || saved.values.usb_payload_bps > MAX_PAYLOAD_BPS ||
+        saved.values.ble_payload_bps < MIN_PAYLOAD_BPS || saved.values.ble_payload_bps > MAX_PAYLOAD_BPS ||
+        strnlen(saved.values.ble_name, sizeof(saved.values.ble_name)) > BLE_NAME_MAX) return ProfileRead::Invalid;
+    loaded = saved.values;
+    if (!setBleName(loaded, saved.values.ble_name, output)) return ProfileRead::Invalid;
+    s = loaded;
+    return ProfileRead::Loaded;
+  }
+
+  if (!prefs.isKey("outVol")) return ProfileRead::Missing;
+  loaded.mode        = prefs.getUChar ("mode",      loaded.mode);
+  loaded.autostart   = prefs.getBool  ("autoStart", loaded.autostart);
+  loaded.fs_khz      = prefs.getUChar ("fsKhz",     loaded.fs_khz);
+  loaded.aa_en       = prefs.getBool  ("aaFilt",    loaded.aa_en);
+  loaded.q_bits      = prefs.getUChar ("qBits",     loaded.q_bits);
+  loaded.aud_dec     = prefs.getBool  ("audDec",    loaded.aud_dec);
+  loaded.data_out    = prefs.getUChar ("dataOut",   loaded.data_out);
+  loaded.in_src      = prefs.getUChar ("inSrc",     loaded.in_src);
+  loaded.out_line    = prefs.getUChar ("outLine",   loaded.out_line);
+  loaded.tone_l_hz   = prefs.getFloat ("tlHz",      loaded.tone_l_hz);
+  loaded.tone_r_hz   = prefs.getFloat ("trHz",      loaded.tone_r_hz);
+  loaded.tone_l_amp  = prefs.getUShort("tlAmp",     loaded.tone_l_amp);
+  loaded.tone_r_amp  = prefs.getUShort("trAmp",     loaded.tone_r_amp);
+  loaded.noise_amp   = prefs.getUShort("nsAmp",     loaded.noise_amp);
+  loaded.out_vol     = prefs.getInt   ("outVol",    loaded.out_vol);
+  loaded.in_vol      = prefs.getInt   ("inVol",     loaded.in_vol);
+  loaded.sw_gain     = prefs.getFloat ("swGain",    loaded.sw_gain);
+  loaded.hp_en       = prefs.getBool  ("hpEn",      loaded.hp_en);
+  loaded.lp_en       = prefs.getBool  ("lpEn",      loaded.lp_en);
+  loaded.hp_fc       = prefs.getFloat ("hpFc",      loaded.hp_fc);
+  loaded.lp_fc       = prefs.getFloat ("lpFc",      loaded.lp_fc);
+  loaded.nc_mode     = prefs.getUChar ("ncMode",    loaded.nc_mode);
+  loaded.nc_gain     = prefs.getFloat ("ncScale",   loaded.nc_gain);
+  loaded.nc_bias     = prefs.getFloat ("ncBias",    loaded.nc_bias);
+  const int legacyDecimation = prefs.getInt("plotDecim", AUDIO_DECIMATION_DEFAULT);
+  const uint16_t migrated = legacyDecimation >= 1 && legacyDecimation <= AUDIO_DECIMATION_MAX ?
+      static_cast<uint16_t>(legacyDecimation) : AUDIO_DECIMATION_DEFAULT;
+  loaded.playback_decim = prefs.getUShort("playDecim", migrated);
+  loaded.usb_decim = prefs.getUShort("usbDecim", migrated);
+  loaded.ble_decim = prefs.getUShort("bleDecim", migrated);
+  loaded.usb_payload_bps = prefs.getUInt("usbPayload", DEFAULT_USB_PAYLOAD_BPS);
+  loaded.ble_payload_bps = prefs.getUInt("blePayload", DEFAULT_BLE_PAYLOAD_BPS);
+  loaded.log_level   = prefs.getUChar ("logLvl",    loaded.log_level);
+  loaded.serial_baud = prefs.getUInt  ("baud",      loaded.serial_baud);
+  loaded.ble_en      = prefs.getBool  ("bleEn",     loaded.ble_en);
+  loaded.p_lp_en     = prefs.getBool  ("pLpEn",     loaded.p_lp_en);
+  loaded.p_lp_fc     = prefs.getFloat ("pLpFc",     loaded.p_lp_fc);
+  loaded.p_cal       = prefs.getFloat ("pCal",      loaded.p_cal);
+  loaded.p_decim     = prefs.getUShort("pDecim",    loaded.p_decim);
+  loaded.p_rate      = prefs.getUChar ("pRate",     loaded.p_rate);
+  loaded.ble_mode    = prefs.getUChar ("bleMode",   loaded.ble_mode);
+  loaded.ble_pwr     = prefs.getChar  ("blePwr",    loaded.ble_pwr);
+  loaded.oled_contrast = prefs.getUChar("oledContrast", OLED_DEFAULT_CONTRAST);
+  loaded.fast_i2c = prefs.getBool("fastI2c", false);
+  String name   = prefs.getString("bleName",   loaded.ble_name);
+  setBleName(loaded, name.c_str(), output);
+  sanitizeSettings(loaded);
+  if (settingsError(loaded)) return ProfileRead::Invalid;
+  s = loaded;
+  return ProfileRead::Loaded;
 }
 
 bool clearSettings() {
   Preferences prefs;
   if (!prefs.begin(PREF_NAMESPACE, false)) return false;
-  prefs.clear();
-  prefs.end();
-  return true;
+  return prefs.clear();
 }
 
-// Push the current settings to the DSP and the codec
-void applySettings() {
-  updateFilterCoefficients();
-  if (pressureInitialized) mpr.setCal(1.0f / settings.p_cal);   // mmHg = (reading - zero) / p_cal, the driver multiplies
-  if (pressureRunning && settings.p_rate != pressureRateRunning) {   // Qr: new reading rate, the driver starts fresh with it
-    mpr.stop();
-    mpr.clear();
-    mpr.start(P_RATE_INTERVAL_US(settings.p_rate));
-    pressureRateRunning = settings.p_rate;
-    pressureFilterValid = false;                    // the low-pass starts with the first reading at the new rate
-    pressureStatsPrev = mpr.stats();
-    newPressure = false;
-  }
-  if (audioInitialized && HW_KHZ(settings.fs_khz) != i2s_fs_khz) {
-    // New sample rate: stop the audio (muted, the I2S channels are disabled by the audio task), set the I2S clock of
-    // both channels (MCLK = 256 * fs, BCLK and WS follow), restart if it was running. The codec follows the clocks.
-    const bool wasRunning = audio_run_req;
-    audioSetRunning(false);
-    i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG((uint32_t)HW_KHZ(settings.fs_khz) * 1000);
-    if (i2s_channel_reconfig_std_clock(i2s_tx, &clk) == ESP_OK && i2s_channel_reconfig_std_clock(i2s_rx, &clk) == ESP_OK) {
-      i2s_fs_khz = HW_KHZ(settings.fs_khz);
-      audio_gap_us_max = 0;                          // the block time is different now
-      audio_proc_us_max = 0;
-    } else {
-      LOGE("I2S clock change to %u kHz failed", HW_KHZ(settings.fs_khz));
-    }
-    if (wasRunning) audioSetRunning(true);
-  }
-  if (audioInitialized) {
-    if (settings.out_vol != codec_out_vol && codecWrite(CODEC_VOLUME, settings.out_vol))    codec_out_vol = settings.out_vol;
-    if (settings.in_vol  != codec_in_vol  && codecWrite(CODEC_IN_VOLUME, settings.in_vol)) codec_in_vol  = settings.in_vol;
-    applyRouting();
-  }
-}
-
-// Checks and activates new settings, returns false (and keeps the old ones) if they are not valid
-bool commitSettings(const Settings &next) {
-  const char *err = settingsError(next);
-  if (err) {
-    LOGln("Rejected: %s", err);
-    return false;
-  }
-  settings_version = settings_version + 1;          // odd: the audio task keeps its previous copy
+void publishSettings(const Settings &next) {
+  settings_version = settings_version + 1; // odd: the audio task keeps its previous copy
   __sync_synchronize();
   settings = next;
-  updateFilterCoefficients();                       // the coefficients belong to the settings (applySettings does it again, harmless)
+  updateFilterCoefficients();
   __sync_synchronize();
-  settings_version = settings_version + 1;          // even: done
-  applySettings();
-  return true;
+  settings_version = settings_version + 1;
 }
+
+bool commitSettings(Print &output, const Settings &next);
+bool commitModeSettings(Print &output, const Settings &next, bool run);
 
 // ===================== AUDIO FILTERING =====================
 
@@ -788,37 +1118,141 @@ void resetAudioFilterState() {
 
 // ===================== DATA OUTPUT AND BLUETOOTH =====================
 
-// Data lines are formatted once and copied into one ring buffer per link, so a slow or absent link (e.g. no BLE client)
-// can not stall the other one or the audio. The main loop moves the buffered bytes to the links without blocking.
-// Nothing is throttled: if a link can not keep up its buffer fills and complete lines are dropped (and counted).
-// text holds one or more complete lines (each ends with \n). The audio task queues all lines of a block at once: one push
-// per link instead of one per line (a push locks the buffer, 16000 times per second at La1). If the buffer has not
-// enough room only the lines that fit are queued, the rest is dropped and the dropped lines are counted.
-void queueLine(const char *text, size_t len) {
-  const uint8_t links = settings.data_out;
-  for (int k = 0; k < 2; k++) {
-    if (k == 0 && !(links & DATA_OUT_USB))                  continue;
-    if (k == 1 && !((links & DATA_OUT_BLE) && ble_subscribed)) continue;
-    RingBuffer<char, OUT_BUFFER_SIZE> &buff = (k == 0) ? usb_out_buff : ble_out_buff;
-    const size_t room = buff.capacity() - buff.available();   // only this producer adds, the link drain can only make more room
-    size_t keep = len;
-    if (keep > room) {                                        // keep complete lines only: back up to the end of a line
-      keep = room;
-      while (keep > 0 && text[keep - 1] != '\n') keep--;
+enum TelemetryLayout : uint8_t {
+  NO_TELEMETRY, PRESSURE_ROWS, STEREO_ROWS, RESULT_ROWS, SUBTRACTED_ROWS,
+  STEREO_PRESSURE_ROWS, RESULT_PRESSURE_ROWS, SUBTRACTED_PRESSURE_ROWS
+};
+
+struct TelemetryStream {
+  uint32_t generation = 0;
+  bool active = false;
+};
+
+struct TelemetrySnapshot {
+  uint32_t generation[2];
+  uint8_t links;
+  int mode;
+};
+
+TelemetryStream telemetryStreams[2];
+TelemetryLayout activeTelemetryLayout = NO_TELEMETRY;
+int telemetryMode = APP_MODE_OFF;
+bool usbTelemetryConnected = false;
+bool usbHostPolling = false;
+bool usbLinkPresent = false;
+bool usbDisconnectPending = false;
+uint32_t usbDisconnectAtMs = 0;
+uint32_t usbQueueResets = 0;
+
+TelemetryLayout telemetryLayout(int mode, uint8_t subtraction);
+TelemetrySnapshot snapshotTelemetry();
+
+TelemetryLayout telemetryLayout(int mode, uint8_t subtraction) {
+  if (mode == APP_MODE_PRESSURE) return PRESSURE_ROWS;
+  if (mode == APP_MODE_STETHOSCOPE) return static_cast<TelemetryLayout>(STEREO_ROWS + subtraction);
+  if (mode == APP_MODE_BOTH) return static_cast<TelemetryLayout>(STEREO_PRESSURE_ROWS + subtraction);
+  return NO_TELEMETRY;
+}
+
+void printTelemetryHeaders(Print &output) {
+  static constexpr const char *fields[] = {
+    "",
+    "pressure_mmHg",
+    "left_counts,right_counts",
+    "result_counts",
+    "left_counts,result_counts",
+    "left_counts,right_counts,pressure_mmHg(optional)",
+    "result_counts,pressure_mmHg(optional)",
+    "left_counts,result_counts,pressure_mmHg(optional)"
+  };
+  const auto layout = telemetryLayout(appMode, settings.nc_mode);
+  if (layout == NO_TELEMETRY) replyLine(output, REPLY_QUERY, "No telemetry fields in the current configuration.");
+  else replyLine(output, REPLY_QUERY, "STETHOSCOPE_FIELDS,%s", fields[layout]);
+}
+
+void refreshTelemetryStreams() {
+  const auto layout = telemetryLayout(appMode, settings.nc_mode);
+  usbHostPolling = Serial;
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+  // HWCDC can stop reporting an open monitor when its IN endpoint is backpressured.
+  // Keep any queued suffix while USB bus traffic still shows an attached host.
+  usbLinkPresent = usbHostPolling || Serial.isPlugged();
+#else
+  usbLinkPresent = usbHostPolling;
+#endif
+  const uint32_t now = millis();
+  if (usbLinkPresent) usbDisconnectPending = false;
+  else if (!usbDisconnectPending && usbTelemetryConnected) {
+    usbDisconnectPending = true;
+    usbDisconnectAtMs = now;
+  }
+  // Debounce loss of the bus because native USB presence can briefly fluctuate.
+  const bool usbExpired = usbDisconnectPending && now - usbDisconnectAtMs >= USB_DISCONNECT_MS;
+  portENTER_CRITICAL(&outputProducerLock);
+  if (usbExpired && usbTelemetryConnected) {
+    usb_out_buff.clear();
+    ++usbQueueResets;
+  }
+  usbTelemetryConnected = usbHostPolling || (usbTelemetryConnected && !usbExpired);
+  const uint8_t readyLinks = (usbTelemetryConnected ? DATA_OUT_USB : 0) | (ble_subscribed ? DATA_OUT_BLE : 0);
+  const uint8_t links = measurement_running && data_reporting && layout != NO_TELEMETRY
+                           ? settings.data_out & readyLinks : 0;
+  for (size_t index = 0; index < 2; ++index) {
+    auto &stream = telemetryStreams[index];
+    const bool active = links & TELEMETRY_LINKS[index];
+    if (active != stream.active || layout != activeTelemetryLayout) {
+      ++stream.generation;
+      stream.active = active;
     }
-    if (keep > 0) buff.push(text, keep);
-    if (keep < len) {                                         // the lines after the kept ones are lost
-      uint32_t lost = 0;
-      for (size_t i = keep; i < len; i++) if (text[i] == '\n') lost++;
-      if (k == 0) usb_lines_dropped = usb_lines_dropped + lost;
-      else        ble_lines_dropped = ble_lines_dropped + lost;
-    }
+  }
+  activeTelemetryLayout = layout;
+  telemetryMode = appMode;
+  portEXIT_CRITICAL(&outputProducerLock);
+}
+
+TelemetrySnapshot snapshotTelemetry() {
+  portENTER_CRITICAL(&outputProducerLock);
+  const TelemetrySnapshot state{
+    {telemetryStreams[0].generation, telemetryStreams[1].generation},
+    static_cast<uint8_t>((telemetryStreams[0].active ? DATA_OUT_USB : 0) |
+                         (telemetryStreams[1].active && ble_subscribed ? DATA_OUT_BLE : 0)),
+    telemetryMode
+  };
+  portEXIT_CRITICAL(&outputProducerLock);
+  return state;
+}
+
+// Each producer passes complete LF-terminated records. The audio task queues
+// one batch per link and the foreground queues individual pressure-only rows.
+void queueTelemetryBlock(size_t index, const char *text, size_t len, uint32_t generation, TelemetryLayout layout);
+void queueTelemetryBlock(size_t index, const char *text, size_t len, uint32_t generation, TelemetryLayout layout) {
+  if (len == 0) return;
+  const bool usb = index == 0;
+  auto &buffer = usb ? usb_out_buff : ble_out_buff;
+  portENTER_CRITICAL(&outputProducerLock);
+  auto &stream = telemetryStreams[index];
+  if (!stream.active || stream.generation != generation || layout != activeTelemetryLayout ||
+      (!usb && !ble_subscribed) || replyAction != ReplyAction::None) {
+    portEXIT_CRITICAL(&outputProducerLock);
+    return;
+  }
+  const size_t free = buffer.capacity() - buffer.available();
+  const size_t room = free > REPLY_BYTES ? free - REPLY_BYTES : 0;
+  size_t keep = min(len, room);
+  while (keep > 0 && text[keep - 1] != '\n') --keep;
+  if (keep > 0) buffer.push(text, keep);
+  portEXIT_CRITICAL(&outputProducerLock);
+  uint32_t dropped = 0;
+  for (size_t i = keep; i < len; ++i) if (text[i] == '\n') ++dropped;
+  if (dropped) {
+    if (usb) usb_lines_dropped += dropped;
+    else ble_lines_dropped += dropped;
   }
 }
 
 void drainUsb() {
-  if (!data_reporting || !(settings.data_out & DATA_OUT_USB)) { usb_out_buff.clear(); return; }
-  size_t room = Serial.availableForWrite();
+  if (!Serial) return;
+  size_t room = min((size_t)max(0, Serial.availableForWrite()), OUTPUT_BYTES_PER_PASS);
   char chunk[OUT_CHUNK_BYTES];
   while (room > 0 && usb_out_buff.available() > 0) {
     size_t m = usb_out_buff.peek(chunk, min(room, sizeof(chunk)));
@@ -830,30 +1264,57 @@ void drainUsb() {
   }
 }
 
+bool bleSessionReady() {
+  return ble_subscribed && bleSessionChanges.load() == handledBleSessionChanges && ble.isSubscribed();
+}
+
 void drainBle() {
-  if (!data_reporting || !(settings.data_out & DATA_OUT_BLE) || !ble_subscribed) { ble_out_buff.clear(); return; }
+  if (!bleSessionReady()) return;
   if (!ble.writeReady()) return;
-  size_t room = ble.writeAvailable();
+  size_t room = min((size_t)ble.writeAvailable(), OUTPUT_BYTES_PER_PASS);
   char chunk[OUT_CHUNK_BYTES];
-  while (room > 0 && ble_out_buff.available() > 0) {
+  while (room > 0 && ble_out_buff.available() > 0 && bleSessionReady()) {
     size_t m = ble_out_buff.peek(chunk, min(room, sizeof(chunk)));
     size_t w = ble.writeNonBlocking((const uint8_t *)chunk, m);
     ble_out_buff.consume(w);
     ble_bytes_sent += w;
+    if (w) bleSessionWrote = true;
     room -= w;
     if (w < m) break;
   }
 }
 
-// Starts the BLE serial link: advertising and the command and data service. ble_on tells if it runs.
-// A background task moves the data between the BLE stack and the BLESerial buffers.
+void noteBleSessionEnd(bool disconnected) {
+  portENTER_CRITICAL(&outputProducerLock);
+  ble_subscribed = false;
+  if (disconnected) ++blePeerDisconnects;
+  ++bleSessionChanges;
+  portEXIT_CRITICAL(&outputProducerLock);
+}
+
+// Poll from the foreground so session cleanup and notification submission share an owner.
 void bleStart() {
   if (ble_on) return;
-  ble.setPumpMode(BLESerial::PumpMode::Task);
+  if (bleShutdownIncomplete) {
+    LOGE("BLE shutdown incomplete. Reboot before starting BLE.");
+    return;
+  }
+  ble.setPumpMode(BLESerial::PumpMode::Polling);
+  ble.setDiagnosticOutput(bleDiagnostics);
+  ble.setOnClientDisconnect([](const std::string &, uint16_t) { noteBleSessionEnd(true); });
+  ble.setOnSubscribeChanged([](bool subscribed) { if (!subscribed) noteBleSessionEnd(false); });
   static const BLESerial::Mode modes[4] = {BLESerial::Mode::Fast, BLESerial::Mode::LowPower, BLESerial::Mode::LongRange, BLESerial::Mode::Balanced};
   ble_on = ble.begin(modes[settings.ble_mode], settings.ble_name, BLESerial::Security::None);
-  if (!ble_on) { LOGE("BLESerial begin() failed"); return; }   // USB keeps working
-  if (settings.ble_pwr != BLE_PWR_AUTO) ble.setPower(settings.ble_pwr, PWR_ALL);   // instead of the default power of the mode
+  if (!ble_on) {
+    bleShutdownIncomplete = NimBLEDevice::isInitialized();
+    LOGE("BLESerial begin() failed");
+    return;
+  }
+  strlcpy(activeBleName, settings.ble_name, sizeof(activeBleName));
+  activeBlePower = BLE_PWR_AUTO;
+  if (settings.ble_pwr != BLE_PWR_AUTO && NimBLEDevice::setPower(settings.ble_pwr, PWR_ALL)) {
+    activeBlePower = settings.ble_pwr;
+  }
 }
 
 const char *bleModeName(int mode) {
@@ -861,33 +1322,297 @@ const char *bleModeName(int mode) {
   return names[mode & 3];
 }
 
+void discardBleInput(size_t limit) {
+  uint8_t discarded[COMMAND_BYTES_PER_PASS];
+  while (limit) {
+    const int count = ble.read(discarded, min(limit, sizeof(discarded)));
+    if (count <= 0) return;
+    limit -= count;
+  }
+}
+
+void clearBleSession() {
+  portENTER_CRITICAL(&outputProducerLock);
+  ble_subscribed = false;
+  ble_out_buff.clear();
+  ++telemetryStreams[1].generation;
+  telemetryStreams[1].active = false;
+  portEXIT_CRITICAL(&outputProducerLock);
+  ble_lr.reset();
+  pressureLinkDecimators[1] = {};
+  discardBleInput(ble.getRxUsed());
+  ble.discardPendingTx();
+  bleSessionWrote = false;
+}
+
+void requestBleRecovery(uint32_t now) {
+  blePeerClosing = true;
+  blePeerCloseTimedOut = false;
+  blePeerCloseAtMs = blePeerAttemptMs = now;
+  clearBleSession();
+  if (bleSessionChanges.load() != handledBleSessionChanges) return;
+  if (!ble.disconnectClient()) {
+    bleLastRecoveryError = "Peer disconnect request failed";
+    LOGW("BLE %s. Retrying.", bleLastRecoveryError);
+  }
+}
+
+void refreshBleSession(uint32_t now) {
+  if (!ble_on) return;
+  const bool subscribed = ble.isSubscribed();
+  portENTER_CRITICAL(&outputProducerLock);
+  const uint32_t changes = bleSessionChanges.load();
+  const uint32_t disconnects = blePeerDisconnects;
+  portEXIT_CRITICAL(&outputProducerLock);
+  if (changes != handledBleSessionChanges || (ble_subscribed && !subscribed)) {
+    handledBleSessionChanges = changes;
+    const bool peerDisconnected = disconnects != handledBlePeerDisconnects;
+    handledBlePeerDisconnects = disconnects;
+    if (peerDisconnected) blePeerClosing = false;
+    if (!peerDisconnected && !blePeerClosing && bleSessionWrote && ble.isConnected()) {
+      // Notifications already accepted by the controller can outlive unsubscribe.
+      requestBleRecovery(now);
+    } else {
+      clearBleSession();
+    }
+  }
+  if (blePeerClosing) {
+    if (!blePeerCloseTimedOut && now - blePeerCloseAtMs >= BLE_PEER_CLOSE_MS) {
+      blePeerCloseTimedOut = true;
+      bleLastRecoveryError = "Peer disconnect timed out";
+      LOGW("BLE %s. Waiting for the connection to close.", bleLastRecoveryError);
+    }
+    if (now - blePeerAttemptMs >= BLE_PEER_RETRY_MS &&
+        bleSessionChanges.load() == handledBleSessionChanges) {
+      blePeerAttemptMs = now;
+      ble.disconnectClient();
+    }
+  }
+  portENTER_CRITICAL(&outputProducerLock);
+  ble_subscribed = !blePeerClosing && bleSessionChanges.load() == changes && ble.isSubscribed();
+  portEXIT_CRITICAL(&outputProducerLock);
+  if (!bleSessionReady()) discardBleInput(COMMAND_BYTES_PER_PASS);
+}
+
+void checkBleProgress(uint32_t now) {
+  static uint32_t previousBytes = 0, progressAtMs = 0, watchedSession = 0;
+  static bool watching = false;
+  const uint32_t sent = ble.getBytesTx();
+  const bool queued = ble_out_buff.available() || ble.getTxUsed();
+  const bool watch = bleSessionReady() && replyAction == ReplyAction::None && queued;
+  if (!watch || !watching || sent != previousBytes || watchedSession != handledBleSessionChanges) {
+    progressAtMs = now;
+  } else if (now - progressAtMs >= BLE_STALL_MS) {
+    ++ble_stall_disconnects;
+    LOGW("BLE transmit stalled. Disconnecting the peer.");
+    requestBleRecovery(now);
+  }
+  previousBytes = sent;
+  watchedSession = handledBleSessionChanges;
+  watching = watch;
+}
+
 // Stops the BLE serial link completely: a connected client is disconnected and the radio is switched off.
 void bleStop() {
   if (!ble_on) return;
-  ble_subscribed = false;                          // the audio task stops queueing data for BLE
-  ble.flush();                                     // let a reply to a command received over BLE go out
+  clearBleSession();
   ble.end();
   ble_on = false;
-  ble_out_buff.clear();
-  ble_lr.reset();
+  blePeerClosing = false;
+  bleShutdownIncomplete = NimBLEDevice::isInitialized();
+  if (bleShutdownIncomplete) LOGE("BLE host shutdown incomplete");
+}
+
+bool profileChangesRadio() {
+  return settings.ble_en != ble_on ||
+         (ble_on && (strcmp(activeBleName, settings.ble_name) != 0 ||
+                     static_cast<uint8_t>(ble.getMode()) != settings.ble_mode ||
+                     activeBlePower != settings.ble_pwr));
+}
+
+void applyProfileRadio() {
+  profileRadio = {};
+  if (bleShutdownIncomplete) {
+    profileRadio = {"BLE host shutdown incomplete", false};
+    return;
+  }
+  if (!settings.ble_en) return;
+
+  bleStart();
+  if (ble_on && activeBlePower == settings.ble_pwr) return;
+  const char *failure = ble_on ? "BLE transmit power" : "BLE startup";
+  bleStop();
+  // Retry the radio parameters while honoring the profile's request for BLE.
+  Settings fallback = settings;
+  strlcpy(fallback.ble_name, BLE_NAME, sizeof(fallback.ble_name));
+  fallback.ble_mode = BLE_MODE_DEFAULT;
+  fallback.ble_pwr = BLE_PWR_AUTO;
+  publishSettings(fallback);
+  bleStart();
+  profileRadio = {failure, ble_on};
+  if (ble_on) LOGW("%s failed; BLE started with factory radio parameters", failure);
+  else        LOGE("%s failed; BLE unavailable after retry", failure);
 }
 
 // ===================== BATTERY =====================
 
-bool initBatteryGauge() {
-  if (!maxlipo.begin()) {
-    LOGE("MAX17048 init failed");
+void recordBatteryFailure(const char *operation, uint8_t address, int error) {
+  ++batteryGaugeFailures;
+  batteryLastFailure = operation;
+  batteryLastFailedRegister = address;
+  batteryLastError = error;
+  if (!batteryFaultActive) LOGW("MAX17048 %s failed at register 0x%02X (%d)", operation, address, error);
+  batteryFaultActive = true;
+}
+
+bool externalPowerPresent() {
+  if constexpr (VBUS_SENSE_PIN >= 0) return digitalRead(VBUS_SENSE_PIN) == HIGH;
+  return false;
+}
+
+bool readGaugeWord(uint8_t address, uint16_t &value) {
+  const uint16_t previousTimeout = Wire.getTimeOut();
+  Wire.setTimeOut(GAUGE_I2C_TIMEOUT_MS);
+  Wire.beginTransmission(MAX1704x_ADDRESS);
+  const bool queued = Wire.write(address) == 1;
+  const uint8_t status = Wire.endTransmission(!queued);
+  const size_t count = queued && status == 0 ? Wire.requestFrom(uint8_t{MAX1704x_ADDRESS}, size_t{2}) : 0;
+  const int high = count == 2 ? Wire.read() : -1;
+  const int low = count == 2 ? Wire.read() : -1;
+  Wire.setTimeOut(previousTimeout);
+  if (high < 0 || low < 0) {
+    recordBatteryFailure("read", address, status != 0 ? status : -1);
     return false;
   }
-  LOGI("MAX17048 battery gauge ready");
+  value = (static_cast<uint16_t>(high) << 8) | static_cast<uint16_t>(low);
   return true;
+}
+
+bool writeGaugeWord(uint8_t address, uint16_t value) {
+  const uint8_t bytes[] = {address, static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value)};
+  const uint16_t previousTimeout = Wire.getTimeOut();
+  Wire.setTimeOut(GAUGE_I2C_TIMEOUT_MS);
+  Wire.beginTransmission(MAX1704x_ADDRESS);
+  const bool queued = Wire.write(bytes, sizeof(bytes)) == sizeof(bytes);
+  const uint8_t status = Wire.endTransmission();
+  Wire.setTimeOut(previousTimeout);
+  if (queued && status == 0) return true;
+  recordBatteryFailure("write", address, status != 0 ? status : -1);
+  return false;
+}
+
+void invalidateBatterySample() {
+  batterySampleValid = false;
+  batteryLowTracking = false;
+  batteryPercent = -1.0f;
+  batteryVoltage = batteryChargeRate = NAN;
+  updateOLED = true;
+}
+
+bool setGaugeSleep(bool sleep) {
+  uint16_t config = 0;
+  if (!readGaugeWord(MAX17043_CONFIG, config)) return false;
+  if (sleep) {
+    if (!writeGaugeWord(MAX17043_MODE, MAX17048_MODE_ENSLEEP) ||
+        !writeGaugeWord(MAX17043_CONFIG, config | MAX17043_CONFIG_SLEEP)) return false;
+  } else {
+    if ((config & MAX17043_CONFIG_SLEEP) &&
+        !writeGaugeWord(MAX17043_CONFIG, config & ~MAX17043_CONFIG_SLEEP)) return false;
+    if (!writeGaugeWord(MAX17043_MODE, 0) || !writeGaugeWord(MAX17048_HIBRT, MAX17048_HIBRT_DISHIB)) return false;
+  }
+  if (!readGaugeWord(MAX17043_CONFIG, config)) return false;
+  if (static_cast<bool>(config & MAX17043_CONFIG_SLEEP) == sleep) return true;
+  recordBatteryFailure(sleep ? "verify sleep" : "verify wake", MAX17043_CONFIG, config);
+  return false;
+}
+
+void initBatteryGauge() {
+  invalidateBatterySample();
+  batteryGaugeAttemptMs = millis();
+  batteryGaugeInitialized = batteryGaugeSettling = false;
+  uint16_t version = 0;
+  if (!readGaugeWord(MAX17043_VERSION, version)) return;
+  if ((version & 0xFFF0) != 0x0010) {
+    recordBatteryFailure("identify", MAX17043_VERSION, version);
+    return;
+  }
+  if (!setGaugeSleep(false)) return;
+  batteryGaugeInitialized = batteryGaugeSettling = true;
+  batteryGaugeReadyMs = millis();
+  if (!batteryFaultActive) LOGI("MAX17048 battery gauge ready");
+}
+
+bool sampleBattery() {
+  if (!batteryGaugeInitialized || (batteryGaugeSettling && millis() - batteryGaugeReadyMs < GAUGE_WAKE_SAMPLE_MS)) return false;
+  batteryGaugeSettling = false;
+  lastBatteryMs = millis();
+  uint16_t voltage = 0, soc = 0, rate = 0;
+  if (!readGaugeWord(MAX17043_VCELL, voltage) || !readGaugeWord(MAX17043_SOC, soc) ||
+      !readGaugeWord(MAX17048_CRATE, rate)) {
+    ++batterySampleErrors;
+    invalidateBatterySample();
+    batteryGaugeInitialized = false;
+    batteryGaugeAttemptMs = millis();
+    return false;
+  }
+  const float volts = voltage * 0.000078125f;
+  if (volts < 2.5f || volts > 4.5f) {
+    ++batterySampleErrors;
+    invalidateBatterySample();
+    return false;
+  }
+  if (batteryFaultActive) LOGI("MAX17048 sampling recovered");
+  batteryFaultActive = false;
+  batterySampleValid = true;
+  batteryVoltage = volts;
+  batteryPercent = min(soc / 256.0f, 100.0f);
+  batteryChargeRate = static_cast<int16_t>(rate) * 0.208f;
+  batterySampleMs = millis();
+  return true;
+}
+
+bool serviceBatteryGauge(uint32_t now) {
+  if (!batteryGaugeInitialized) {
+    if (now - batteryGaugeAttemptMs >= GAUGE_RETRY_MS) initBatteryGauge();
+    return false;
+  }
+  if (batteryGaugeSettling) {
+    if (now - batteryGaugeReadyMs < GAUGE_WAKE_SAMPLE_MS) return false;
+  } else if (now - lastBatteryMs < BATTERY_INTERVAL_MS) {
+    return false;
+  }
+  sampleBattery();
+  return true;
+}
+
+bool batteryStartupAllowed() {
+  if (externalPowerPresent()) return true;
+  if (!batterySampleValid || millis() - batterySampleMs > BATTERY_SAMPLE_MAX_GAP_MS) return !lowBatteryWakeLock;
+  return lowBatteryWakeLock ? batteryVoltage >= BATTERY_RESTART_VOLT : batteryVoltage > BATTERY_SHUTDOWN_VOLT;
+}
+
+bool batteryNeedsShutdown(uint32_t now) {
+  if (!batterySampleValid || now - batterySampleMs > BATTERY_SAMPLE_MAX_GAP_MS ||
+      externalPowerPresent() || batteryVoltage > BATTERY_SHUTDOWN_VOLT) {
+    batteryLowTracking = false;
+    return false;
+  }
+  if (!batteryLowTracking || batterySampleMs - batteryLowLastMs > BATTERY_SAMPLE_MAX_GAP_MS) {
+    batteryLowTracking = true;
+    batteryLowSinceMs = batterySampleMs;
+  }
+  batteryLowLastMs = batterySampleMs;
+  return batterySampleMs - batteryLowSinceMs >= BATTERY_SHUTDOWN_HOLD_MS;
+}
+
+bool pressureSampleFresh() {
+  return pressureRunning && pressureSampleValid && micros() - pressureSampleUs <= 3 * P_RATE_INTERVAL_US(settings.p_rate);
 }
 
 // ===================== DISPLAYING =====================
 
-// A screen refresh takes about 40 ms of I2C time (100 kHz), the main loop waits for it (the audio does not, it is a
-// separate task). To keep the loop free the screens first build their text, compare it with what is on the display and
-// only write the display when something changed. The loop calls them at most every OLED_INTERVAL_MS.
+// Pages are rendered from cached values. Send changed frames in short I²C
+// bursts so pressure acquisition and the link queues can run between bursts.
 
 const unsigned char BATTERY_BITMAP[] PROGMEM = {
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000
@@ -908,21 +1633,115 @@ const unsigned char BATTERY_BITMAP[] PROGMEM = {
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00   // 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000
 };
 
+void recordOledFailure(const char *operation, int status) {
+  if (oledReady) LOGW("OLED %s failed (%d), retrying in the background", operation, status);
+  ++oledFailures;
+  lastOledOperation = operation;
+  lastOledError = status;
+  oledReady = false;
+  oledAttemptMs = millis();
+  oledWindowPending = false;
+  oledFrameOffset = OLED_FRAME_BYTES;
+}
+
+bool sendOledBytes(const char *operation, uint8_t control, const uint8_t *bytes, size_t length) {
+  const uint32_t startedUs = micros();
+  const uint16_t previousTimeout = Wire.getTimeOut();
+  Wire.setTimeOut(OLED_I2C_TIMEOUT_MS);
+  Wire.beginTransmission(OLED_ADDR);
+  const bool controlQueued = Wire.write(control) == 1;
+  const bool bytesQueued = Wire.write(bytes, length) == length;
+  const uint8_t status = Wire.endTransmission();
+  Wire.setTimeOut(previousTimeout);
+  oledServiceMaxUs = max(oledServiceMaxUs, (uint32_t)(micros() - startedUs));
+  if (controlQueued && bytesQueued && status == 0) return true;
+  recordOledFailure(operation, status != 0 ? status : -1);
+  return false;
+}
+
+void queueOledFrame() {
+  oledFrameOffset = 0;
+  oledWindowPending = true;
+}
+
+void serviceOledFrame() {
+  if (!oledReady || !oledEnabled) return;
+  if (oledWindowPending) {
+    constexpr uint8_t window[] = {
+      SSD1306_COLUMNADDR, 0, OLED_SCREEN_WIDTH - 1, SSD1306_PAGEADDR, 0, OLED_SCREEN_HEIGHT / 8 - 1
+    };
+    if (sendOledBytes("address window", 0x00, window, sizeof(window))) oledWindowPending = false;
+  } else if (oledFrameOffset < OLED_FRAME_BYTES) {
+    const size_t count = min(OLED_CHUNK_BYTES, OLED_FRAME_BYTES - oledFrameOffset);
+    if (sendOledBytes("frame data", 0x40, display.getBuffer() + oledFrameOffset, count)) oledFrameOffset += count;
+  }
+}
+
+void applyOledContrast() {
+  const uint8_t contrast[] = {SSD1306_SETCONTRAST, settings.oled_contrast};
+  sendOledBytes("contrast", 0x00, contrast, sizeof(contrast));
+}
+
+bool writeOledPower(bool on) {
+  if (on) {
+    constexpr uint8_t commands[] = {SSD1306_CHARGEPUMP, 0x14, SSD1306_DISPLAYON};
+    return sendOledBytes("display and charge pump on", 0x00, commands, sizeof(commands));
+  }
+
+  oledWindowPending = false;
+  oledFrameOffset = OLED_FRAME_BYTES;
+  constexpr uint8_t commands[] = {SSD1306_DISPLAYOFF, SSD1306_CHARGEPUMP, 0x10};
+  return sendOledBytes("display and charge pump off", 0x00, commands, sizeof(commands));
+}
+
+void setOledPower(Print &output, bool on) {
+  const bool changed = oledEnabled != on;
+  oledEnabled = on;
+  if (oledReady && changed) {
+    if (on) applyOledContrast();
+    if (oledReady && writeOledPower(on) && on) {
+      displayContent = 0;
+      if (screenMode == SCREEN_BATTERY) drawBatteryScreen();
+      else drawStatusScreen();
+    }
+  }
+  if (!oledReady) {
+    replyLine(output, LOG_LEVEL_WARN, "OLED unavailable, display %s when it recovers", on ? "enabled" : "disabled");
+    return;
+  }
+  replyLine(output, LOG_LEVEL_INFO, "OLED %s", on ? "on" : "off");
+}
+
 bool initOLED() {
-  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
-    LOGE("OLED init failed");
+  oledAttemptMs = millis();
+  const uint16_t previousTimeout = Wire.getTimeOut();
+  Wire.setTimeOut(OLED_I2C_TIMEOUT_MS);
+  Wire.beginTransmission(OLED_ADDR);
+  const uint8_t status = Wire.endTransmission();
+  const bool initialized = status == 0 && display.beginOnSharedBus(Wire.getClock());
+  Wire.setTimeOut(previousTimeout);
+  if (!initialized) {
+    recordOledFailure("initialization", status != 0 ? status : -1);
     return false;
   }
 
   display.setRotation(2);
+  const uint8_t commands[] = {SSD1306_MEMORYMODE, 0, SSD1306_SETCONTRAST, settings.oled_contrast};
+  if (!sendOledBytes("display setup", 0x00, commands, sizeof(commands))) return false;
+  if (!oledEnabled && !writeOledPower(false)) return false;
   display.clearDisplay();
-  display.display();
+  displayContent = 0;
+  updateOLED = true;
   return true;
+}
+
+bool batteryDisplayFresh() {
+  return batterySampleValid && millis() - batterySampleMs <= BATTERY_SAMPLE_MAX_GAP_MS;
 }
 
 // Draw battery % in the top-right corner.
 void drawBatteryPercent() {
-  if (!batteryGaugeInitialized || batteryPercent < 0.0f) return;
+  if (!batteryDisplayFresh()) return;
   char buf[8];
   snprintf(buf, sizeof(buf), "%d%%", (int)(batteryPercent + 0.5f));
   int16_t x1, y1;
@@ -940,6 +1759,7 @@ void oledMessage(const String &line1,
                  const String &line2 = "",
                  const String &line3 = "",
                  bool showBattery = true) {
+  if (!oledReady || !oledEnabled) return;
   displayContent = 0;
   display.clearDisplay();
   display.setTextSize(1);
@@ -949,7 +1769,19 @@ void oledMessage(const String &line1,
   if (line2.length()) display.println(line2);
   if (line3.length()) display.println(line3);
   if (showBattery) drawBatteryPercent();
-  display.display();
+  queueOledFrame();
+}
+
+// Preserve the notice during an existing setup or calibration pause.
+void holdOledMessage(uint32_t durationMs) {
+  const uint32_t startMs = millis();
+  while (oledReady && oledEnabled && oledFrameOffset < OLED_FRAME_BYTES) {
+    if (millis() - startMs >= durationMs) return;
+    serviceOledFrame();
+    delay(1);
+  }
+  const uint32_t elapsedMs = millis() - startMs;
+  if (elapsedMs < durationMs) delay(durationMs - elapsedMs);
 }
 
 void drawBatteryIndicator(int x, int y, float percent) {
@@ -976,25 +1808,26 @@ void drawChargingIndicator(int x, int y, int width, int height, float percent_pe
 // Battery screen: charge boxes (discharge left, charge right), rate, battery icon, percent and voltage
 void drawBatteryScreen() {
   static int lastPct = -2, lastVolt = -2, lastRate = -9999;
-  const int pct  = (batteryPercent >= 0.0f) ? (int)(batteryPercent + 0.5f) : -1;
-  const int volt = isfinite(batteryVoltage) ? (int)(batteryVoltage * 100.0f + 0.5f) : -1;
-  const int rate = isfinite(batteryChargeRate) ? (int)roundf(batteryChargeRate * 10.0f) : -9999;
+  const bool fresh = batteryDisplayFresh();
+  const int pct  = fresh ? (int)(batteryPercent + 0.5f) : batterySampleValid ? -2 : -1;
+  const int volt = fresh ? (int)(batteryVoltage * 100.0f + 0.5f) : -1;
+  const int rate = fresh ? (int)roundf(batteryChargeRate * 10.0f) : -9999;
   if (displayContent == 2 && pct == lastPct && volt == lastVolt && rate == lastRate) return;   // nothing new to show
   lastPct = pct; lastVolt = volt; lastRate = rate;
   displayContent = 2;
   display.clearDisplay();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
-  drawBatteryIndicator(BAT_X, BAT_Y, batteryPercent);
-  drawChargingIndicator(CHRG_X, CHRG_Y, BAT_W / 2, BAT_H - 2, batteryChargeRate, 10.0f);
+  drawBatteryIndicator(BAT_X, BAT_Y, fresh ? batteryPercent : 0.0f);
+  drawChargingIndicator(CHRG_X, CHRG_Y, BAT_W / 2, BAT_H - 2, fresh ? batteryChargeRate : 0.0f, 10.0f);
   display.setCursor(BAT_X + BAT_W + 4, CHRG_Y + 3);
   if (rate != -9999) { display.print(batteryChargeRate, 1); display.print("%/hr"); }
   else               { display.print("rate n/a"); }
   display.setCursor(BAT_X + BAT_W + 4, BAT_Y + 4);
   if (pct >= 0) { display.print(pct); display.print("% "); }
   if (volt >= 0) { display.print(batteryVoltage, 2); display.print("V"); }
-  if (pct < 0 && volt < 0) display.print("bat n/a");
-  display.display();
+  if (!fresh) display.print(batterySampleValid ? "bat stale" : "bat n/a");
+  queueOledFrame();
 }
 
 // Status screen (128 x 32, text size 1 is 21 characters wide):
@@ -1009,7 +1842,7 @@ void drawStatusScreen() {
                          (appMode == APP_MODE_BOTH) ? "Both" : (appMode == APP_MODE_OFF) ? "Off" : "No sensors";
   const bool active = (appMode != APP_MODE_OFF && appMode != APP_MODE_UNAVAILABLE);
   snprintf(f.head, sizeof(f.head), "%s%s", modeText, !active ? "" : measurement_running ? " RUN" : " STOP");
-  if (batteryGaugeInitialized && batteryPercent >= 0.0f) snprintf(f.pct, sizeof(f.pct), "%d%%", (int)(batteryPercent + 0.5f));
+  if (batteryDisplayFresh()) snprintf(f.pct, sizeof(f.pct), "%d%%", (int)(batteryPercent + 0.5f));
 
   if (appMode == APP_MODE_STETHOSCOPE || appMode == APP_MODE_BOTH)
     snprintf(f.line1, sizeof(f.line1), "%s>L%u %ukHz N%u", inputName(settings.in_src), settings.out_line, settings.fs_khz, settings.nc_mode);
@@ -1018,12 +1851,17 @@ void drawStatusScreen() {
   else                                   snprintf(f.line1, sizeof(f.line1), "Check sensors");
   if (pressureRunning && pressureErrActive && pressureEpisodeBad > 0) snprintf(f.line1, sizeof(f.line1), "Pressure sensor error");   // bad readings, details in the log and the i command
 
-  if (measurement_running && pressureInitialized && (appMode == APP_MODE_PRESSURE || appMode == APP_MODE_BOTH)) {
-    snprintf(f.big, sizeof(f.big), "%.1f mmHg", pressure_mmHg);
+  if (pressureRunning) {
+    const bool fresh = pressureSampleFresh();
+    if (fresh && !(pressureErrActive && pressureEpisodeBad > 0))
+      snprintf(f.big, sizeof(f.big), "%.1f mmHg", pressure_mmHg);
+    else
+      snprintf(f.line2, sizeof(f.line2), "%s", pressureSampleValid && !fresh
+               ? "Pressure stale" : "Pressure unavailable");
   } else {
     const bool dataUsb = data_reporting && (settings.data_out & DATA_OUT_USB), dataBle = data_reporting && ble_on && (settings.data_out & DATA_OUT_BLE);
     snprintf(f.line2, sizeof(f.line2), "Data %s%s%s", (dataUsb || dataBle) ? "" : "off", dataUsb ? "USB " : "", dataBle ? "BLE" : "");
-    if (batteryGaugeInitialized && batteryPercent >= 0.0f && batteryPercent < BATTERY_LOW_PERCENT) snprintf(f.line3, sizeof(f.line3), "LOW BATTERY");
+    if (batteryDisplayFresh() && batteryPercent < BATTERY_LOW_PERCENT) snprintf(f.line3, sizeof(f.line3), "LOW BATTERY");
     else snprintf(f.line3, sizeof(f.line3), "BLE %s", !ble_on ? "off" : ble_subscribed ? "streaming" : ble.isConnected() ? "connected" : "advertising");
   }
 
@@ -1054,7 +1892,35 @@ void drawStatusScreen() {
     display.setCursor(0, 24);
     display.print(f.line3);
   }
-  display.display();
+  queueOledFrame();
+}
+
+void serviceOled(uint32_t nowMs) {
+  const bool sleeping = replyAction == ReplyAction::Sleep;
+  if (!oledReady) {
+    if (replyAction == ReplyAction::None && nowMs - oledAttemptMs >= OLED_RETRY_MS) {
+      oledReady = initOLED();
+      if (oledReady) LOGI("OLED ready");
+    }
+    return;
+  }
+  if (!oledEnabled) return;
+  if (!sleeping && !(button_state == LOW && button_long_shown) &&
+      oledFrameOffset == OLED_FRAME_BYTES && nowMs - lastOledMs >= OLED_INTERVAL_MS) {
+    lastOledMs = nowMs;
+    static bool previousBatteryFresh = false;
+    static bool previousPressureFresh = false;
+    const bool batteryFresh = batteryDisplayFresh();
+    const bool pressureFresh = pressureSampleFresh();
+    if (updateOLED || batteryFresh != previousBatteryFresh || pressureFresh != previousPressureFresh) {
+      updateOLED = false;
+      if (screenMode == SCREEN_BATTERY) drawBatteryScreen();
+      else drawStatusScreen();
+    }
+    previousBatteryFresh = batteryFresh;
+    previousPressureFresh = pressureFresh;
+  }
+  serviceOledFrame();
 }
 
 // ===================== ES8388 AUDIO (codec, I2S, routing, audio task, run control) =====================
@@ -1064,6 +1930,9 @@ bool codecWrite(int what, int value) {
     const bool ok = (what == CODEC_MUTE)   ? audioBoard.setMute(value != 0) :
                     (what == CODEC_VOLUME) ? audioBoard.setVolume(value)    : audioBoard.setInputVolume(value);
     if (ok) return true;
+    lastCodecOperation = what;
+    lastCodecRegister = -1;
+    lastCodecStatus = -1; // The audio driver returns a boolean for these operations.
     codec_i2c_errors = codec_i2c_errors + 1;
     delay(2);
   }
@@ -1108,7 +1977,7 @@ bool initES8388() {
       MY_I2C_SCL,
       MY_I2C_SDA,
       MY_ES8388ADDR,
-      MY_I2CSPEED,
+      I2C_DEFAULT_HZ,  // DriverPins leaves the shared controller under firmware control.
       Wire,
       false
     );
@@ -1139,8 +2008,12 @@ bool initES8388() {
   }
 
   codec_out_vol = codec_in_vol = -1;
-  if (codecWrite(CODEC_VOLUME, settings.out_vol))    codec_out_vol = settings.out_vol;
-  if (codecWrite(CODEC_IN_VOLUME, settings.in_vol)) codec_in_vol  = settings.in_vol;
+  if (!codecWrite(CODEC_VOLUME, settings.out_vol) || !codecWrite(CODEC_IN_VOLUME, settings.in_vol)) {
+    audioBoard.end();
+    return false;
+  }
+  codec_out_vol = settings.out_vol;
+  codec_in_vol = settings.in_vol;
 
   LOGI("ES8388 configured");
   return true;
@@ -1190,17 +2063,17 @@ bool initI2SDriver() {
 // Selects the codec input line and output line from the settings and applies the input source and the subtraction mode.
 // Only acts when something changed. The output is faded out before and faded in after the change; if the codec input
 // or output was changed it is held at zero while the input settles.
-void applyRouting() {
-  if (!audioInitialized) return;
+bool applyRouting() {
+  if (!audioInitialized) return true;
   const uint8_t adcSel   = (settings.in_src == IN_SRC_LINE2) ? ES8388_ADC_SEL_LINE2 : ES8388_ADC_SEL_LINE1;
   const uint8_t dacPower = (settings.out_line == 1)         ? ES8388_DAC_PWR_LINE1 : ES8388_DAC_PWR_LINE2;
   const bool codecChange  = (adcSel != codec_adc_sel || dacPower != codec_dac_power);
   const bool sourceChange = (settings.in_src != applied_in_src || settings.nc_mode != applied_nc_mode);
-  if (!codecChange && !sourceChange) return;
+  if (!codecChange && !sourceChange) return true;
   const bool running = audio_running;              // the codec is unmuted while the audio runs
   audioQuiet(true, 0);
   if (codecChange) {
-    if (running) codecWrite(CODEC_MUTE, 1);
+    if (running && !codecWrite(CODEC_MUTE, 1)) return false;
     const uint8_t regs[2][2] = {{ES8388_ADCCONTROL2_REG, adcSel}, {ES8388_DACPOWER_REG, dacPower}};
     uint8_t *const written[2] = {&codec_adc_sel, &codec_dac_power};   // what is in the codec, only updated after a successful write
     for (int r = 0; r < 2; r++) {
@@ -1211,16 +2084,25 @@ void applyRouting() {
         Wire.write(regs[r][0]);
         Wire.write(regs[r][1]);
         err = Wire.endTransmission();
-        if (err != 0) { codec_i2c_errors = codec_i2c_errors + 1; delay(2); }
+        if (err != 0) {
+          ++codec_i2c_errors;
+          lastCodecRegister = regs[r][0];
+          lastCodecStatus = err;
+          delay(2);
+        }
       }
-      if (err == 0) *written[r] = regs[r][1];
-      else          LOGE("ES8388 register 0x%02X write failed (endTransmission %d), tried again at the next change", regs[r][0], err);
+      if (err != 0) {
+        LOGE("ES8388 register 0x%02X write failed (endTransmission %d)", regs[r][0], err);
+        return false;
+      }
+      *written[r] = regs[r][1];
     }
-    if (running) codecWrite(CODEC_MUTE, 0);
+    if (running && !codecWrite(CODEC_MUTE, 0)) return false;
   }
   applied_in_src  = settings.in_src;
   applied_nc_mode = settings.nc_mode;
   audioQuiet(false, codecChange ? AUDIO_SETTLE_MS : 0);
+  return true;
 }
 
 // Runs on its own core 1 task so that commands, display, battery and pressure can not stall the audio.
@@ -1242,22 +2124,23 @@ void applyRouting() {
 //   2  FILTERS+GAIN  high-pass, software gain, low-pass, separately for left and right channel
 //   3  SUBTRACTION   optional (N1, N2): removes what the left microphone (background noise) hears from the right
 //                    (stethoscope) microphone: result = right - Ng * left + Nb
-//   4  DATA LINE     every audio_decim-th frame is sent as text, "left,right" or only the result with N1, to USB and/or BLE (z command)
+//   4  DATA LINE     each link selects its own frames for text telemetry, "left,right" or only the result with N1, to USB and/or BLE (z command)
 //   5  CLIP + PLAY   limits the result to 16 bit and gives it to the DAC, this is what you hear
 //   6  FADE          ramps the output down and up around a start, a stop or a change, so it does not click
 //
 // The settings are copied at the start of each block, so a command never changes them in the middle of a block.
 void audioTask(void *) {
   static int16_t buf[AUDIO_BLOCK_FRAMES * 2];
-  int decimCounter = 0;                           // frames since the last kept frame (La), for the data line (section 4) and the audio output (section 5)
+  FrameDecimator telemetryDecimators[2], playbackDecimator;
+  uint32_t pressureSeen[2] = {};
+  uint32_t audioStreamGeneration[2] = {};
   int32_t holdL = 0, holdR = 0;                   // last kept output frame, held by LH (section 5)
-  uint16_t lastDecim = 1;
   uint8_t lastFsKhz = 0;                          // sample rate the tone coefficients were calculated for
   float fadeGain = 0.0f;                          // gain applied to the output (section 6)
   int32_t settleLeft = 0;                         // frames the output is still held at zero (section 6)
   uint32_t lastReadUs = 0;
   size_t carry = 0;                               // bytes of an incomplete frame left over from the previous read
-  static char blk[AUDIO_BLOCK_FRAMES * 24 + 48];   // the data lines of one block (section 4): at most 24 characters per line, one line has the pressure added
+  static char telemetryBlocks[2][AUDIO_BLOCK_FRAMES * 24 + 48]; // One batch per link, with room for one pressure suffix.
 
   // Memory of the tone generators (see section 1 below)
   float lc = 1.0f, ls = 0.0f, lx = 0.0f, ly = 0.0f;   // left tone:  c = cos(w), s = sin(w), current point (x, y) of the rotation
@@ -1288,7 +2171,9 @@ void audioTask(void *) {
         continue;
       }
       resetAudioFilterState();
-      decimCounter = 0;
+      for (auto &decimator : telemetryDecimators) decimator = {};
+      playbackDecimator = {};
+      pressureSeen[0] = pressureSeen[1] = snapshotPressureTelemetry().sequence;
       holdL = holdR = 0;
       lastReadUs = 0;
       carry = 0;
@@ -1305,7 +2190,11 @@ void audioTask(void *) {
     bytesRead += carry;
     const size_t wholeBytes = bytesRead & ~(size_t)3;           // complete frames: 4 bytes = one left and one right sample
     carry = bytesRead - wholeBytes;
-    if (wholeBytes == 0) { if (r != ESP_OK) audio_read_errors = audio_read_errors + 1; continue; }
+    if (r != ESP_OK) {
+      lastAudioReadError = r;
+      ++audio_read_errors;
+    }
+    if (wholeBytes == 0) continue;
     bytesRead = wholeBytes;
 
     const uint32_t t0 = micros();
@@ -1314,6 +2203,7 @@ void audioTask(void *) {
 
     // Settings and filter coefficients for this block: a copy that is complete (see settings_version). If a command is
     // just changing them, the copy of the previous block is used for this block and the new values come with the next one.
+    const auto streams = snapshotTelemetry();
     const uint32_t versionBefore = settings_version;
     if ((versionBefore & 1U) == 0U) {
       const Settings latest = settings;
@@ -1326,7 +2216,7 @@ void audioTask(void *) {
     // for R1, R2 and R4 only every D-th frame is kept (INPUT DECIMATION below), D = hw / fs = 8, 4, 2, else 1.
     const int   D = HW_KHZ(cfg.fs_khz) / cfg.fs_khz;
     const float hwHz = HW_KHZ(cfg.fs_khz) * 1000.0f;
-    const bool  lhActive = cfg.aud_dec && cfg.audio_decim > 1;   // LH: the audio output keeps every La-th frame (section 5)
+    const bool  lhActive = cfg.aud_dec && cfg.playback_decim > 1;
     const bool  aaActive = cfg.aa_en && (cfg.in_src >= IN_SRC_TONES || D > 1);   // alias filter runs on simulated input at every rate, on real input only when decimating
     const bool bypass = cfg.nc_mode == 0 && !cfg.hp_en && !cfg.lp_en && fabsf(cfg.sw_gain - 1.0f) < 0.0001f && D == 1 && !aaActive && cfg.q_bits == 16 && !lhActive;   // nothing to calculate: sections 1b to 3 and 5 are skipped
     const bool bothEars = (cfg.nc_mode == 1);     // N1: the result is played in both ears
@@ -1338,7 +2228,6 @@ void audioTask(void *) {
     }
     const bool report = data_reporting && settleLeft <= 0 && fadeTarget > 0.0f;   // no data while the output is silent (start, change)
     const int sampleCount = bytesRead / sizeof(int16_t);
-    if ((!report && !lhActive) || cfg.audio_decim != lastDecim) { decimCounter = 0; lastDecim = cfg.audio_decim; }
 
     // ==================================================================================================================
     // SECTION 1: SIMULATED INPUT (only when the input source is a3 or a4)
@@ -1399,7 +2288,7 @@ void audioTask(void *) {
     static int32_t intL[AUDIO_BLOCK_FRAMES], intR[AUDIO_BLOCK_FRAMES];
     const int hwFrames = sampleCount / 2;         // one frame = one left and one right sample, at the codec rate hw
     const int frames   = hwFrames / D;            // frames after the input decimation, at the effective rate fs (sections 2 to 4)
-    size_t blkLen = 0;                            // characters in blk
+    const int playbackFirst = playbackDecimator.firstDue(cfg.playback_decim, lhActive, frames);
     int32_t peakL = 0, peakR = 0;                 // input level of this block, shown by the i command to set the input gain (Gi)
     uint32_t clippedFrames = 0;                   // input frames at full scale
     int32_t  sumL = 0, sumR = 0;                  // noise statistics of this block (see below), the sums of squares need 64 bit
@@ -1574,60 +2463,67 @@ void audioTask(void *) {
     }
 
     // ==================================================================================================================
-    // SECTION 4: DATA LINE (text output for plotting and recording, only while data reporting is on, command z)
-    //
-    // The audio has 16000 frames per second, more than a USB or Bluetooth link can carry as text. Only every
-    // audio_decim-th frame (La command) is sent: the filtered audio is simply sampled at a lower rate. The low-pass
-    // filter is the anti-alias filter; to avoid aliasing set it to about 0.4 times the output rate or lower.
-    // The loop does not look at every frame: it starts at the first frame that is due and then steps by audio_decim.
-    // decimCounter counts the frames since the last line and carries over from block to block.
-    // What is in the line depends on the subtraction mode, to save data rate on the links (BLE carries little):
-    //   N0, N2   "left,right"  the two filtered channels. With N2 the left one is the background, not subtracted, and
-    //            the right one is the result (right - Ng * left + Nb).
-    //   N1       "result"      only the result, clipped to 16 bit like the playback, that is what both ears hear.
-    // In mode 3 (both) a new pressure reading in mmHg is added as the last number of the next line, ",pressure". The
-    // line ends with a single \n (the receiving program accepts any line end). Each signal keeps its column within a
-    // mode, lines with fewer numbers are allowed. The line is put in the output buffer of each selected link; the
-    // main loop sends it, the audio never waits for the link. The lines of a block are collected in blk
-    // and queued together at the end of this section.
-    // ==================================================================================================================
-    if (report) {
-      const int decim = cfg.audio_decim;
-      const int valueCount = bothEars ? 1 : 2;           // N1: only the result
-      for (int f = decim - decimCounter - 1; f < frames; f += decim) {
-        // Text without snprintf (it costs about 20 us per line, this takes about 1 us): the integers are converted by hand.
-        // The digits come out last first, so they are collected in tmp[] from the end of the number and then copied in
-        // reading order. u / 10 and the remainder u - q * 10 use one division by a constant, which the compiler turns into a
-        // multiplication. The sign is written first and the number is taken as unsigned so that -2147483648 works as well.
-        // The text is the same as "%ld,%ld\n" (N0, N2) or "%ld\n" (N1).
-        char *p = blk + blkLen;
-        for (int k = 0; k < valueCount; k++) {
-          int32_t v;
-          if (bothEars)    v = (intR[f] > 32767) ? 32767 : (intR[f] < -32768) ? -32768 : intR[f];   // as played
-          else if (k == 0) v = intL[f];
-          else             v = intR[f];
-          uint32_t u = (v < 0) ? 0u - (uint32_t)v : (uint32_t)v;
-          if (v < 0) *p++ = '-';
-          char tmp[10];                                   // an unsigned 32 bit number has at most 10 digits
-          int nd = 0;
-          do {
-            const uint32_t q = u / 10u;
-            tmp[nd++] = (char)('0' + (u - q * 10u));      // last digit
-            u = q;
-          } while (u != 0u);
-          while (nd > 0) *p++ = tmp[--nd];
-          if (k + 1 < valueCount) *p++ = ',';
+    // SECTION 4: TELEMETRY
+    // Merge the two frame schedules so a row due on both links is formatted once.
+    // Each link can append the latest pressure reading to its own next due row.
+    const auto layout = telemetryLayout(streams.mode, cfg.nc_mode);
+    const uint8_t links = report && layout != PRESSURE_ROWS ? streams.links : 0;
+    const uint16_t factors[] = {cfg.usb_decim, cfg.ble_decim};
+    const auto pressure = streams.mode == APP_MODE_BOTH ? snapshotPressureTelemetry() : PressureTelemetry{};
+    const uint32_t maxPressureAgeUs = max(1000000UL, 2 * P_RATE_INTERVAL_US(cfg.p_rate));
+    const bool freshPressure = pressure.valid && micros() - pressure.sampleUs <= maxPressureAgeUs;
+    size_t written[2] = {};
+    int due[2];
+    for (size_t link = 0; link < 2; ++link) {
+      if (streams.generation[link] != audioStreamGeneration[link]) {
+        audioStreamGeneration[link] = streams.generation[link];
+        telemetryDecimators[link] = {};
+        pressureSeen[link] = pressure.sequence;
+      }
+      const bool active = links & TELEMETRY_LINKS[link];
+      due[link] = telemetryDecimators[link].firstDue(factors[link], active, frames);
+      if (!active && pressure.valid) pressureSeen[link] = pressure.sequence;
+    }
+    const int valueCount = bothEars ? 1 : 2;
+    for (int f = min(due[0], due[1]); f < frames; f = min(due[0], due[1])) {
+      char row[24];
+      char *p = row;
+      for (int k = 0; k < valueCount; k++) {
+        int32_t v;
+        if (bothEars)    v = (intR[f] > 32767) ? 32767 : (intR[f] < -32768) ? -32768 : intR[f];   // as played
+        else if (k == 0) v = intL[f];
+        else             v = intR[f];
+        uint32_t u = (v < 0) ? 0u - (uint32_t)v : (uint32_t)v;
+        if (v < 0) *p++ = '-';
+        char tmp[10];                                   // an unsigned 32 bit number has at most 10 digits
+        int nd = 0;
+        do {
+          const uint32_t q = u / 10u;
+          tmp[nd++] = (char)('0' + (u - q * 10u));      // last digit
+          u = q;
+        } while (u != 0u);
+        while (nd > 0) *p++ = tmp[--nd];
+        if (k + 1 < valueCount) *p++ = ',';
+      }
+      const size_t rowLength = p - row;
+      for (size_t link = 0; link < 2; ++link) {
+        if (due[link] != f) continue;
+        due[link] += factors[link];
+        auto &batch = telemetryBlocks[link];
+        memcpy(batch + written[link], row, rowLength);
+        written[link] += rowLength;
+        if (freshPressure && pressureSeen[link] != pressure.sequence) {
+          const size_t room = sizeof(batch) - written[link];
+          const int length = snprintf(batch + written[link], room, ",%.1f", pressure.mmHg);
+          if (length > 0 && (size_t)length < room - 1) written[link] += (size_t)length;
+          pressureSeen[link] = pressure.sequence;
         }
-        if (appMode == APP_MODE_BOTH && newPressure) {    // the pressure arrives Qr times per second, snprintf is fine for the float
-          p += snprintf(p, sizeof(blk) - (size_t)(p - blk), ",%.1f\n", pressure_mmHg);
-          newPressure = false;
-        } else {
-          *p++ = '\n';
-        }
-        blkLen = (size_t)(p - blk);
+        batch[written[link]++] = '\n';
       }
     }
-    if (blkLen > 0) queueLine(blk, blkLen);       // all data lines of this block in one step
+    for (size_t link = 0; link < 2; ++link) {
+      queueTelemetryBlock(link, telemetryBlocks[link], written[link], streams.generation[link], layout);
+    }
 
     // ==================================================================================================================
     // SECTION 5: CLIP AND PLAY BACK
@@ -1647,11 +2543,10 @@ void audioTask(void *) {
       int32_t outL = holdL, outR = holdR;
       int o = 0;                                  // index in buf
       if (lhActive) {
-        // LH: the output is the data stream. Only the frames the data line sends (every La-th, the same phase as section 4,
-        // counted by decimCounter) are kept; each is held until the next one, sample and hold. The held value is
-        // repeated D times per processed frame like any other frame. holdL / holdR carry it over to the next block.
-        const int decim = cfg.audio_decim;
-        int nextKept = decim - decimCounter - 1;  // first kept frame of this block
+        // Hold each kept playback frame until the next one. This phase and
+        // the held samples carry across blocks independently of telemetry.
+        const int decim = cfg.playback_decim;
+        int nextKept = playbackFirst;
         for (int f = 0; f < frames; f++) {
           if (f == nextKept) {
             nextKept += decim;
@@ -1678,7 +2573,6 @@ void audioTask(void *) {
       while (o < 2 * hwFrames) { buf[o++] = (int16_t)outL; buf[o++] = (int16_t)outR; }   // frames left after an incomplete group: hold the last value
       holdL = outL; holdR = outR;
     }
-    if (report || lhActive) decimCounter = (decimCounter + frames) % cfg.audio_decim;   // frames since the last kept frame, for the next block
     if (peakL > audio_peak_l) audio_peak_l = peakL;
     if (peakR > audio_peak_r) audio_peak_r = peakR;
     audio_clip_in = audio_clip_in + clippedFrames;
@@ -1719,13 +2613,22 @@ void audioTask(void *) {
     while (txOffset < bytesRead) {
       size_t chunkWritten = 0;
       esp_err_t w = i2s_channel_write(i2s_tx, ((const uint8_t *)buf) + txOffset, bytesRead - txOffset, &chunkWritten, 100);
-      if (w != ESP_OK || chunkWritten == 0) { audio_write_errors = audio_write_errors + 1; break; }
+      if (w != ESP_OK || chunkWritten == 0) {
+        lastAudioWriteError = w == ESP_OK ? ESP_ERR_INVALID_SIZE : w;
+        ++audio_write_errors;
+        break;
+      }
       txOffset += chunkWritten;
     }
     if (carry != 0) memmove(buf, ((uint8_t *)buf) + bytesRead, carry);   // keep the incomplete frame for the next read
+    audioFramesAccepted = audioFramesAccepted + frames;
     audio_blocks = audio_blocks + 1;
   }
 
+  if (audio_running) {
+    i2s_channel_disable(i2s_rx);
+    i2s_channel_disable(i2s_tx);
+  }
   audio_running = false;
   audio_task_handle = nullptr;
   vTaskDelete(nullptr);
@@ -1761,24 +2664,37 @@ void audioQuiet(bool quiet, uint16_t settleMs) {
 // Starts or stops the audio data flow (the codec stays configured). Stopping: fade out, mute, stop the I2S channels.
 // Starting: the task starts silent, the codec is unmuted while the output is silent, then the output fades in after the
 // settling time.
-void audioSetRunning(bool run) {
-  if (!audioInitialized) return;
+bool audioSetRunning(bool run) {
+  if (!audioInitialized) return !run;
   if (run) {
     audio_fade_target = 0.0f;
     audio_run_req = true;
-    if (!waitAudioRunning(true, 500)) LOGE("Audio task did not start");
-    codecWrite(CODEC_MUTE, 0);
+    if (!waitAudioRunning(true, 500)) {
+      audio_run_req = false;
+      LOGE("Audio task did not start");
+      return false;
+    }
+    if (!codecWrite(CODEC_MUTE, 0)) {
+      audio_run_req = false;
+      return false;
+    }
     audioQuiet(false, AUDIO_SETTLE_MS);
+    return true;
   } else {
     audioQuiet(true, 0);
-    codecWrite(CODEC_MUTE, 1);
+    const bool muted = codecWrite(CODEC_MUTE, 1);
     audio_run_req = false;
-    if (!waitAudioRunning(false, 500)) LOGE("Audio task did not stop");
+    const bool stopped = waitAudioRunning(false, 500);
+    if (!stopped) LOGE("Audio task did not stop");
+    return muted && stopped;
   }
 }
 
 bool ensureAudioReady() {
-  if (audioInitialized) return true;
+  if (audioInitialized) {
+    if (!audio_task_exit) return true;
+    if (!shutdownAudio()) return false;
+  }
 
   oledMessage("Stethoscope", "Config codec...");
   if (!initES8388()) {
@@ -1794,7 +2710,13 @@ bool ensureAudioReady() {
   }
 
   // Stopped and muted until the run state says otherwise, the task owns the I2S channels from here on
-  codecWrite(CODEC_MUTE, 1);
+  if (!codecWrite(CODEC_MUTE, 1)) {
+    i2s_del_channel(i2s_tx);
+    i2s_del_channel(i2s_rx);
+    i2s_tx = i2s_rx = nullptr;
+    audioBoard.end();
+    return false;
+  }
   audio_running   = false;
   audio_run_req   = false;
   audio_task_exit = false;
@@ -1811,32 +2733,39 @@ bool ensureAudioReady() {
   audioInitialized = true;
   codec_adc_sel = codec_dac_power = 0xFF;
   applied_in_src = applied_nc_mode = 0xFF;
-  applyRouting();                                  // codec is muted here
+  if (!applyRouting()) {
+    shutdownAudio();
+    return false;
+  }
   LOGI("Audio subsystem ready");
   return true;
 }
 
-void shutdownAudio() {
-  if (!audioInitialized) return;
+bool shutdownAudio() {
+  if (!audioInitialized) return true;
 
-  audioSetRunning(false);
-  audio_task_exit = true;                          // the task deletes itself
+  if (!audio_task_exit) {
+    audioSetRunning(false);
+    audio_task_exit = true;                        // the task deletes itself
+  }
   for (int i = 0; i < 100 && audio_task_handle != nullptr; i++) delay(5);
-  if (audio_task_handle != nullptr) {              // did not leave in time
+  if (audio_task_handle != nullptr) {
     LOGE("Audio task did not exit");
-    vTaskDelete(audio_task_handle);
-    audio_task_handle = nullptr;
+    return false;                                  // the task can still own the driver
   }
   audio_task_exit = false;
   audio_running = false;
-  if (i2s_del_channel(i2s_tx) != ESP_OK || i2s_del_channel(i2s_rx) != ESP_OK) {
+  const esp_err_t txResult = i2s_del_channel(i2s_tx);
+  const esp_err_t rxResult = i2s_del_channel(i2s_rx);
+  if (txResult != ESP_OK || rxResult != ESP_OK) {
     LOGE("i2s_del_channel failed");
   }
   i2s_tx = i2s_rx = nullptr;
-  audioBoard.end();
+  const bool codecStopped = audioBoard.end();
   audioInitialized = false;
   resetAudioFilterState();
   LOGI("Audio subsystem stopped");
+  return txResult == ESP_OK && rxResult == ESP_OK && codecStopped;
 }
 
 // ===================== PRESSURE SENSOR ROUTINES =====================
@@ -1846,7 +2775,9 @@ void shutdownAudio() {
 // PZERO_STD_MAX_MMHG) and close to the nominal zero (PZERO_BAND_DIV). Otherwise the previous zero is kept (the
 // nominal zero if there was none) and false is returned. Called at the start of the pressure sensor and by Qz.
 // The mean and the standard deviation are computed relative to the first reading to keep float precision.
-bool measurePressureZero() {
+bool measurePressureZero(Print &output) {
+  pressureSampleValid = false;
+  publishPressureTelemetry(0.0f, false, 0);
   mpr.stop();
   mpr.clear();
   mpr.start(PZERO_INTERVAL_US);
@@ -1865,6 +2796,7 @@ bool measurePressureZero() {
       s2 += d * d;
       got++;
     }
+    serviceOledFrame();
     delay(1);
   }
 
@@ -1875,7 +2807,7 @@ bool measurePressureZero() {
   pressureFilterValid = false;
 
   if (got < (PZERO_SAMPLES * 4) / 5) {
-    LOGW("Pressure zero not changed: only %u of %u readings good (status 0x%02X)", (unsigned)got, (unsigned)PZERO_SAMPLES, (unsigned)mpr.status());
+    replyLine(output, LOG_LEVEL_WARN, "Pressure zero not changed: only %u of %u readings good (status 0x%02X)", (unsigned)got, (unsigned)PZERO_SAMPLES, (unsigned)mpr.status());
     return false;
   }
   const float mean = (float)x0 + s1 / (float)got;
@@ -1884,17 +2816,75 @@ bool measurePressureZero() {
   const float stdMmHg      = ((var > 0.0f) ? sqrtf(var) : 0.0f) * mmhgPerCount;
   const float offset       = mean - (float)mpr.minCounts();
   if (stdMmHg > PZERO_STD_MAX_MMHG) {
-    LOGW("Pressure zero not changed: readings scatter %.2f mmHg (limit %.1f), cuff moving or pressurized?", stdMmHg, PZERO_STD_MAX_MMHG);
+    replyLine(output, LOG_LEVEL_WARN, "Pressure zero not changed: readings scatter %.2f mmHg (limit %.1f), cuff moving or pressurized?", stdMmHg, PZERO_STD_MAX_MMHG);
     return false;
   }
   if (fabsf(offset) > (float)(mpr.maxCounts() - mpr.minCounts()) / PZERO_BAND_DIV) {
-    LOGW("Pressure zero not changed: mean %.0f counts is %+.0f from the nominal zero (%+.1f mmHg), cuff open to air?", mean, offset, offset * mmhgPerCount);
+    replyLine(output, LOG_LEVEL_WARN, "Pressure zero not changed: mean %.0f counts is %+.0f from the nominal zero (%+.1f mmHg), cuff open to air?", mean, offset, offset * mmhgPerCount);
     return false;
   }
   mpr.setZero(mean);
   pressureZeroOk = true;
-  LOGI("Pressure zero = %.0f counts (%+.2f mmHg from nominal), scatter %.2f mmHg", mean, offset * mmhgPerCount, stdMmHg);
+  replyLine(output, LOG_LEVEL_INFO, "Pressure zero = %.0f counts (%+.2f mmHg from nominal), scatter %.2f mmHg", mean, offset * mmhgPerCount, stdMmHg);
   return true;
+}
+
+uint32_t i2cClockHz(const Settings &s) {
+  return s.fast_i2c ? I2C_FAST_HZ : I2C_DEFAULT_HZ;
+}
+
+bool startSharedI2c(uint32_t clockHz) {
+  sharedI2cOnline = Wire.begin(MY_I2C_SDA, MY_I2C_SCL, clockHz);
+  if (sharedI2cOnline) Wire.setTimeOut(MY_I2CCLOCKSTRETCH);
+  return sharedI2cOnline;
+}
+
+bool setSharedI2cClock(uint32_t clockHz) {
+  if (!sharedI2cOnline) return false;
+  const uint32_t previousClock = Wire.getClock();
+  if (previousClock == clockHz) return true;
+  if (Wire.setClock(clockHz) && Wire.getClock() == clockHz) return true;
+  if (previousClock != 0 && Wire.getClock() != previousClock) {
+    if (!Wire.setClock(previousClock) || Wire.getClock() != previousClock) {
+      LOGE("Could not restore the previous I2C clock. Send Lir to restart the bus.");
+    }
+  }
+  return false;
+}
+
+bool restartSharedI2c(bool automatic) {
+  const bool previousFailure = i2cRecovery.attempts != 0 && !i2cRecovery.reopened;
+  ++i2cRecovery.attempts;
+  i2cRecovery.automatic = automatic;
+  i2cRecovery.pressure = i2cRecovery.codec = i2cRecovery.gauge = i2cRecovery.oled = "unchecked";
+  const bool released = !sharedI2cOnline || Wire.end();
+  i2cRecovery.linesSampled = released;
+  if (released) {
+    sharedI2cOnline = false;
+    pinMode(MY_I2C_SDA, INPUT_PULLUP);
+    pinMode(MY_I2C_SCL, INPUT_PULLUP);
+    delayMicroseconds(100);
+    i2cRecovery.sdaHigh = digitalRead(MY_I2C_SDA) == HIGH;
+    i2cRecovery.sclHigh = digitalRead(MY_I2C_SCL) == HIGH;
+  }
+  i2cRecovery.reopened = released && startSharedI2c(i2cClockHz(settings));
+  sharedI2cCheckPending = i2cRecovery.reopened;
+  pressureSampleValid = pressureFilterValid = false;
+  publishPressureTelemetry(0.0f, false, 0);
+  updateOLED = true;
+  if (i2cRecovery.reopened) {
+    if (oledReady && oledFrameOffset < OLED_FRAME_BYTES) queueOledFrame();
+  } else {
+    ++i2cRecovery.controllerFailures;
+    if (automatic && !previousFailure) LOGE("MPRLS shared I2C restart failed. Send i for status.");
+    if (sharedI2cOnline) Wire.setTimeOut(MY_I2CCLOCKSTRETCH);
+    if (oledReady) recordOledFailure("I2C restart", -1);
+    if (batteryGaugeInitialized) recordBatteryFailure("I2C restart", MAX17043_VERSION, -1);
+    batteryGaugeInitialized = batteryGaugeSettling = false;
+    batteryGaugeAttemptMs = millis();
+    invalidateBatterySample();
+  }
+  return i2cRecovery.reopened;
 }
 
 bool ensurePressureReady() {
@@ -1908,15 +2898,7 @@ bool ensurePressureReady() {
   static const MprCallbacks recovery = {
     [](void *) { LOGW("MPR: resetting the sensor"); },
     [](void *, bool ok) { if (!ok) LOGW("MPR: sensor did not come back after the reset"); },
-    [](void *) -> bool {
-      Wire.end();
-      delay(10);
-      Wire.begin(MY_I2C_SDA, MY_I2C_SCL);
-      Wire.setClock(MY_I2CSPEED);
-      Wire.setTimeOut(MY_I2CCLOCKSTRETCH);
-      LOGW("MPR: I2C bus restarted");
-      return true;
-    },
+    [](void *) { return restartSharedI2c(true); },
     [](void *) { LOGE("MPR: sensor does not answer, trying again every second"); oledMessage("Pressure error", "No sensor answer"); },
     nullptr
   };
@@ -1932,11 +2914,11 @@ bool ensurePressureReady() {
   mpr.setCal(1.0f / settings.p_cal);               // mmHg = (reading - zero) / p_cal, the driver multiplies
 
   oledMessage("Zeroing...", "Open cuff to air");
-  delay(500);
+  holdOledMessage(500);
   pressureZeroOk = false;
-  if (!measurePressureZero()) {                    // measurements still work, with the nominal zero
+  if (!measurePressureZero(firmwareDiagnostics)) {                    // measurements still work, with the nominal zero
     oledMessage("Zero not verified", "Open cuff, send Qz");
-    delay(1500);
+    holdOledMessage(1500);
   }
   pressureInitialized = true;
 
@@ -1946,35 +2928,183 @@ bool ensurePressureReady() {
 
 // ===================== SLEEPING & WAKING =====================
 
-void waitForButtonRelease() {
-  while (digitalRead(MY_BUTTON) == LOW) {
-    delay(10);
-  }
-  delay(50);
+void requestDeepSleep(const char *reason, bool manual = false, bool lowBattery = false) {
+  if (replyAction != ReplyAction::None) return;
+  if (!manual && sleepRetryDeferred && millis() - sleepRejectedMs < SLEEP_RETRY_MS) return;
+  sleepRestoreBle = ble_on;
+  sleepForLowBattery = lowBattery;
+  scheduleReplyAction(ReplyAction::Sleep, CommandSource::Usb);
+  LOGI("%s, preparing for deep sleep", reason);
+  oledMessage("Sleeping...", reason, "Press to wake", false);
 }
 
-// Deep sleep, the button wakes the board (it restarts like after a reset). The audio is faded out and shut down first
-// (no pop, the codec is powered down), BLE stopped, the display switched off.
-void enterDeepSleep(const char *reason) {
-  LOGln("%s, entering deep sleep, press the button to wake up", reason);
-  oledMessage("Sleeping...", reason, "Press to wake", false);
+void cancelDeepSleep(const char *reason) {
+  LOGW("Sleep canceled: %s", reason);
+  sleepRetryDeferred = true;
+  sleepRejectedMs = millis();
+  if (sleepRestoreBle && !ble_on && !bleShutdownIncomplete) bleStart();
+  updateOLED = true;
+  replyAction = ReplyAction::None;
+}
+
+void stopAcquisitionForShutdown() {
+  mpr.stop();
+  pressureRunning = false;
+  pressureSampleValid = false;
+  publishPressureTelemetry(0.0f, false, 0);
   shutdownAudio();
-  bleStop();
-  Serial.flush();
-  display.clearDisplay();
-  display.display();
-  display.ssd1306_command(SSD1306_DISPLAYOFF);
+}
 
-  waitForButtonRelease();
+void releaseSleepPinPair(int first, int second) {
+  for (int pin : {first, second}) {
+    const auto gpio = static_cast<gpio_num_t>(pin);
+    if (!rtc_gpio_is_valid_gpio(gpio)) continue;
+    const esp_err_t holdResult = rtc_gpio_hold_dis(gpio);
+    const esp_err_t muxResult = rtc_gpio_deinit(gpio);
+    if (holdResult != ESP_OK || muxResult != ESP_OK) LOGE("Could not release sleep GPIO %d", pin);
+  }
+}
 
-  rtc_gpio_init(MY_BUTTON);
-  rtc_gpio_set_direction(MY_BUTTON, RTC_GPIO_MODE_INPUT_ONLY);
-  rtc_gpio_pullup_en(MY_BUTTON);
-  rtc_gpio_pulldown_dis(MY_BUTTON);
+bool isolateSleepPinPair(int first, int second) {
+  const auto firstGpio = static_cast<gpio_num_t>(first);
+  const auto secondGpio = static_cast<gpio_num_t>(second);
+  if (!rtc_gpio_is_valid_gpio(firstGpio) || !rtc_gpio_is_valid_gpio(secondGpio)) return false;
+  if (rtc_gpio_isolate(firstGpio) == ESP_OK && rtc_gpio_isolate(secondGpio) == ESP_OK) return true;
+  releaseSleepPinPair(first, second);
+  LOGW("Could not isolate sleep GPIOs %d and %d", first, second);
+  return false;
+}
 
-  esp_sleep_enable_ext0_wakeup(MY_BUTTON, 0);
-  delay(20);
-  esp_deep_sleep_start();
+bool isolateSharedI2cSleepPins() {
+  const auto sda = static_cast<gpio_num_t>(MY_I2C_SDA);
+  const auto scl = static_cast<gpio_num_t>(MY_I2C_SCL);
+  if (!rtc_gpio_is_valid_gpio(sda) || !rtc_gpio_is_valid_gpio(scl)) return false;
+  if (sharedI2cOnline && !Wire.end()) {
+    LOGW("Could not stop I2C for sleep pin isolation");
+    return false;
+  }
+  sharedI2cOnline = false;
+  return isolateSleepPinPair(MY_I2C_SDA, MY_I2C_SCL);
+}
+
+#if defined(PIN_I2C_POWER) || defined(NEOPIXEL_POWER)
+void holdPowerOffForSleep(gpio_num_t pin) {
+  if (rtc_gpio_init(pin) != ESP_OK || rtc_gpio_set_level(pin, 0) != ESP_OK ||
+      rtc_gpio_set_direction(pin, RTC_GPIO_MODE_OUTPUT_ONLY) != ESP_OK ||
+      rtc_gpio_hold_en(pin) != ESP_OK) {
+    LOGW("Could not hold power enable GPIO %d off for sleep", static_cast<int>(pin));
+  }
+}
+
+void restorePowerEnable(gpio_num_t pin) {
+  // Preload the digital output before releasing the RTC pad hold.
+  gpio_set_level(pin, 1);
+  const esp_err_t holdResult = rtc_gpio_hold_dis(pin);
+  const esp_err_t muxResult = rtc_gpio_deinit(pin);
+  if (holdResult != ESP_OK || muxResult != ESP_OK) {
+    LOGE("Could not release power enable GPIO %d", static_cast<int>(pin));
+  }
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, HIGH);
+}
+#endif
+
+#ifdef PIN_I2C_POWER
+void restoreStemmaPower() {
+  restorePowerEnable(static_cast<gpio_num_t>(PIN_I2C_POWER));
+  delay(20);  // Allow the STEMMA QT rail and its devices to settle before I2C starts.
+}
+#endif
+
+void finishDeepSleep() {
+  if (sleepForLowBattery && externalPowerPresent()) {
+    if (batteryStartupBlocked) ESP.restart();
+    cancelDeepSleep("external power detected");
+    return;
+  }
+  if (!sleepForLowBattery && digitalRead(MY_BUTTON) == LOW) {
+    cancelDeepSleep("wake button held");
+    return;
+  }
+  stopAcquisitionForShutdown();
+  if (sleepForLowBattery) {
+    lowBatteryWakeLock = true;
+    batteryStartupBlocked = true;
+  }
+  const bool gaugeWasReady = batteryGaugeInitialized;
+  if (gaugeWasReady) setGaugeSleep(true);
+  invalidateBatterySample();
+  oledSleepResult = OledSleepResult::Unavailable;
+  oledSleepError = 0;
+  if (oledReady) {
+    if (writeOledPower(false)) {
+      oledSleepResult = OledSleepResult::Acknowledged;
+    } else {
+      oledSleepResult = OledSleepResult::Failed;
+      oledSleepError = lastOledError;
+    }
+  }
+  captureCodecSleepRegisters();
+  // During low-battery shutdown a held button can wake only on release.
+  const int wakeLevel = sleepForLowBattery && digitalRead(MY_BUTTON) == LOW ? HIGH : LOW;
+  const bool armed = rtc_gpio_init(MY_BUTTON) == ESP_OK &&
+                     rtc_gpio_set_direction(MY_BUTTON, RTC_GPIO_MODE_INPUT_ONLY) == ESP_OK &&
+                     rtc_gpio_pullup_en(MY_BUTTON) == ESP_OK &&
+                     rtc_gpio_pulldown_dis(MY_BUTTON) == ESP_OK &&
+                     esp_sleep_enable_ext0_wakeup(MY_BUTTON, wakeLevel) == ESP_OK;
+  firmwareDiagnostics.drain();
+  drainUsb();
+  bool stemmaPowerInterrupted = false;
+  if (armed && rtc_gpio_get_level(MY_BUTTON) != wakeLevel) {
+    const bool busWasOnline = sharedI2cOnline;
+    sleepI2cPinsIsolated = isolateSharedI2cSleepPins();
+    // The board pulls EOC low and keeps the active-low reset deasserted.
+    sleepPressurePinsIsolated = isolateSleepPinPair(MY_MPRLS_EOC, MY_MPRLS_RST);
+#ifdef PIN_I2C_POWER
+    if (sleepI2cPinsIsolated) {
+      holdPowerOffForSleep(static_cast<gpio_num_t>(PIN_I2C_POWER));
+      stemmaPowerInterrupted = true;
+    }
+#endif
+#ifdef NEOPIXEL_POWER
+    holdPowerOffForSleep(static_cast<gpio_num_t>(NEOPIXEL_POWER));
+#endif
+    firmwareDiagnostics.drain();
+    drainUsb();
+    if (rtc_gpio_get_level(MY_BUTTON) != wakeLevel) esp_deep_sleep_try_to_start();
+
+#ifdef NEOPIXEL_POWER
+    restorePowerEnable(static_cast<gpio_num_t>(NEOPIXEL_POWER));
+#endif
+#ifdef PIN_I2C_POWER
+    if (stemmaPowerInterrupted) restoreStemmaPower();
+#endif
+    if (sleepI2cPinsIsolated) releaseSleepPinPair(MY_I2C_SDA, MY_I2C_SCL);
+    if (sleepPressurePinsIsolated) releaseSleepPinPair(MY_MPRLS_EOC, MY_MPRLS_RST);
+    sleepI2cPinsIsolated = false;
+    sleepPressurePinsIsolated = false;
+    if (busWasOnline && !sharedI2cOnline && !startSharedI2c(i2cClockHz(settings))) {
+      LOGE("Could not restart I2C after canceled sleep");
+    }
+    if (stemmaPowerInterrupted) oledReady = false;
+  }
+
+  // Returning means the wake pin was asserted, could not be armed, or sleep was rejected.
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+  rtc_gpio_deinit(MY_BUTTON);
+  pinMode(MY_BUTTON, INPUT_PULLUP);
+  if (gaugeWasReady) initBatteryGauge();
+  if (!sleepForLowBattery) {
+    if (stemmaPowerInterrupted) {
+      oledReady = sharedI2cOnline && initOLED();
+    } else if (oledReady && oledEnabled && writeOledPower(true)) {
+      displayContent = 0;
+    }
+    setAppMode(settings.mode);
+  } else {
+    sleepRestoreBle = false;
+  }
+  cancelDeepSleep(armed ? "wake input active or deep sleep rejected" : "could not arm wake pin");
 }
 
 // Debounced button: a short press switches the screen (status, battery), holding it for BUTTON_LONG_PRESS_US shows
@@ -1990,7 +3120,7 @@ void serviceButton(uint32_t nowUs) {
     } else if (button_ignore_release) {
       button_ignore_release = false;
     } else if (nowUs - button_pressed_us >= BUTTON_LONG_PRESS_US) {
-      enterDeepSleep("Button");
+      requestDeepSleep("Button", true);
     } else {
       screenMode = (screenMode == SCREEN_STATUS) ? SCREEN_BATTERY : SCREEN_STATUS;
       updateOLED = true;
@@ -2015,7 +3145,7 @@ void applyLogLevel(int level) {
   logSetLevel(level);
 }
 
-void printCodecVolumeStatus(const Settings &s) {
+void printCodecVolumeStatus(Print &output, int level, const Settings &s) {
   int inIdx, inDb, inFactor;
   getInputGainInfo(s.in_vol, inIdx, inDb, inFactor);
 
@@ -2023,81 +3153,188 @@ void printCodecVolumeStatus(const Settings &s) {
   float outDb, outFactor;
   getOutputGainInfo(s.out_vol, outReg, outDb, outFactor);
 
-  LOGln("  HW input gain    : idx %d = %+d dB, x%d (Gi, setting %d)", inIdx, inDb, inFactor, s.in_vol);
-  LOGln("  HW output gain   : setting %d = reg %d, %+.1f dB, x%.3f (Go)", s.out_vol, outReg, outDb, outFactor);
+  replyLine(output, level, "  HW input gain    : idx %d = %+d dB, x%d (Gi, setting %d)", inIdx, inDb, inFactor, s.in_vol);
+  replyLine(output, level, "  HW output gain   : setting %d = reg %d, %+.1f dB, x%.3f (Go)", s.out_vol, outReg, outDb, outFactor);
 }
 
-void printSettings(const Settings &s) {
-  LOGln("  Mode at boot     : %s (m)", modeName(s.mode));
-  LOGln("  Autostart        : %s (A)", s.autostart ? "ON" : "OFF");
-  LOGln("  Input source     : %s (a)", s.in_src == IN_SRC_LINE1 ? "Line 1" : s.in_src == IN_SRC_LINE2 ? "Line 2" :
+void printSettings(Print &output, int level, const Settings &s) {
+  replyLine(output, level, "  Mode at boot     : %s (m)", modeName(s.mode));
+  replyLine(output, level, "  Autostart        : %s (A)", s.autostart ? "ON" : "OFF");
+  replyLine(output, level, "  Input source     : %s (a)", s.in_src == IN_SRC_LINE1 ? "Line 1" : s.in_src == IN_SRC_LINE2 ? "Line 2" :
                                        s.in_src == IN_SRC_TONES ? "simulated tones" : "simulated tones + noise");
-  LOGln("  Output line      : Line %u (o)", s.out_line);
-  LOGln("  Simulation       : left %.1f Hz amp %u, right %.1f Hz amp %u, noise amp %u (Tl, Tr, Tn)", s.tone_l_hz, s.tone_l_amp, s.tone_r_hz, s.tone_r_amp, s.noise_amp);
+  replyLine(output, level, "  Output line      : Line %u (o)", s.out_line);
+  replyLine(output, level, "  Simulation       : left %.1f Hz amp %u, right %.1f Hz amp %u, noise amp %u (Tl, Tr, Tn)", s.tone_l_hz, s.tone_l_amp, s.tone_r_hz, s.tone_r_amp, s.noise_amp);
   if (s.tone_l_hz > SIM_TONE_ALIAS_HZ(s.fs_khz * 1000.0f) || s.tone_r_hz > SIM_TONE_ALIAS_HZ(s.fs_khz * 1000.0f))
-    LOGln("  Warning          : a tone is above 0.45 x the sample rate (%.0f Hz), it will alias (Aa) or be removed (AA)", SIM_TONE_ALIAS_HZ(s.fs_khz * 1000.0f));
-  LOGln("  Data links       : USB %s, BLE %s (z)", (s.data_out & DATA_OUT_USB) ? "on" : "off", (s.data_out & DATA_OUT_BLE) ? "on" : "off");
-  printCodecVolumeStatus(s);
-  if (s.q_bits == 16) LOGln("  Quantizer        : OFF, 16 bit (Bq)");
-  else                LOGln("  Quantizer        : %u bit, step %u counts, %u levels (Bq)", s.q_bits, 1U << (16 - s.q_bits), 1U << s.q_bits);
-  LOGln("  Software gain    : %.2f (Gs)", s.sw_gain);
-  LOGln("  High-pass filter : %s @ %.1f Hz (FH/Fh)", s.hp_en ? "ON " : "OFF", s.hp_fc);
-  LOGln("  Low-pass filter  : %s @ %.1f Hz (FL/Fl)", s.lp_en ? "ON " : "OFF", s.lp_fc);
-  LOGln("  Subtraction R-L  : %s, left gain %.2f, bias %.0f (N, Ng, Nb)",
+    replyLine(output, level, "  Warning          : a tone is above 0.45 x the sample rate (%.0f Hz), it will alias (Aa) or be removed (AA)", SIM_TONE_ALIAS_HZ(s.fs_khz * 1000.0f));
+  replyLine(output, level, "  Data links       : USB %s, BLE %s (z)", (s.data_out & DATA_OUT_USB) ? "on" : "off", (s.data_out & DATA_OUT_BLE) ? "on" : "off");
+  printCodecVolumeStatus(output, level, s);
+  if (s.q_bits == 16) replyLine(output, level, "  Quantizer        : OFF, 16 bit (Bq)");
+  else                replyLine(output, level, "  Quantizer        : %u bit, step %u counts, %u levels (Bq)", s.q_bits, 1U << (16 - s.q_bits), 1U << s.q_bits);
+  replyLine(output, level, "  Software gain    : %.2f (Gs)", s.sw_gain);
+  replyLine(output, level, "  High-pass filter : %s @ %.1f Hz (FH/Fh)", s.hp_en ? "ON " : "OFF", s.hp_fc);
+  replyLine(output, level, "  Low-pass filter  : %s @ %.1f Hz (FL/Fl)", s.lp_en ? "ON " : "OFF", s.lp_fc);
+  replyLine(output, level, "  Subtraction R-L  : %s, left gain %.2f, bias %.0f (N, Ng, Nb)",
         s.nc_mode == 0 ? "OFF" : s.nc_mode == 1 ? "ON, result in both ears" : "ON, left original and right result", s.nc_gain, s.nc_bias);
-  LOGln("  Pressure rate    : %u readings per second (Qr), output every %u-th reading = %.2f values per second (Lp)", s.p_rate, s.p_decim, (float)s.p_rate / s.p_decim);
-  LOGln("  Pressure         : low-pass %s @ %.1f Hz (QF, Qf), range 0.1 to %.1f Hz, calibration factor %.4f (Qc)",
+  replyLine(output, level, "  Pressure rate    : %u readings per second (Qr), output every %u-th reading = %.2f values per second (Lp)", s.p_rate, s.p_decim, (float)s.p_rate / s.p_decim);
+  replyLine(output, level, "  Pressure         : low-pass %s @ %.1f Hz (QF, Qf), range 0.1 to %.1f Hz, calibration factor %.4f (Qc)",
         s.p_lp_en ? "ON " : "OFF", s.p_lp_fc, P_LP_FC_MAX(s.p_rate), s.p_cal);
   if (s.p_rate < P_RATE_REC_MIN || s.p_rate > P_RATE_REC_MAX)
-    LOGln("  Warning          : pressure rate is outside the recommended %d to %d per second (Qr)", P_RATE_REC_MIN, P_RATE_REC_MAX);
+    replyLine(output, level, "  Warning          : pressure rate is outside the recommended %d to %d per second (Qr)", P_RATE_REC_MIN, P_RATE_REC_MAX);
   if (s.p_lp_en && s.p_lp_fc > P_LP_FC_MAX(s.p_rate))
-    LOGln("  Warning          : pressure low-pass %.1f Hz is above 0.4 x the reading rate (%.1f Hz), it does not filter (Qf or Qr)", s.p_lp_fc, P_LP_FC_MAX(s.p_rate));
-  LOGln("  Sample rate      : %u kHz (R), codec runs at %u kHz, keeps every %u-th frame", s.fs_khz, HW_KHZ(s.fs_khz), HW_KHZ(s.fs_khz) / s.fs_khz);
-  LOGln("  Alias filter     : %s (AA/Aa), 4th order low-pass at 0.4 x %u kHz", s.aa_en ? "ON " : "OFF", s.fs_khz);
+    replyLine(output, level, "  Warning          : pressure low-pass %.1f Hz is above 0.4 x the reading rate (%.1f Hz), it does not filter (Qf or Qr)", s.p_lp_fc, P_LP_FC_MAX(s.p_rate));
+  replyLine(output, level, "  Sample rate      : %u kHz (R), codec runs at %u kHz, keeps every %u-th frame", s.fs_khz, HW_KHZ(s.fs_khz), HW_KHZ(s.fs_khz) / s.fs_khz);
+  replyLine(output, level, "  Alias filter     : %s (AA/Aa), 4th order low-pass at 0.4 x %u kHz", s.aa_en ? "ON " : "OFF", s.fs_khz);
   if (!s.aa_en && s.in_src < IN_SRC_TONES && s.fs_khz >= 8)
-    LOGln("  Warning          : the alias filter of the codec can not be turned off at 8 kHz and higher for the audio input, use decimation with a higher sampling rate (La, LH) or R1, R2, R4");
-  LOGln("  Audio decimation : %u -> %.0f Hz data output (La); audio output %s (LH/Lh)", s.audio_decim, s.fs_khz * 1000.0f / s.audio_decim,
-        s.aud_dec ? (s.audio_decim > 1 ? "follows, the audio is also decimated" : "follows (La1: no effect)") : "stays at full rate");
-  if (s.audio_decim > 1 && (!s.lp_en || s.lp_fc > 0.5f * s.fs_khz * 1000.0f / s.audio_decim))
-    LOGln("  Warning          : the data output keeps every %u-th frame, the low-pass is off or above half the output rate (0.4 is better), it will alias", s.audio_decim);
-  LOGln("  Log level        : %u (l)", s.log_level);
-  LOGln("  BLE              : %s at boot (Lb), name %s (Ln), mode %s (Lm), power %s (Lt)", s.ble_en ? "ON" : "OFF", s.ble_name, bleModeName(s.ble_mode),
-        s.ble_pwr == BLE_PWR_AUTO ? "default of the mode" : (String(s.ble_pwr) + " dBm").c_str());
+    replyLine(output, level, "  Warning          : the codec alias filter stays active at 8 kHz and higher. Use LH playback decimation or R1, R2, R4 to demonstrate aliasing.");
+  replyLine(output, level, "  Telemetry        : Lsa%u USB, Lba%u BLE, payload estimates Lsu%lu Lbu%lu bytes/s",
+        s.usb_decim, s.ble_decim, (unsigned long)s.usb_payload_bps, (unsigned long)s.ble_payload_bps);
+  if (s.aud_dec) replyLine(output, level, "  Audio playback   : LH%u, sample and hold at %.0f Hz", s.playback_decim, s.fs_khz * 1000.0f / s.playback_decim);
+  else replyLine(output, level, "  Audio playback   : Lh, full rate (stored hold factor %u)", s.playback_decim);
+  const uint16_t largestFactor = max(s.usb_decim, s.ble_decim);
+  if (largestFactor > 1 && (!s.lp_en || s.lp_fc > 0.5f * s.fs_khz * 1000.0f / largestFactor))
+    replyLine(output, level, "  Warning          : the link with factor %u may alias at the current low-pass setting", largestFactor);
+  replyLine(output, level, "  Log level        : %u (l)", s.log_level);
+  replyLine(output, level, "  OLED contrast    : Oc%u", s.oled_contrast);
+  replyLine(output, level, "  I2C clock        : %lu kHz (%s)", (unsigned long)(i2cClockHz(s) / 1000), s.fast_i2c ? "LI" : "Li");
+  char powerCommand[24] = "Lbpd (mode default)";
+  if (s.ble_pwr != BLE_PWR_AUTO) snprintf(powerCommand, sizeof(powerCommand), "Lbp%d dBm", s.ble_pwr);
+  replyLine(output, level, "  BLE              : %s at boot, name Lbn%s, mode Lbm%u (%s), power %s", s.ble_en ? "ON" : "OFF", s.ble_name, s.ble_mode, bleModeName(s.ble_mode), powerCommand);
 #if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
-  LOGln("  Serial baud rate : %lu (Ls, no effect: native USB has no baud rate)", (unsigned long)s.serial_baud);
+  replyLine(output, level, "  Serial baud rate : %lu (Ls, no effect: native USB has no baud rate)", (unsigned long)s.serial_baud);
 #else
-  LOGln("  Serial baud rate : %lu (Ls, used after reboot)", (unsigned long)s.serial_baud);
+  replyLine(output, level, "  Serial baud rate : %lu (Ls, used after reboot)", (unsigned long)s.serial_baud);
 #endif
+  replyLine(output, level, "Configuration commands:");
+  replyLine(output, level, "m%u", s.mode);
+  replyLine(output, level, "A%u", s.autostart ? 1u : 0u);
+  replyLine(output, level, "R%u", s.fs_khz);
+  replyLine(output, level, "%s", s.aa_en ? "AA" : "Aa");
+  replyLine(output, level, "a%u", s.in_src);
+  replyLine(output, level, "o%u", s.out_line);
+  replyLine(output, level, "Gi%d", inputGainIndex(s.in_vol));
+  replyLine(output, level, "Go%d", s.out_vol);
+  replyLine(output, level, "Gs%.9g", s.sw_gain);
+  replyLine(output, level, "Bq%u", s.q_bits);
+  replyLine(output, level, "Fh");
+  replyLine(output, level, "Fl");
+  replyLine(output, level, "%s%.9g", s.hp_en ? "FH" : "Fh", s.hp_fc);
+  replyLine(output, level, "%s%.9g", s.lp_en ? "FL" : "Fl", s.lp_fc);
+  replyLine(output, level, "N%u", s.nc_mode);
+  replyLine(output, level, "Ng%.9g", s.nc_gain);
+  replyLine(output, level, "Nb%.9g", s.nc_bias);
+  replyLine(output, level, "Tl%.9g,%u", s.tone_l_hz, s.tone_l_amp);
+  replyLine(output, level, "Tr%.9g,%u", s.tone_r_hz, s.tone_r_amp);
+  replyLine(output, level, "Tn%u", s.noise_amp);
+  replyLine(output, level, "Qr%u", s.p_rate);
+  replyLine(output, level, "Qf");
+  replyLine(output, level, "%s%.9g", s.p_lp_en ? "QF" : "Qf", s.p_lp_fc);
+  replyLine(output, level, "Qc%.9g", s.p_cal);
+  replyLine(output, level, "Lp%u", s.p_decim);
+  replyLine(output, level, "LH%u", s.playback_decim);
+  if (!s.aud_dec) replyLine(output, level, "Lh");
+  replyLine(output, level, "Lsa%u", s.usb_decim);
+  replyLine(output, level, "Lba%u", s.ble_decim);
+  replyLine(output, level, "Lsu%lu", (unsigned long)s.usb_payload_bps);
+  replyLine(output, level, "Lbu%lu", (unsigned long)s.ble_payload_bps);
+  replyLine(output, level, "Oc%u", s.oled_contrast);
+  replyLine(output, level, "%s", s.fast_i2c ? "LI" : "Li");
+  replyLine(output, level, "Ls%lu", (unsigned long)s.serial_baud);
+  replyLine(output, level, "Lbn%s", s.ble_name);
+  replyLine(output, level, "Lbm%u", s.ble_mode);
+  if (s.ble_pwr == BLE_PWR_AUTO) replyLine(output, level, "Lbpd");
+  else replyLine(output, level, "Lbp%d", s.ble_pwr);
+  replyLine(output, level, "%s", s.ble_en ? "LB" : "Lb");
+  replyLine(output, level, "l%u", s.log_level);
 }
 
-void printAllSettings() {
-  LOGln("================================================================================");
-  LOGln("Current Settings:");
-  LOGln("================================================================================");
-  LOGln("Active mode: %s | Measurement: %s | Audio: %s | Pressure: %s | Data output: %s", modeName(appMode),
+void printAllSettings(Print &output) {
+  replyLine(output, REPLY_QUERY, "Current settings:");
+  replyLine(output, REPLY_QUERY, "Active mode: %s | Measurement: %s | Audio: %s | Pressure: %s | Data output: %s", modeName(appMode),
         measurement_running ? "RUNNING" : "STOPPED", audioInitialized ? "ready" : "off", pressureInitialized ? "ready" : "off", data_reporting ? "ON" : "OFF");
-  if (batteryGaugeInitialized && batteryPercent >= 0.0f) LOGln("Battery: %.0f %%", batteryPercent);
-  LOGln("--------------------------------------------------------------------------------");
-  printSettings(settings);
-  LOGln("================================================================================");
+  if (batteryDisplayFresh()) replyLine(output, REPLY_QUERY, "Battery: %.0f %%", batteryPercent);
+  printSettings(output, REPLY_QUERY, settings);
 }
 
-void printSystemInfo() {
-  LOGln("================================================================================");
-  LOGln("System Info:");
-  LOGln("================================================================================");
-  LOGln("Stethoscope & BP Brick v%s, %s, uptime %lu s, free heap %lu bytes",
+void printSystemInfo(Print &output) {
+  const int64_t nowUs = esp_timer_get_time();
+  static int64_t previousStatusUs = 0;
+  static uint32_t previousFrames = 0, previousPressure = 0, previousPasses = 0;
+  const uint32_t frames = audioFramesAccepted;
+  const uint32_t pressures = pressureAccepted;
+  const uint32_t passes = foregroundPasses;
+  const float statusSeconds = (nowUs - previousStatusUs) * 1.0e-6f;
+  replyLine(output, REPLY_QUERY, "Stethoscope & BP Brick v%s, %s, uptime %lu s, free heap %lu bytes",
         STR(APP_VERSION), ESP.getChipModel(), millis() / 1000UL, (unsigned long)ESP.getFreeHeap());
+  constexpr uint32_t heapCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  replyLine(output, REPLY_QUERY, "Internal 8-bit heap: free %u, boot minimum %u, largest block %u bytes",
+        (unsigned)heap_caps_get_free_size(heapCaps), (unsigned)heap_caps_get_minimum_free_size(heapCaps),
+        (unsigned)heap_caps_get_largest_free_block(heapCaps));
+  if (previousStatusUs && statusSeconds > 0.0f) {
+    replyLine(output, REPLY_QUERY, "Since previous i (%.2f s): %.1f loop passes/s, %.1f processed audio frames/s, %.1f accepted pressure samples/s",
+        statusSeconds, (passes - previousPasses) / statusSeconds, (frames - previousFrames) / statusSeconds,
+        (pressures - previousPressure) / statusSeconds);
+  }
+#if !CONFIG_FREERTOS_SMP && configGENERATE_RUN_TIME_STATS && INCLUDE_xTaskGetIdleTaskHandle && CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER
+  static configRUN_TIME_COUNTER_TYPE previousIdle[configNUMBER_OF_CORES]{};
+  for (BaseType_t core = 0; core < configNUMBER_OF_CORES; ++core) {
+    const auto idle = ulTaskGetIdleRunTimeCounterForCore(core);
+    if (previousStatusUs && statusSeconds > 0.0f) {
+      const float idleFraction = (idle - previousIdle[core]) * 1.0e-6f / statusSeconds;
+      replyLine(output, REPLY_QUERY, "CPU core %d: %.1f%% busy since previous i", (int)core,
+                100.0f * (1.0f - std::min(1.0f, idleFraction)));
+    }
+    previousIdle[core] = idle;
+  }
+#endif
+  previousStatusUs = nowUs;
+  previousFrames = frames;
+  previousPressure = pressures;
+  previousPasses = passes;
+  replyLine(output, REPLY_QUERY, "Boot: %s profile | reset code: %d | wake: %s",
+            bootLoadedProfile ? "saved" : "factory",
+            static_cast<int>(esp_reset_reason()),
+            esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0 ? "button" : "power-on/reset/other");
+  replyLine(output, REPLY_QUERY, "  Audio %s | pressure %s | gauge %s | OLED %s | BLE %s",
+            bootAudioReady ? "ready" : "inactive/unavailable", bootPressureReady ? "ready" : "inactive/unavailable",
+            bootGaugeReady ? "ready" : "unavailable", bootOledDetected ? "detected" : "unavailable",
+            bootBleReady ? "started" : "off/unavailable");
+  replyLine(output, REPLY_QUERY, "Current: m%u %s | acquisition %s | A%u", settings.mode, modeName(appMode),
+            measurement_running ? "running" : "stopped", settings.autostart ? 1u : 0u);
+  if (lastSettingsFailure) replyLine(output, REPLY_QUERY, "Last rejected settings operation: %s. %s", lastSettingsFailure,
+                                    lastSettingsRollbackIncomplete ? "Audio recovery incomplete" : "Previous configuration kept");
+  const struct { const char *name; const ProfileDeviceResult &result; } profileDevices[] = {
+    {"I2C", profileClock}, {"MPRLS", profilePressure}, {"ES8388/I2S", profileAudio},
+    {"OLED", profileOled}, {"BLE", profileRadio},
+  };
+  for (const auto &device : profileDevices) {
+    if (device.result.failure) replyLine(output, REPLY_QUERY, "Profile %s: %s (%s failed)",
+        device.name, device.result.recovered ? "using factory defaults" : "unavailable",
+        device.result.failure);
+  }
   const float fsNow = settings.fs_khz * 1000.0f;
 
-  LOGln("Audio");
-  LOGln(" Audio clock       : sample rate setting %u kHz, I2S clock running at %u kHz (codec rate, at least 8 kHz)", settings.fs_khz, i2s_fs_khz);
-  LOGln(" Audio task        : %s, %lu blocks, read/write errors %lu/%lu",
+  replyLine(output, REPLY_QUERY, "Audio");
+  replyLine(output, REPLY_QUERY, " Audio clock       : sample rate setting %u kHz, I2S clock running at %u kHz (codec rate, at least 8 kHz)", settings.fs_khz, i2s_fs_khz);
+  replyLine(output, REPLY_QUERY, " Audio task        : %s, %lu blocks, read/write errors %lu/%lu",
         audio_running ? "running" : "idle", (unsigned long)audio_blocks, (unsigned long)audio_read_errors, (unsigned long)audio_write_errors);
-  LOGln("                     block time: processing max %lu us, max gap between blocks %lu us (DMA holds %d us)",
+  if (codecSleepRegisters.captured) {
+    char values[CODEC_POWER_REG_COUNT][7];
+    for (size_t i = 0; i < CODEC_POWER_REG_COUNT; ++i) {
+      if (codecSleepRegisters.readMask & (1U << i)) {
+        snprintf(values[i], sizeof(values[i]), "0x%02X", static_cast<unsigned>(codecSleepRegisters.values[i]));
+      } else {
+        strcpy(values[i], "unread");
+      }
+    }
+    replyLine(output, REPLY_QUERY, " ES8388 pre-sleep  : 0x01=%s 0x02=%s 0x03=%s 0x04=%s 0x05=%s 0x06=%s",
+        values[0], values[1], values[2], values[3], values[4], values[5]);
+  }
+  replyLine(output, REPLY_QUERY, " I2S last read/write errors: %s / %s; DMA overflow count unavailable",
+        esp_err_to_name(lastAudioReadError), esp_err_to_name(lastAudioWriteError));
+  replyLine(output, REPLY_QUERY, "                     block time: processing max %lu us, max gap between blocks %lu us (DMA holds %d us)",
         (unsigned long)audio_proc_us_max, (unsigned long)audio_gap_us_max,
         (int)AUDIO_DMA_DEPTH_US(HW_KHZ(settings.fs_khz) * 1000.0f));
-  LOGln(" Input level       : left peak %ld (%.0f %% of full scale), right peak %ld (%.0f %%), %lu frames at full scale since the last i",
+  replyLine(output, REPLY_QUERY, " Input level       : left peak %ld (%.0f %% of full scale), right peak %ld (%.0f %%), %lu frames at full scale since the last i",
         (long)audio_peak_l, 100.0f * audio_peak_l / 32768.0f, (long)audio_peak_r, 100.0f * audio_peak_r / 32768.0f, (unsigned long)audio_clip_in);
   // Input noise and effective bits since the last i: sigma = sqrt(sum x^2 / n - mean^2), ENOB = log2(65536 / (sigma * sqrt(12))).
   // With a quiet input (nothing near the microphone, or Line 2 with the jack open) this is the noise floor of the whole input
@@ -2107,9 +3344,9 @@ void printSystemInfo() {
   nN = noise_n; nSum[0] = noise_sum[0]; nSum[1] = noise_sum[1]; nSq[0] = noise_sumsq[0]; nSq[1] = noise_sumsq[1];
   noise_n = 0; noise_sum[0] = noise_sum[1] = 0; noise_sumsq[0] = noise_sumsq[1] = 0;
   portEXIT_CRITICAL(&noise_mux);
-  if (settings.in_src >= IN_SRC_TONES)       LOGln(" Input noise       : n/a (simulated input)");
-  else if (nN < 1000)                        LOGln(" Input noise       : n/a (%lu samples since the last i, at least 1000 needed; is the audio running?)", (unsigned long)nN);
-  else if (audio_clip_in > 0)                LOGln(" Input noise       : n/a (the input was clipped in this interval)");
+  if (settings.in_src >= IN_SRC_TONES)       replyLine(output, REPLY_QUERY, " Input noise       : n/a (simulated input)");
+  else if (nN < 1000)                        replyLine(output, REPLY_QUERY, " Input noise       : n/a (%lu samples since the last i, at least 1000 needed; is the audio running?)", (unsigned long)nN);
+  else if (audio_clip_in > 0)                replyLine(output, REPLY_QUERY, " Input noise       : n/a (the input was clipped in this interval)");
   else {
     for (int ch = 0; ch < 2; ch++) {
       const double mean = (double)nSum[ch] / nN;
@@ -2118,167 +3355,220 @@ void printSystemInfo() {
       char enob[16];
       if (sigma < 0.01) snprintf(enob, sizeof(enob), "> 16");
       else              snprintf(enob, sizeof(enob), "%.1f", log2(65536.0 / (sigma * 3.4641016)));
-      LOGln(" Input noise %c     : %lu samples, mean (DC offset) %.1f counts, noise %.2f counts rms = %.1f dBFS, effective bits %s",
+      replyLine(output, REPLY_QUERY, " Input noise %c     : %lu samples, mean (DC offset) %.1f counts, noise %.2f counts rms = %.1f dBFS, effective bits %s",
             ch == 0 ? 'L' : 'R', (unsigned long)nN, mean, sigma, sigma > 0.0 ? 20.0 * log10(sigma / 32768.0) : -999.0, enob);
     }
   }
-  if (settings.q_bits == 16) LOGln(" Quantizer         : off (Bq16)");
-  else                       LOGln(" Quantizer         : %u bit, step %u counts (Bq)", settings.q_bits, 1U << (16 - settings.q_bits));
-  LOGln(" Output clipping   : %lu samples limited to 16 bit since the last i", (unsigned long)audio_clip_out);
+  if (settings.q_bits == 16) replyLine(output, REPLY_QUERY, " Quantizer         : off (Bq16)");
+  else                       replyLine(output, REPLY_QUERY, " Quantizer         : %u bit, step %u counts (Bq)", settings.q_bits, 1U << (16 - settings.q_bits));
+  replyLine(output, REPLY_QUERY, " Output clipping   : %lu samples limited to 16 bit since the last i", (unsigned long)audio_clip_out);
 
   if (pressureInitialized) {
     // The driver counts everything since boot (good and bad readings, recoveries, EOC problems, conversion time)
     const MprStats st = mpr.stats();
-    LOGln("Pressure          : %.1f mmHg, zero %.0f counts (%s), last reading %lu counts, low-pass %s @ %.1f Hz", pressure_mmHg, mpr.zero(),
+    replyLine(output, REPLY_QUERY, "Pressure          : %.1f mmHg, zero %.0f counts (%s), last reading %lu counts, low-pass %s @ %.1f Hz", pressure_mmHg, mpr.zero(),
           pressureZeroOk ? "measured" : "NOT VERIFIED, nominal zero, send Qz", (unsigned long)pressureCounts, settings.p_lp_en ? "ON" : "OFF", settings.p_lp_fc);
-    LOGln("  Reading rate    : %u per second (Qr), output every %u-th = %.2f values per second (Lp)%s", settings.p_rate, settings.p_decim,
+    replyLine(output, REPLY_QUERY, "  Reading rate    : %u per second (Qr), output every %u-th = %.2f values per second (Lp)%s", settings.p_rate, settings.p_decim,
           (float)settings.p_rate / settings.p_decim, pressureRunning ? "" : ", not converting now");
-    LOGln("  MPR sensor      : %s, %lu good and %lu bad readings, %lu sensor resets, %lu I2C restarts, %lu dropped from the driver buffer",
+    replyLine(output, REPLY_QUERY, "  MPR sensor      : %s, %lu good and %lu bad readings, %lu sensor resets, %lu I2C restarts, %lu dropped from the driver buffer",
           mpr.mode() == MprMode::EOC_INTERRUPT ? "EOC interrupt" : mpr.mode() == MprMode::STATUS_POLL ? "status polling" : "stopped",
           (unsigned long)st.good, (unsigned long)st.bad, (unsigned long)st.resets, (unsigned long)st.bus_restarts, (unsigned long)mpr.overruns());
-    if (st.good) LOGln("                    conversion %lu..%lu us (mean %.0f us), EOC time-outs %lu, EOC low while ready %lu, early EOC %lu",
+    if (pressureSampleValid) replyLine(output, REPLY_QUERY, "  Pressure sample age: %lu ms", (unsigned long)((micros() - pressureSampleUs) / 1000U));
+    if (lastMprError) replyLine(output, REPLY_QUERY, "  Last MPR error flags: 0x%04X, I2C result: %s",
+                               (unsigned)lastMprError, MPR::i2cResultString(lastMprI2cStatus));
+    if (st.good) replyLine(output, REPLY_QUERY, "                    conversion %lu..%lu us (mean %.0f us), EOC time-outs %lu, EOC low while ready %lu, early EOC %lu",
           (unsigned long)st.conv_min_us, (unsigned long)st.conv_max_us, st.conv_mean_us, (unsigned long)st.eoc_timeouts, (unsigned long)st.eoc_low_seen, (unsigned long)st.eoc_early);
     for (uint8_t b = 0; b < MPR::ERROR_BITS; b++) {
-      if (st.err_hist[b]) LOGln("                    %lu x %s (%s)", (unsigned long)st.err_hist[b], MPR::errorName(b), MPR::errorHint(b));
+      if (st.err_hist[b]) replyLine(output, REPLY_QUERY, "                    %lu x %s (%s)", (unsigned long)st.err_hist[b], MPR::errorName(b), MPR::errorHint(b));
     }
   }
 
-  if (batteryGaugeInitialized) LOGln("Battery           : %.0f %%, %.2f V, %+.1f %%/hr", batteryPercent, batteryVoltage, batteryChargeRate);
-  LOGln(" Sensors          : MPRLS %s, ES8388/I2S %s, battery gauge %s, OLED yes",
+  if (batteryDisplayFresh()) replyLine(output, REPLY_QUERY, "Battery           : %.0f %%, %.2f V, %+.1f %%/hr, sample age %lu ms",
+        batteryPercent, batteryVoltage, batteryChargeRate, (unsigned long)(millis() - batterySampleMs));
+  else replyLine(output, REPLY_QUERY, "Battery           : %s", batterySampleValid ? "sample stale" : "sample unavailable");
+  replyLine(output, REPLY_QUERY, " MAX17048         : %s, %lu driver failures since boot",
+            !batteryGaugeInitialized ? "retrying" : batteryGaugeSettling ? "waiting for a fresh conversion" : "sampling",
+            (unsigned long)batteryGaugeFailures);
+  if (batteryLastFailure) replyLine(output, REPLY_QUERY, "  Last gauge failure: %s register 0x%02X (%d)",
+                                    batteryLastFailure, (unsigned)batteryLastFailedRegister, batteryLastError);
+  replyLine(output, REPLY_QUERY, " Battery policy   : %.2f V shutdown after %lu s, %.2f V restart, %lu invalid samples, VBUS %s",
+        BATTERY_SHUTDOWN_VOLT, (unsigned long)(BATTERY_SHUTDOWN_HOLD_MS / 1000), BATTERY_RESTART_VOLT,
+        (unsigned long)batterySampleErrors, VBUS_SENSE_PIN < 0 ? "unmonitored" : externalPowerPresent() ? "present" : "absent");
+  replyLine(output, REPLY_QUERY, " Sensors          : MPRLS %s, ES8388/I2S %s, battery gauge %s, OLED %s",
         pressureInitialized ? "ready" : "not started", audioInitialized ? "ready" : "not started",
-        batteryGaugeInitialized ? "yes" : "no");
+        batteryGaugeInitialized ? "yes" : "no", !oledReady ? "unavailable" : oledEnabled ? "on" : "off");
 
-        LOGln("Data output       : %s, %.0f lines/s per link (La %u)", data_reporting ? "ON" : "OFF", fsNow / settings.audio_decim, settings.audio_decim);
+        replyLine(output, REPLY_QUERY, "Data output       : %s, nominal audio rows/s USB %.0f (Lsa%u), BLE %.0f (Lba%u)",
+              data_reporting ? "ON" : "OFF", fsNow / settings.usb_decim, settings.usb_decim,
+              fsNow / settings.ble_decim, settings.ble_decim);
   // Link rates and dropped lines since the previous i command (the totals since boot are in brackets)
   static uint32_t prevMs = 0, prevUsbBytes = 0, prevBleBytes = 0, prevUsbDrop = 0, prevBleDrop = 0;
   const uint32_t nowMs = millis();
   const float seconds = (prevMs != 0) ? (nowMs - prevMs) / 1000.0f : 0.0f;   // no rate at the first i
   const float usbKBs  = (seconds > 0.0f) ? (usb_bytes_sent - prevUsbBytes) / seconds / 1000.0f : 0.0f;
   const float bleKBs  = (seconds > 0.0f) ? (ble_bytes_sent - prevBleBytes) / seconds / 1000.0f : 0.0f;
-  LOGln("  USB             : %s, %u of %u bytes buffered, sending %.1f kB/s, %lu lines dropped since the last i (%lu in total)", (settings.data_out & DATA_OUT_USB) ? "on" : "off",
+  replyLine(output, REPLY_QUERY, "  USB             : %s, %u of %u bytes buffered, sending %.1f kB/s, %lu lines dropped since the last i (%lu in total)", (settings.data_out & DATA_OUT_USB) ? "on" : "off",
         (unsigned)usb_out_buff.available(), (unsigned)usb_out_buff.capacity(), usbKBs, (unsigned long)(usb_lines_dropped - prevUsbDrop), (unsigned long)usb_lines_dropped);
-  if (ble_on) LOGln("  BLE radio       : mode %s, transmit power advertising %d dBm, connection %d dBm", bleModeName(settings.ble_mode),
+  if (ble_on) replyLine(output, REPLY_QUERY, "  BLE radio       : mode %s, transmit power advertising %d dBm, connection %d dBm", bleModeName(static_cast<uint8_t>(ble.getMode())),
                     (int)NimBLEDevice::getPower(PWR_ADV), (int)NimBLEDevice::getPower(PWR_CONN));
-  LOGln("  BLE             : radio %s, data link %s, %s, %u of %u bytes buffered, sending %.1f kB/s, %lu lines dropped since the last i (%lu in total), %lu stall restarts, name %s",
-        !ble_on ? "STOPPED" : ble.isConnected() ? "connected" : "ON (advertising)", (settings.data_out & DATA_OUT_BLE) ? "on" : "off",
-        ble_subscribed ? "subscribed" : "not subscribed",
-        (unsigned)ble_out_buff.available(), (unsigned)ble_out_buff.capacity(), bleKBs, (unsigned long)(ble_lines_dropped - prevBleDrop), (unsigned long)ble_lines_dropped, (unsigned long)ble_stall_restarts, settings.ble_name);
+  replyLine(output, REPLY_QUERY, "  BLE             : radio %s, data link %s, %s, %u of %u bytes buffered, %.1f kB/s accepted by BLESerial, %lu lines dropped since the last i (%lu in total), %lu stall disconnects, name %s",
+        bleShutdownIncomplete ? "shutdown incomplete" : !ble_on ? "STOPPED" : ble.isConnected() ? "connected" : "ON (advertising)", (settings.data_out & DATA_OUT_BLE) ? "on" : "off",
+        blePeerClosing ? "closing peer" : ble_subscribed ? "subscribed" : "not subscribed",
+        (unsigned)ble_out_buff.available(), (unsigned)ble_out_buff.capacity(), bleKBs, (unsigned long)(ble_lines_dropped - prevBleDrop), (unsigned long)ble_lines_dropped, (unsigned long)ble_stall_disconnects, ble_on ? activeBleName : settings.ble_name);
+  if (bleLastRecoveryError) replyLine(output, REPLY_QUERY, "  BLE last recovery error: %s", bleLastRecoveryError);
   prevMs = nowMs;
   prevUsbBytes = usb_bytes_sent;
   prevBleBytes = ble_bytes_sent;
   prevUsbDrop = usb_lines_dropped;
   prevBleDrop = ble_lines_dropped;
-  LOGln("I2C               : clock %lu Hz, failed ES8388 write tries since boot %lu", (unsigned long)Wire.getClock(), (unsigned long)codec_i2c_errors);
-  LOGln("================================================================================");
-  LOGln("System Limits:");
-  LOGln("================================================================================");
-  LOGln("Audio");  
-  LOGln(" Audio sample rate : %.0f Hz, 16 bit, stereo (R1, R2, R4, R8, R16, R32, R48 kHz), blocks of %d frames = %.1f ms at the codec rate", fsNow, AUDIO_BLOCK_FRAMES, 1000.0f * AUDIO_BLOCK_FRAMES / (HW_KHZ(settings.fs_khz) * 1000.0f));
-  LOGln("                     R1, R2, R4: codec at 8 kHz, every 8th, 4th, 2nd frame kept; AA/Aa alias filter on/off");
-  LOGln(" Input source      : a1 Line 1, a2 Line 2, a3 simulated tones, a4 simulated tones + white noise");
-  LOGln(" HW input gain     : Gi<0-8>, 3 dB per step:");
-  LOGln("                     idx 0..8 = 0, 3, 6, 9, 12, 15, 18, 21, 24 dB = x1 .. x256");
-  LOGln(" Output line       : o1 Line 1 (LOUT1/ROUT1), o2 Line 2 (LOUT2/ROUT2, headphone)");
-  LOGln(" HW output gain    : Go<0-100>, setting/3 = reg 0..33, 1.5 dB per step:");
-  LOGln("                     -45.0 dB (reg 0) .. +4.5 dB (reg 33), Go+/Go- step %d", AUDIO_OUTPUT_VOLUME_STEP);
-  LOGln(" Software gain     : Gs<%.1f-%.1f>, Gs+/Gs- step 3 dB", SW_GAIN_MIN, SW_GAIN_MAX);
-  LOGln(" High-pass cutoff  : Fh<%.0f-%.0f Hz> at %.0f Hz sample rate", HP_CUTOFF_MIN_HZ, HP_CUTOFF_MAX_HZ(fsNow), fsNow);
-  LOGln(" Low-pass cutoff   : Fl<%.0f-%.0f Hz>, high-pass must be below low-pass when both are on", LP_CUTOFF_MIN_HZ(fsNow), LP_CUTOFF_MAX_HZ(fsNow));
-  LOGln("                     Fh+/Fh-/Fl+/Fl- change the cutoff by a factor %.2f", FILTER_STEP_FACTOR);
-  LOGln(" Subtraction gain  : Ng<%.1f-%.1f>", NOISE_LEFT_SCALE_MIN, NOISE_LEFT_SCALE_MAX);
-  LOGln(" Audio decimation  : La<1-%d>, output rate = sample rate / La, LH audio follows, Lh audio at full rate", AUDIO_DECIMATION_MAX);
-  LOGln(" Simulation        : Tl/Tr<%.0f-%.0f Hz>[,<amp>], Tn<amp>, amplitudes 0..%d peak counts", SIM_TONE_HZ_MIN, SIM_TONE_HZ_MAX, SIM_AMP_MAX);
-  LOGln("Battery            : low warning below %.0f %%, shutdown at %.0f %% or %.1f V after %lu s without USB host and without charging",
-        BATTERY_LOW_PERCENT, BATTERY_SHUTDOWN_PERCENT, BATTERY_SHUTDOWN_VOLT, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
-  LOGln("Pressure           : Qr<%d-%d> readings per second (recommended %d-%d), Qf<%.1f-%.1f Hz> at the current rate, Qc<%.1f-%.1f>, Lp<1-%d>",
+  replyLine(output, REPLY_QUERY, "I2C               : clock %lu Hz, selected %lu Hz, failed ES8388 write tries since boot %lu",
+            (unsigned long)(sharedI2cOnline ? Wire.getClock() : 0), (unsigned long)i2cClockHz(settings), (unsigned long)codec_i2c_errors);
+  if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED) {
+    replyLine(output, REPLY_QUERY, " I2C pre-sleep     : SDA and SCL %s", sleepI2cPinsIsolated ? "isolated" : "not isolated");
+    replyLine(output, REPLY_QUERY, " MPRLS pre-sleep   : EOC and RST %s", sleepPressurePinsIsolated ? "isolated" : "not isolated");
+  }
+  if (i2cRecovery.attempts) printI2cRecovery(output, REPLY_QUERY);
+  if (lastCodecRegister >= 0) replyLine(output, REPLY_QUERY, "  Last ES8388 register write failure: 0x%02X, I2C status %d",
+                                      (unsigned)lastCodecRegister, lastCodecStatus);
+  else if (lastCodecOperation >= 0) replyLine(output, REPLY_QUERY, "  Last ES8388 operation failure: %s",
+      lastCodecOperation == CODEC_MUTE ? "mute" : lastCodecOperation == CODEC_VOLUME ? "output volume" : "input gain");
+  replyLine(output, REPLY_QUERY, "Peak service time since boot: pressure %lu us, OLED %lu us",
+            (unsigned long)pressureServiceMaxUs, (unsigned long)oledServiceMaxUs);
+  switch (oledSleepResult) {
+    case OledSleepResult::Unavailable:
+      replyLine(output, REPLY_QUERY, " OLED pre-sleep    : unavailable");
+      break;
+    case OledSleepResult::Acknowledged:
+      replyLine(output, REPLY_QUERY, " OLED pre-sleep    : display-off and charge-pump-off commands acknowledged");
+      break;
+    case OledSleepResult::Failed:
+      replyLine(output, REPLY_QUERY, " OLED pre-sleep    : display and charge pump shutdown failed (%d)", oledSleepError);
+      break;
+    case OledSleepResult::NotAttempted:
+      break;
+  }
+  if (lastOledOperation) replyLine(output, REPLY_QUERY, "  OLED failures: %lu since boot, last %s (%d)",
+                                  (unsigned long)oledFailures, lastOledOperation, lastOledError);
+  replyLine(output, REPLY_QUERY, "Output losses: %lu replies, %lu firmware diagnostics, %lu BLE diagnostics",
+            (unsigned long)replyDrops, (unsigned long)firmwareDiagnostics.dropped(), (unsigned long)bleDiagnostics.dropped());
+  replyLine(output, REPLY_QUERY, "System Limits:");
+  replyLine(output, REPLY_QUERY, "Audio");
+  replyLine(output, REPLY_QUERY, " Audio sample rate : %.0f Hz, 16 bit, stereo (R1, R2, R4, R8, R16, R32, R48 kHz), blocks of %d frames = %.1f ms at the codec rate", fsNow, AUDIO_BLOCK_FRAMES, 1000.0f * AUDIO_BLOCK_FRAMES / (HW_KHZ(settings.fs_khz) * 1000.0f));
+  replyLine(output, REPLY_QUERY, "                     R1, R2, R4: codec at 8 kHz, every 8th, 4th, 2nd frame kept; AA/Aa alias filter on/off");
+  replyLine(output, REPLY_QUERY, " Input source      : a1 Line 1, a2 Line 2, a3 simulated tones, a4 simulated tones + white noise");
+  replyLine(output, REPLY_QUERY, " HW input gain     : Gi<0-8>, 3 dB per step:");
+  replyLine(output, REPLY_QUERY, "                     idx 0..8 = 0, 3, 6, 9, 12, 15, 18, 21, 24 dB = x1 .. x256");
+  replyLine(output, REPLY_QUERY, " Output line       : o1 Line 1 (LOUT1/ROUT1), o2 Line 2 (LOUT2/ROUT2, headphone)");
+  replyLine(output, REPLY_QUERY, " HW output gain    : Go<0-100>, setting/3 = reg 0..33, 1.5 dB per step:");
+  replyLine(output, REPLY_QUERY, "                     -45.0 dB (reg 0) .. +4.5 dB (reg 33), Go+/Go- step %d", AUDIO_OUTPUT_VOLUME_STEP);
+  replyLine(output, REPLY_QUERY, " Software gain     : Gs<%.1f-%.1f>, Gs+/Gs- step 3 dB", SW_GAIN_MIN, SW_GAIN_MAX);
+  replyLine(output, REPLY_QUERY, " High-pass cutoff  : Fh<%.0f-%.0f Hz> at %.0f Hz sample rate", HP_CUTOFF_MIN_HZ, HP_CUTOFF_MAX_HZ(fsNow), fsNow);
+  replyLine(output, REPLY_QUERY, " Low-pass cutoff   : Fl<%.0f-%.0f Hz>, high-pass must be below low-pass when both are on", LP_CUTOFF_MIN_HZ(fsNow), LP_CUTOFF_MAX_HZ(fsNow));
+  replyLine(output, REPLY_QUERY, "                     Fh+/Fh-/Fl+/Fl- change the cutoff by a factor %.2f", FILTER_STEP_FACTOR);
+  replyLine(output, REPLY_QUERY, " Subtraction gain  : Ng<%.1f-%.1f>", NOISE_LEFT_SCALE_MIN, NOISE_LEFT_SCALE_MAX);
+  replyLine(output, REPLY_QUERY, " Audio decimation  : Lsa/Lba<1-%d> per link, LH<1-%d> playback sample and hold, Lh full-rate playback",
+        AUDIO_DECIMATION_MAX, AUDIO_DECIMATION_MAX);
+  replyLine(output, REPLY_QUERY, " Simulation        : Tl/Tr<%.0f-%.0f Hz>[,<amp>], Tn<amp>, amplitudes 0..%d peak counts", SIM_TONE_HZ_MIN, SIM_TONE_HZ_MAX, SIM_AMP_MAX);
+  replyLine(output, REPLY_QUERY, "Battery            : low charge warning below %.0f %%", BATTERY_LOW_PERCENT);
+  replyLine(output, REPLY_QUERY, "Pressure           : Qr<%d-%d> readings per second (recommended %d-%d), Qf<%.1f-%.1f Hz> at the current rate, Qc<%.1f-%.1f>, Lp<1-%d>",
         P_RATE_MIN, P_RATE_MAX, P_RATE_REC_MIN, P_RATE_REC_MAX, P_LP_FC_MIN, P_LP_FC_MAX(settings.p_rate), P_CAL_MIN, P_CAL_MAX, P_DECIM_MAX);
   audio_clip_out = 0;
   audio_peak_l = 0;                                // a new measurement interval starts with every i
   audio_peak_r = 0;
   audio_clip_in = 0;
-  LOGln("================================================================================");
 }
 
-void helpMenu() {
-  LOGln("================================================================================");
-  LOGln("| MediBrick Stethoscope and Blood Pressure Board               v%s            |", STR(APP_VERSION));
-  LOGln("================================================================================");
-  LOGln("| GENERAL COMMANDS                       | DATA AND START/STOP                 |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| ?: help screen                         | z: toggle data reporting on/off     |");
-  LOGln("| s: show current settings               | z[s|b|a]: USB, BLE, both, off       |");
-  LOGln("| i: show system info and limits         | z[S|B|A]: USB, BLE, both, on        |");
-  LOGln("| x: reboot                              | .: toggle start/stop                |");
-  LOGln("| Button: short = screen, long = sleep   | >: start measurement                |");
-  LOGln("|                                        | <: stop measurement                 |");
-  LOGln("|                                        | A<0|1>: autostart at boot           |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| PERSISTENCE                            | MODE                                |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| Ps: save NVS settings                  | m0: audio and pressure off          |");
-  LOGln("| Pl: load NVS settings                  | m1: pressure only                   |");
-  LOGln("| Pd: print NVS settings                 | m2: audio only                      |");
-  LOGln("| Pc: clear NVS settings                 | m3: both                            |");
-  LOGln("| Pr, Pr1: default configuration         |                                     |");
-  LOGln("| Pr2 stethoscope, Pr3 mic, Pr4 tones    |                                     |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| INPUT SOURCE                           | OUTPUT LINE                         |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| a1: Line 1 (electret + amplifier)      | o1: Line 1 (line out)               |");
-  LOGln("| a2: Line 2 (jack microphone)           | o2: Line 2 (headphone)              |");
-  LOGln("| a3: simulated tones L and R            |                                     |");
-  LOGln("| a4: simulated tones + white noise      |                                     |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| ENGINEERING: AUDIO FILTER AND GAIN     | ENGINEERING: L-R SUBTRACTION        |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| FH[Hz]: high-pass ON (+ set Hz)        | N<0|1|2>: subtraction mode          |");
-  LOGln("| Fh: OFF, Fh<Hz>: set Hz only           |   1 result in both ears             |");
-  LOGln("| Fh+ / Fh-: step high-pass up/down      |   2 left original, right result     |");
-  LOGln("| FL[Hz]: low-pass ON (+ set Hz)         | Ng<x>: gain on left (background)    |");
-  LOGln("| Fl: OFF, Fl<Hz>: set Hz only           | Nb<x>: bias in counts               |");
-  LOGln("| Fl+ / Fl-: step low-pass up/down       |   result = R - Ng*L + Nb            |");
-  LOGln("| Gi<0-8> / Gi+ / Gi-: HW input gain     | SIMULATION (a3, a4)                 |");
-  LOGln("| Go<0-100> / Go+ / Go-: HW output gain  | Tl<Hz>[,<amp>]: left tone           |");
-  LOGln("| Gs<x> / Gs+ / Gs-: software gain       | Tr<Hz>[,<amp>]: right tone          |");
-  LOGln("| R<1|2|4|8|16|32|48>: sample rate, kHz | Tn<amp>: white noise, both channels |");
-  LOGln("|   (R1,R2,R4: codec 8 kHz, frames kept) |   amp = peak counts, 0..32767       |");
-  LOGln("| AA: alias filter ON, Aa: OFF (aliases) | Bq<1-16>: quantizer bits, 16 = off  |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| ENGINEERING: PRESSURE                  | mmHg = (reading - zero) / Qc        |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| QF[Hz]: low-pass ON (+ set Hz)         | low-pass: first order, 0.1 to       |");
-  LOGln("| Qf: OFF, Qf<Hz>: set Hz only           | 0.4 x Qr (8 Hz at 20 per s)         |");
-  LOGln("| Qr<1-100>: readings per second         | default 20, recommended 20-50;      |");
-  LOGln("| Qc<x>: calibration factor, 0.5 to 2    | Qr moves the cutoff into range      |");
-  LOGln("| Qz: zero now, cuff open to air         | zero: at mode start and by Qz       |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| ENGINEERING: LINKS AND LOG                                                   |");
-  LOGln("|------------------------------------------------------------------------------|");
-  LOGln("| La<n>: output decimation (data, + audio| l<0-5>: log level 0 debug .. 5 none |");
-  LOGln("|   with LH). LH: audio follows La, Lh:  | Ls<baud>: baud, UART boards only    |");
-  LOGln("|   audio at full rate, La thins data    |                                     |");
-  LOGln("| Lp<n>: pressure output decimation      |                                     |");
-  LOGln("================================================================================");
-  LOGln("| ENGINEERING: BLUETOOTH SERIAL (off by default)                               |");
-  LOGln("|------------------------------------------------------------------------------|");
-  LOGln("| Lb / LB: BLE stop / start (Ps: boot)   | Lm<0-3>: BLE mode (BLE restarts)    |");
-  LOGln("| Ln<name>: BLE name (Ps, Lb, LB)        |   0 Fast      7.5 ms link  +9 dBm   |");
-  LOGln("| Lt<dBm>: BLE power, -24 to +9 dBm      |   1 LowPower  60-120 ms    -6 dBm   |");
-  LOGln("|   e.g. -12 -9 -6 -3 0 3 6 9            |   2 LongRange coded PHY    +9 dBm   |");
-  LOGln("| Lta: default power of the mode         |   3 Balanced  15-30 ms      0 dBm   |");
-  LOGln("| Lbs: BLE library status (to USB)       | Power shown is the link power;      |");
-  LOGln("| Default: off, mode 3, power auto       | advertising is lower in 1 and 3.    |");
-  LOGln("| BLE bursts are heard in the mics:      | Fast and LongRange use the most.    |");
-  LOGln("| record audio with BLE off (Lb).        | A stuck BLE sender restarts BLE.    |");
-  LOGln("================================================================================");
-  LOGln("");
-  LOGln("Examples:");
-  LOGln("  m2        - Audio only                   m0    - Audio and pressure off");
-  LOGln("  FH30      - High-pass on at 30 Hz        Fh500 - set 500 Hz, on/off unchanged");
-  LOGln("  Fl        - Low-pass off                 Gi+   - 3 dB more input gain");
-  LOGln("  z         - Toggle continuous data display   .  - Start/stop");
-  LOGln("Changes are lost on reboot unless saved with Ps.");
-  LOGln("");
+constexpr char HELP_BORDER[] = "===================================================================================";
+constexpr char HELP_ROWS[][sizeof(HELP_BORDER)] = {
+  "| GENERAL COMMANDS                       | DATA AND START/STOP                    |",
+  "|----------------------------------------|----------------------------------------|",
+  "| ?: show this help                      | z: toggle reporting on selected links  |",
+  "| s: show current settings               | zS / zs: USB telemetry on / off        |",
+  "| i: show boot report, status, limits    | zB / zb: BLE telemetry on / off        |",
+  "| x: reboot                              | zA / za: both links on / off           |",
+  "| Button: tap to change display page     | .: toggle measurement                  |",
+  "|  hold 2 s and release to sleep         | >: start measurement                   |",
+  "|  press again to wake                   | <: stop measurement                    |",
+  "| l / l<0-5>: show / set logger level    | H: show data field headers             |",
+  "|  0 debug, 1 info, 2 warning, 3 error   | A / A0 / A1: show / disable / enable   |",
+  "|  4 critical, 5 none                    |  acquisition autostart at boot         |",
+  "|========================================|========================================|",
+  "| PERSISTENCE                            | MODE                                   |",
+  "|----------------------------------------|----------------------------------------|",
+  "| Ps: save NVS settings                  | m: show selected and active mode       |",
+  "| Pl: load NVS settings                  | m0: audio and pressure off             |",
+  "| Pd: print NVS settings                 | m1: pressure only                      |",
+  "| Pc: clear NVS settings                 | m2: audio only                         |",
+  "| Pr / Pr1: factory defaults             | m3: audio and pressure                 |",
+  "| Pr2 stethoscope, Pr3 mic, Pr4 tones    |                                        |",
+  "|========================================|========================================|",
+  "| AUDIO INPUT SOURCE                     | AUDIO OUTPUT LINE                      |",
+  "|----------------------------------------|----------------------------------------|",
+  "| a1: Line 1 (electret + amplifier)      | o1: Line 1 (line out)                  |",
+  "| a2: Line 2 (jack microphone)           | o2: Line 2 (headphone)                 |",
+  "| a3: simulated tones L and R            |                                        |",
+  "| a4: simulated tones + white noise      |                                        |",
+  "|========================================|========================================|",
+  "| ENGINEERING: AUDIO SAMPLING            | R<1|2|4|8|16|32|48>: sample rate, kHz  |",
+  "|----------------------------------------|  codec 8 kHz at R1/R2/R4, frames kept  |",
+  "| AA: alias filter ON, Aa: OFF (aliases) | Bq<1-16>: quantizer bits, 16 = off     |",
+  "|========================================|========================================|",
+  "| ENGINEERING: AUDIO FILTERS             | ENGINEERING: L-R SUBTRACTION           |",
+  "|----------------------------------------|----------------------------------------|",
+  "| FH[Hz]: high-pass ON (+ set Hz)        | N<0|1|2>: subtraction mode             |",
+  "| Fh: OFF, Fh<Hz>: set Hz only           |  1 result in both ears                 |",
+  "| Fh+ / Fh-: step high-pass up/down      |  2 left original, right result         |",
+  "| FL[Hz]: low-pass ON (+ set Hz)         | Ng<x>: gain on left (background)       |",
+  "| Fl: OFF, Fl<Hz>: set Hz only           | Nb<x>: bias in counts                  |",
+  "| Fl+ / Fl-: step low-pass up/down       |  result = R - Ng*L + Nb                |",
+  "|========================================|========================================|",
+  "| ENGINEERING: AUDIO GAIN                | ENGINEERING: SIMULATION (a3, a4)       |",
+  "|----------------------------------------|----------------------------------------|",
+  "| Gi<0-8> / Gi+ / Gi-: HW input gain     | Tl<Hz>[,<amp>]: left tone              |",
+  "| Go<0-100> / Go+ / Go-: HW output gain  | Tr<Hz>[,<amp>]: right tone             |",
+  "| Gs<x> / Gs+ / Gs-: software gain       | Tn<amp>: white noise, both channels    |",
+  "|                                        |  amp = peak counts, 0..32767           |",
+  "|========================================|========================================|",
+  "| ENGINEERING: PRESSURE                  | Qr<1-100>: readings per second         |",
+  "|----------------------------------------|  default 20, recommended 20-50         |",
+  "| Q / Qs: pressure reading / settings    | Qz: zero now, cuff open to air         |",
+  "| QF[Hz]: low-pass ON (+ set Hz)         | Qc<x>: calibration factor, 0.5 to 2    |",
+  "| Qf: OFF, Qf<Hz>: set Hz only           |  mmHg = (reading - zero) / Qc          |",
+  "|  first order, 0.1 to 0.4 x Qr          | Lp<1-255>: select every nth reading    |",
+  "|========================================|========================================|",
+  "| ENGINEERING: OLED                      | ENGINEERING: AUDIO PLAYBACK            |",
+  "|----------------------------------------|----------------------------------------|",
+  "| O / o: OLED on / off (this session)    | LH / LH<1-255>: playback sample hold   |",
+  "| Oc / Oc<0-255>: show / set contrast    | Lh: audio playback at full rate        |",
+  "|========================================|========================================|",
+  "| LINK: I2C                              | Lir: restart the shared I2C bus        |",
+  "|----------------------------------------| Li / LI: I2C 100 / 400 kHz             |",
+  "|========================================|========================================|",
+  "| LINK: USB                              | Lsa / Lsa<n>: decimation 1..255        |",
+  "|----------------------------------------| Lsu / Lsu<bytes/s>: throughput est.    |",
+  "| Ls<baud>: 9600..2000000, at boot       |  500..4000000 bytes/s                  |",
+  "|  ignored by native USB CDC             | Lsr: nominal audio and pressure rates  |",
+  "| Lss: transport status                  |                                        |",
+  "|========================================|========================================|",
+  "| LINK: BLUETOOTH                        | Lbm<0-3>: BLE link mode, restarts rad  |",
+  "|----------------------------------------|  0 Fast, 1 LowPower,                   |",
+  "| Lb / LB: BLE stop / start (default off)|  2 LongRange, 3 Balanced (default)     |",
+  "| Lbn<name>: 1-21 ASCII, next radio start| Lba / Lba<n>: decimation 1..255        |",
+  "| Lbp<dBm>: TX power, -24..+9 dBm        | Lbu / Lbu<bytes/s>: throughput est.    |",
+  "| Lbpd: restore mode power, restarts rad |  500..4000000 bytes/s                  |",
+  "| Lbs: transport status                  | Lbr: show nominal row rates            |",
+  "===================================================================================",
+  "| Save settings with Ps to restore them at boot.                                  |",
+};
+
+static_assert((sizeof(HELP_ROWS) / sizeof(HELP_ROWS[0]) + 3) * (sizeof(HELP_BORDER) + 5) <= REPLY_BYTES,
+              "The full prefixed help reply must fit");
+
+void helpMenu(Print &output) {
+  replyLine(output, REPLY_QUERY, "%s", HELP_BORDER);
+  replyLine(output, REPLY_QUERY, "| %-56s %22s |", "MediBrick Stethoscope Firmware", "v" STR(APP_VERSION));
+  replyLine(output, REPLY_QUERY, "%s", HELP_BORDER);
+  for (const auto &row : HELP_ROWS) replyLine(output, REPLY_QUERY, "%s", row);
 }
 
 // ===================== INITIALIZING (mode, start and stop of the subsystems, setup) =====================
@@ -2323,34 +3613,43 @@ void setAppMode(int newMode) {
   }
 
   appMode = resolvedMode;
-  usb_out_buff.clear();
-  newPressure = false;
-  applyRunState();
+  if (!applyRunState()) {
+    shutdownAudio();
+    appMode = pressureReady || ensurePressureReady() ? APP_MODE_PRESSURE : APP_MODE_UNAVAILABLE;
+    measurement_running = measurement_running && appMode == APP_MODE_PRESSURE;
+    applyPressureRunState();
+  }
   lastOledMs = 0;
-  lastBatteryMs = 0;
   updateOLED = true;
 
-  if (resolvedMode != newMode) {
+  if (appMode != newMode) {
     LOGW("Requested mode unavailable; using available subsystem");
   }
-  LOGln("Mode active: %s", modeName(appMode));
 
 }
 
-// Audio and pressure only run while measuring and while the mode includes them
-void applyRunState() {
-  const bool audioMode = (appMode == APP_MODE_STETHOSCOPE || appMode == APP_MODE_BOTH);
-  audioSetRunning(measurement_running && audioMode);
+bool modeUsesAudio(int mode) {
+  return mode == APP_MODE_STETHOSCOPE || mode == APP_MODE_BOTH;
+}
 
+bool modeUsesPressure(int mode) {
+  return mode == APP_MODE_PRESSURE || mode == APP_MODE_BOTH;
+}
+
+void applyPressureRunState() {
   // The pressure sensor converts only while measuring and while the mode includes it. Every change starts it fresh:
   // empty reading buffer, low-pass started with the first reading, error counters compared from now on.
   mpr.stop();
-  pressureRunning = measurement_running && pressureInitialized && (appMode == APP_MODE_PRESSURE || appMode == APP_MODE_BOTH);
+  pressureRunning = measurement_running && pressureInitialized && modeUsesPressure(appMode);
+  pressureSampleValid = false;
+  publishPressureTelemetry(0.0f, false, 0);
   pressureFilterValid = false;
   pressureErrActive = false;
   pressureEpisodeBad = 0;
   if (pressureRunning) {
     mpr.clear();
+    pressureDecimCount = 0;
+    for (auto &decimator : pressureLinkDecimators) decimator = {};
     mpr.start(P_RATE_INTERVAL_US(settings.p_rate));
     pressureRateRunning = settings.p_rate;
     pressureStatsPrev = mpr.stats();
@@ -2358,10 +3657,352 @@ void applyRunState() {
   }
 }
 
+// Audio and pressure only run while measuring and while the mode includes them.
+bool applyRunState() {
+  const bool audioReady = audioSetRunning(measurement_running && modeUsesAudio(appMode));
+  if (audioReady || !measurement_running) applyPressureRunState();
+  return audioReady;
+}
+
+bool audioHardwareChanges(const Settings &next) {
+  const uint8_t adc = next.in_src == IN_SRC_LINE2 ? ES8388_ADC_SEL_LINE2 : ES8388_ADC_SEL_LINE1;
+  const uint8_t dac = next.out_line == 1 ? ES8388_DAC_PWR_LINE1 : ES8388_DAC_PWR_LINE2;
+  return HW_KHZ(next.fs_khz) != i2s_fs_khz || next.out_vol != codec_out_vol ||
+         next.in_vol != codec_in_vol || adc != codec_adc_sel || dac != codec_dac_power;
+}
+
+const char *applyAudioSettings() {
+  const uint8_t clockKHz = HW_KHZ(settings.fs_khz);
+  if (clockKHz != i2s_fs_khz) {
+    // Both channels are stopped. If only TX changes, rollback recreates the pair.
+    i2s_std_clk_config_t clock = I2S_STD_CLK_DEFAULT_CONFIG((uint32_t)clockKHz * 1000);
+    const esp_err_t txResult = i2s_channel_reconfig_std_clock(i2s_tx, &clock);
+    if (txResult != ESP_OK) {
+      LOGE("I2S TX clock change failed (%d)", txResult);
+      return "I2S TX clock";
+    }
+    const esp_err_t rxResult = i2s_channel_reconfig_std_clock(i2s_rx, &clock);
+    if (rxResult != ESP_OK) {
+      LOGE("I2S RX clock change failed (%d)", rxResult);
+      return "I2S RX clock";
+    }
+    i2s_fs_khz = clockKHz;
+    audio_gap_us_max = audio_proc_us_max = 0;
+  }
+  if (settings.out_vol != codec_out_vol) {
+    if (!codecWrite(CODEC_VOLUME, settings.out_vol)) return "ES8388 output volume";
+    codec_out_vol = settings.out_vol;
+  }
+  if (settings.in_vol != codec_in_vol) {
+    if (!codecWrite(CODEC_IN_VOLUME, settings.in_vol)) return "ES8388 input gain";
+    codec_in_vol = settings.in_vol;
+  }
+  return applyRouting() ? nullptr : "ES8388 routing";
+}
+
+bool applyMeasurementSettings(Print &output, const Settings &next, int targetMode, bool run) {
+  if (const char *error = settingsError(next)) {
+    replyLine(output, LOG_LEVEL_ERROR, "Rejected: %s", error);
+    return false;
+  }
+  if (modeUsesPressure(targetMode) && !ensurePressureReady()) {
+    lastSettingsFailure = "MPRLS initialization";
+    lastSettingsRollbackIncomplete = false;
+    replyLine(output, LOG_LEVEL_ERROR, "%s failed. Previous settings and run state retained.", lastSettingsFailure);
+    return false;
+  }
+
+  const Settings previous = settings;
+  const int previousMode = appMode;
+  const bool previouslyRunning = measurement_running;
+  const bool hadAudio = audioInitialized;
+  const bool wantsAudio = modeUsesAudio(targetMode);
+  const bool runAudio = wantsAudio && run;
+  const bool stopAudio = hadAudio && !audio_task_exit && (audio_running || audio_run_req) &&
+                         (!runAudio || audioHardwareChanges(next));
+  const char *failure = nullptr;
+  if (stopAudio && !audioSetRunning(false)) {
+    failure = "audio stop";
+  } else {
+    publishSettings(next);
+    if (wantsAudio) {
+      if (hadAudio && !audio_task_exit) failure = applyAudioSettings();
+      else if (!ensureAudioReady()) failure = "audio initialization";
+      if (!failure && (audio_running != runAudio || audio_run_req != runAudio) && !audioSetRunning(runAudio))
+        failure = runAudio ? "audio start" : "audio stop";
+    } else if (hadAudio && !shutdownAudio()) {
+      failure = "audio shutdown";
+    }
+    if (!failure && next.fast_i2c != previous.fast_i2c && !setSharedI2cClock(i2cClockHz(next))) {
+      failure = "I2C clock change";
+    }
+  }
+
+  if (failure) {
+    // Reload the previous codec and I2S configuration even if only one write failed.
+    const bool releasedAudio = shutdownAudio();
+    publishSettings(previous);
+    const bool restored = releasedAudio && (!hadAudio ||
+        (ensureAudioReady() && (!previouslyRunning || !modeUsesAudio(previousMode) || audioSetRunning(true))));
+    if (!restored) {
+      shutdownAudio();
+      appMode = modeUsesPressure(previousMode) && pressureInitialized ? APP_MODE_PRESSURE : APP_MODE_UNAVAILABLE;
+      measurement_running = previouslyRunning && appMode == APP_MODE_PRESSURE;
+    }
+    lastSettingsFailure = failure;
+    lastSettingsRollbackIncomplete = !restored;
+    updateOLED = true;
+    replyLine(output, LOG_LEVEL_ERROR, "%s failed. %s", failure, restored
+              ? "Previous settings and run state restored."
+              : "Previous settings retained. Audio recovery incomplete.");
+    return false;
+  }
+
+  appMode = targetMode;
+  measurement_running = run;
+  if (pressureInitialized && settings.p_cal != previous.p_cal) mpr.setCal(1.0f / settings.p_cal);
+  if (targetMode != previousMode || run != previouslyRunning ||
+      (pressureRunning && settings.p_rate != pressureRateRunning)) {
+    applyPressureRunState();
+  } else if (settings.p_cal != previous.p_cal) {
+    pressureSampleValid = pressureFilterValid = false;
+    publishPressureTelemetry(0.0f, false, 0);
+  }
+  if (settings.oled_contrast != previous.oled_contrast && oledReady && oledEnabled) applyOledContrast();
+  updateOLED = true;
+  return true;
+}
+
+bool commitSettings(Print &output, const Settings &next) {
+  return applyMeasurementSettings(output, next, appMode, measurement_running);
+}
+
+bool commitModeSettings(Print &output, const Settings &next, bool run) {
+  return applyMeasurementSettings(output, next, next.mode, run);
+}
+
+void applyProfileClock(Settings &next) {
+  profileClock = {};
+  const uint32_t requested = i2cClockHz(next);
+  const bool applied = sharedI2cOnline ? setSharedI2cClock(requested) : startSharedI2c(requested);
+  if (applied) return;
+  next.fast_i2c = false;
+  const bool recovered = sharedI2cOnline ? setSharedI2cClock(I2C_DEFAULT_HZ) : startSharedI2c(I2C_DEFAULT_HZ);
+  profileClock = {"I2C clock configuration", recovered};
+  if (recovered) LOGW("Profile I2C clock failed; using the 100 kHz default");
+  else           LOGE("Profile I2C clock failed at the requested and default speeds");
+}
+
+void applyProfileOled(bool atBoot, uint8_t previousContrast) {
+  profileOled = {};
+  if (atBoot || !oledReady) oledReady = initOLED();
+  else if (oledEnabled && settings.oled_contrast != previousContrast) applyOledContrast();
+  if (oledReady) return;
+
+  Settings fallback = settings;
+  fallback.oled_contrast = OLED_DEFAULT_CONTRAST;
+  publishSettings(fallback);
+  oledReady = initOLED();
+  profileOled = {"OLED initialization or contrast", oledReady};
+}
+
+void useFactoryAudioSettings(Settings &next) {
+  Settings factory{};
+  setDefaults(factory);
+  next.fs_khz = factory.fs_khz;
+  next.in_src = factory.in_src;
+  next.out_line = factory.out_line;
+  next.in_vol = factory.in_vol;
+  next.out_vol = factory.out_vol;
+  // Keep valid DSP choices and adapt cutoffs to the fallback sample rate.
+  sanitizeSettings(next);
+}
+
+void applyProfileDevices(Settings next, bool run, bool atBoot) {
+  profilePressure = {};
+  profileAudio = {};
+  const Settings previous = settings;
+  const int previousMode = appMode;
+  const bool previouslyRunning = measurement_running;
+  const bool wantsPressure = modeUsesPressure(next.mode);
+  const bool wantsAudio = modeUsesAudio(next.mode);
+  const bool runAudio = run && wantsAudio;
+  const bool reconfigureAudio = audioInitialized && wantsAudio && audioHardwareChanges(next);
+  const bool mustStopAudio = audioInitialized && (audio_running || audio_run_req) && (!runAudio || reconfigureAudio);
+  const bool audioStopped = !mustStopAudio || audioSetRunning(false);
+
+  if (!atBoot) applyProfileClock(next);
+  publishSettings(next);
+  applyProfileOled(atBoot, previous.oled_contrast);
+
+  bool pressureReady = wantsPressure && ensurePressureReady() && mpr.setCal(1.0f / settings.p_cal);
+  if (wantsPressure && !pressureReady) {
+    Settings factory{};
+    setDefaults(factory);
+    Settings fallback = settings;
+    fallback.p_rate = factory.p_rate;
+    fallback.p_lp_en = factory.p_lp_en;
+    fallback.p_lp_fc = factory.p_lp_fc;
+    fallback.p_cal = factory.p_cal;
+    publishSettings(fallback);
+    pressureReady = ensurePressureReady() && mpr.setCal(1.0f / settings.p_cal);
+    profilePressure = {"MPRLS initialization or calibration", pressureReady};
+  }
+
+  bool audioReady = false;
+  if (wantsAudio) {
+    const char *failure = !audioStopped ? "audio stop" :
+        audioInitialized && !audio_task_exit ? applyAudioSettings() :
+        ensureAudioReady() ? nullptr : "audio initialization";
+    if (!failure && (audio_running != runAudio || audio_run_req != runAudio) && !audioSetRunning(runAudio))
+      failure = runAudio ? "audio start" : "audio stop";
+    if (failure) {
+      const bool released = shutdownAudio();
+      Settings fallback = settings;
+      useFactoryAudioSettings(fallback);
+      publishSettings(fallback);
+      audioReady = released && ensureAudioReady() && audioSetRunning(runAudio);
+      if (!audioReady) shutdownAudio();
+      profileAudio = {failure, audioReady};
+    } else {
+      audioReady = true;
+    }
+  } else if (!shutdownAudio()) {
+    profileAudio = {"audio shutdown", false};
+  }
+
+  const int availableMode = (audioReady ? APP_MODE_STETHOSCOPE : 0) |
+                            (pressureReady ? APP_MODE_PRESSURE : 0);
+  appMode = next.mode == APP_MODE_OFF ? APP_MODE_OFF :
+            availableMode ? availableMode : APP_MODE_UNAVAILABLE;
+  measurement_running = run && availableMode != 0;
+  if (appMode != previousMode || measurement_running != previouslyRunning ||
+      (pressureRunning && settings.p_rate != pressureRateRunning)) {
+    applyPressureRunState();
+  } else if (settings.p_cal != previous.p_cal) {
+    pressureSampleValid = pressureFilterValid = false;
+    publishPressureTelemetry(0.0f, false, 0);
+  }
+  lastOledMs = 0;
+  updateOLED = true;
+}
+
+bool readCodecRegister(uint8_t address, uint8_t &value) {
+  Wire.beginTransmission(MY_ES8388ADDR);
+  const bool queued = Wire.write(address) == 1;
+  if (Wire.endTransmission(!queued) != 0 || !queued) return false;
+  if (Wire.requestFrom(uint8_t{MY_ES8388ADDR}, size_t{1}) != 1) return false;
+  const int byte = Wire.read();
+  if (byte < 0) return false;
+  value = static_cast<uint8_t>(byte);
+  return true;
+}
+
+void captureCodecSleepRegisters() {
+  codecSleepRegisters.captured = true;
+  codecSleepRegisters.readMask = 0;
+  if (!sharedI2cOnline) return;
+
+  const uint16_t previousTimeout = Wire.getTimeOut();
+  Wire.setTimeOut(I2C_RECOVERY_PROBE_TIMEOUT_MS);
+  for (size_t i = 0; i < CODEC_POWER_REG_COUNT; ++i) {
+    if (readCodecRegister(CODEC_POWER_FIRST_REG + i, codecSleepRegisters.values[i])) {
+      codecSleepRegisters.readMask |= 1U << i;
+    }
+  }
+  Wire.setTimeOut(previousTimeout);
+}
+
+bool checkCodecAfterI2cRestart() {
+  uint8_t adc = 0, dac = 0, mute = 0;
+  const bool responding = readCodecRegister(ES8388_ADCCONTROL2_REG, adc);
+  if (!audioInitialized) {
+    i2cRecovery.codec = responding ? "responding (idle)" : "unavailable";
+    return responding;
+  }
+  const bool wasRunning = audio_run_req;
+  if (responding && adc == codec_adc_sel &&
+      readCodecRegister(ES8388_DACPOWER_REG, dac) && dac == codec_dac_power &&
+      readCodecRegister(ES8388_DACCONTROL3_REG, mute) &&
+      static_cast<bool>(mute & ES8388_DAC_MUTE_BIT) == !wasRunning) {
+    i2cRecovery.codec = "route and mute retained";
+    return true;
+  }
+  const bool stopped = shutdownAudio();
+  if (responding && stopped && ensureAudioReady() && (!wasRunning || audioSetRunning(true))) {
+    i2cRecovery.codec = "restored";
+    return true;
+  }
+  if (audioInitialized) shutdownAudio();
+  appMode = modeUsesPressure(appMode) && pressureInitialized ? APP_MODE_PRESSURE : APP_MODE_UNAVAILABLE;
+  measurement_running = measurement_running && appMode == APP_MODE_PRESSURE;
+  i2cRecovery.codec = "audio unavailable";
+  return false;
+}
+
+bool checkGaugeAfterI2cRestart() {
+  if (batteryGaugeInitialized) {
+    uint16_t config = 0, hibernate = 0;
+    if (!readGaugeWord(MAX17043_CONFIG, config) || !readGaugeWord(MAX17048_HIBRT, hibernate)) {
+      batteryGaugeInitialized = batteryGaugeSettling = false;
+      batteryGaugeAttemptMs = millis();
+      invalidateBatterySample();
+    } else if (!(config & MAX17043_CONFIG_SLEEP) && hibernate == MAX17048_HIBRT_DISHIB) {
+      i2cRecovery.gauge = "configuration retained";
+      return true;
+    } else {
+      initBatteryGauge();
+    }
+  } else {
+    initBatteryGauge();
+  }
+  i2cRecovery.gauge = batteryGaugeInitialized ? "restored, waiting for sample" : "retrying";
+  return batteryGaugeInitialized;
+}
+
+bool verifySharedI2c() {
+  sharedI2cCheckPending = false;
+  if (!i2cRecovery.reopened) return false;
+  const uint16_t previousTimeout = Wire.getTimeOut();
+  Wire.setTimeOut(I2C_RECOVERY_PROBE_TIMEOUT_MS);
+
+  // The MPR driver owns its recovery ladder. Its callback only restarts Wire,
+  // and this check runs after update() returns.
+  const int status = Wire.requestFrom(uint8_t{MPR_I2C_ADDRESS}, size_t{1}) == 1 ? Wire.read() : -1;
+  const bool pressureOk = status >= 0 && (status & MPR::ST_POWERED) &&
+                         !(status & (MPR::ST_INVALID | MPR::ST_INTEGRITY));
+  i2cRecovery.pressure = pressureOk ? "responding" : "unavailable";
+  if (!i2cRecovery.automatic && pressureRunning) applyPressureRunState();
+  else mpr.clear();
+
+  const bool codecOk = checkCodecAfterI2cRestart();
+  const bool gaugeOk = checkGaugeAfterI2cRestart();
+  oledReady = initOLED();
+  i2cRecovery.oled = oledReady ? (oledEnabled ? "restored" : "restored, off") : "retrying";
+  Wire.setTimeOut(previousTimeout);
+  updateOLED = true;
+  return pressureOk && codecOk && gaugeOk && oledReady;
+}
+
+void printI2cRecovery(Print &output, int level) {
+  replyLine(output, level, "I2C recovery (%s): %s, %lu attempts, %lu controller failures",
+            i2cRecovery.automatic ? "MPRLS" : "Lir",
+            !i2cRecovery.reopened ? "controller restart failed" : sharedI2cCheckPending ? "peripheral checks pending" : "controller reopened",
+            (unsigned long)i2cRecovery.attempts, (unsigned long)i2cRecovery.controllerFailures);
+  if (i2cRecovery.linesSampled) replyLine(output, level, "  Released bus: SDA %s, SCL %s",
+                                         i2cRecovery.sdaHigh ? "high" : "low", i2cRecovery.sclHigh ? "high" : "low");
+  if (i2cRecovery.reopened && !sharedI2cCheckPending)
+    replyLine(output, level, "  MPRLS %s | ES8388 %s | MAX17048 %s | OLED %s",
+              i2cRecovery.pressure, i2cRecovery.codec, i2cRecovery.gauge, i2cRecovery.oled);
+}
+
 bool startMeasurement() {
   if (appMode == APP_MODE_OFF || appMode == APP_MODE_UNAVAILABLE) return false;
   measurement_running = true;
-  applyRunState();
+  if (!applyRunState()) {
+    measurement_running = false;
+    return false;
+  }
   updateOLED = true;
   return true;
 }
@@ -2369,44 +4010,116 @@ bool startMeasurement() {
 void stopMeasurement() {
   measurement_running = false;
   applyRunState();
-  usb_out_buff.clear();
-  newPressure = false;
+  publishPressureTelemetry(0.0f, false, 0);
   updateOLED = true;
 }
 
 // ===================== COMMANDS =====================
 
-void handleGeneralCommand(char c) {
+// Radio actions and reboot run after the issuing reply has had a chance to
+// drain. New telemetry is paused during this bounded window.
+void serviceReplyAction() {
+  const auto action = replyAction.load();
+  if (action == ReplyAction::None) return;
+  const bool sleeping = action == ReplyAction::Sleep;
+  const uint32_t now = millis();
+  if (!actionClosingPeer) {
+    const bool replyingOverBle = (sleeping || actionSource == CommandSource::Ble) && bleSessionReady();
+    const bool waiting = ((sleeping || actionSource == CommandSource::Usb) && Serial && usb_out_buff.available()) ||
+                         (replyingOverBle && (ble_out_buff.available() || ble.getTxUsed()));
+    if (waiting) actionReplyBusyMs = now;
+    // Host queue drain can precede delivery of the ATT write response and final notification.
+    const uint32_t settleMs = std::clamp<uint32_t>((ble.getWindowBaselineUs() + 499) / 500, 50, 250);
+    if (now - actionStartedMs < REPLY_DRAIN_MS &&
+        (waiting || (replyingOverBle && now - actionReplyBusyMs < settleMs))) return;
+    if (sleeping && !sleepForLowBattery && oledReady && oledEnabled &&
+        oledFrameOffset < OLED_FRAME_BYTES && now - actionStartedMs < OLED_SLEEP_NOTICE_MS) return;
+    if (sleeping && sleepForLowBattery && !batteryStartupBlocked &&
+        (!sampleBattery() || batteryVoltage > BATTERY_SHUTDOWN_VOLT || externalPowerPresent())) {
+      batteryLowTracking = false;
+      cancelDeepSleep("low battery condition cleared or reading unavailable");
+      return;
+    }
+    if (sleeping && !sleepForLowBattery && digitalRead(MY_BUTTON) == LOW) {
+      if (now - actionStartedMs >= BUTTON_RELEASE_WAIT_MS) cancelDeepSleep("wake button held");
+      return;
+    }
+    if (waiting) LOGW("Command reply drain timed out");
+    if (ble_on && ble.isConnected()) {
+      actionClosingPeer = true;
+      actionStartedMs = now;
+      if (!ble.disconnectClient()) LOGW("BLE peer disconnect request failed");
+      return;
+    }
+  }
+  if (actionClosingPeer && ble.isConnected()) {
+    if (now - actionStartedMs < BLE_PEER_CLOSE_MS) return;
+    if (sleeping && !sleepForLowBattery) {
+      cancelDeepSleep("BLE peer did not disconnect");
+      return;
+    }
+    LOGW("BLE peer disconnect timed out, stopping the host");
+  }
+  bleStop();
+  if (sleeping) {
+    if (bleShutdownIncomplete && !sleepForLowBattery) cancelDeepSleep("BLE host shutdown incomplete");
+    else finishDeepSleep();
+    return;
+  }
+  if (action == ReplyAction::Reboot) {
+    stopAcquisitionForShutdown();
+    ESP.restart();
+    return;
+  }
+  if (action == ReplyAction::ApplyProfileRadio) applyProfileRadio();
+  if (action == ReplyAction::RestartBle && settings.ble_en) bleStart();
+  replyAction = ReplyAction::None;
+}
+
+void handleGeneralCommand(char c, Print &output, CommandSource source) {
   switch (c) {
     case '.':
-      if (measurement_running) { stopMeasurement(); LOGln("Stopped"); }
-      else                     { LOGln(startMeasurement() ? "Started" : "Nothing to start in mode %s, use m1, m2 or m3", modeName(appMode)); }
+      if (measurement_running) { stopMeasurement(); replyLine(output, LOG_LEVEL_INFO, "Stopped"); }
+      else if (startMeasurement()) replyLine(output, LOG_LEVEL_INFO, "Started");
+      else replyLine(output, LOG_LEVEL_ERROR, "Nothing to start in mode %s, use m1, m2 or m3", modeName(appMode));
       break;
     case '>':
-      if (measurement_running) LOGln("Already running");
-      else                     LOGln(startMeasurement() ? "Started" : "Nothing to start in mode %s, use m1, m2 or m3", modeName(appMode));
+      if (measurement_running) replyLine(output, LOG_LEVEL_INFO, "Already running");
+      else if (startMeasurement()) replyLine(output, LOG_LEVEL_INFO, "Started");
+      else replyLine(output, LOG_LEVEL_ERROR, "Nothing to start in mode %s, use m1, m2 or m3", modeName(appMode));
       break;
     case '<':
-      if (!measurement_running) LOGln("Already stopped");
-      else                      { stopMeasurement(); LOGln("Stopped"); }
+      if (!measurement_running) replyLine(output, LOG_LEVEL_INFO, "Already stopped");
+      else                      { stopMeasurement(); replyLine(output, LOG_LEVEL_INFO, "Stopped"); }
       break;
-    case '?': helpMenu(); break;
-    case 's': printAllSettings(); break;
-    case 'i': printSystemInfo(); break;
+    case '?': helpMenu(output); break;
+    case 'H': printTelemetryHeaders(output); break;
+    case 's': printAllSettings(output); break;
+    case 'i': printSystemInfo(output); break;
+    case 'm': replyLine(output, REPLY_QUERY, "Mode m%u (%s), active %s", settings.mode, modeName(settings.mode), modeName(appMode)); break;
+    case 'A': replyLine(output, REPLY_QUERY, "Autostart A%u (%s)", settings.autostart ? 1u : 0u, settings.autostart ? "on" : "off"); break;
+    case 'l': replyLine(output, REPLY_QUERY, "Log level %u", settings.log_level); break;
+    case 'O': setOledPower(output, true); break;
+    case 'o': setOledPower(output, false); break;
+    case 'Q':
+      if (!pressureSampleFresh()) {
+        replyLine(output, REPLY_QUERY, "Pressure unavailable (%s)", pressureRunning ? "no fresh sample" : "measurement stopped");
+      } else {
+        replyLine(output, REPLY_QUERY, "Pressure %.1f mmHg, %lu counts", pressure_mmHg, (unsigned long)pressureCounts);
+      }
+      break;
     case 'z':
       data_reporting = !data_reporting;
       if (data_reporting && settings.data_out == 0) settings.data_out = DATA_OUT_ALL;   // no link selected: use all
-      LOGln("Data reporting: %s, USB %s, BLE %s", data_reporting ? "ON" : "OFF",
+      replyLine(output, LOG_LEVEL_INFO, "Data reporting: %s, USB %s, BLE %s", data_reporting ? "ON" : "OFF",
             (settings.data_out & DATA_OUT_USB) ? "on" : "off", (settings.data_out & DATA_OUT_BLE) ? "on" : "off");
       break;
     case 'x':
-      LOGln("Rebooting");
-      if (audioInitialized) { audioQuiet(true, 0); codecWrite(CODEC_MUTE, 1); }
-      delay(100);
-      ESP.restart();
+      replyLine(output, LOG_LEVEL_INFO, "Rebooting");
+      scheduleReplyAction(ReplyAction::Reboot, source);
       break;
     default:
-      LOGln("Unknown command '%c', ? for help", c);
+      replyLine(output, LOG_LEVEL_ERROR, "Unknown command '%c', ? for help", c);
       break;
   }
 }
@@ -2420,11 +4133,11 @@ float stepCutoff(float fc, int direction, float minHz, float maxHz) {
 
 // F: FH/Fh high-pass, FL/Fl low-pass. Upper case: on, lower case: off.
 // No number: switch. Number: upper case sets the cutoff and switches on, lower case sets the cutoff only. + / - step the cutoff.
-void handleFilterCommand(const char *cmd) {
+void handleFilterCommand(const char *cmd, Print &output) {
   const char kind = cmd[1];
   const bool hp = (kind == 'H' || kind == 'h');
   const bool lp = (kind == 'L' || kind == 'l');
-  if (!hp && !lp) { LOGln("Usage: FH/Fh high-pass, FL/Fl low-pass, see ? for details"); return; }
+  if (!hp && !lp) { replyLine(output, LOG_LEVEL_ERROR, "Usage: FH/Fh high-pass, FL/Fl low-pass, see ? for details"); return; }
   const bool upper = (kind == 'H' || kind == 'L');
   const char *arg = cmd + 2;
   Settings next = settings;
@@ -2440,18 +4153,18 @@ void handleFilterCommand(const char *cmd) {
     fc = stepCutoff(fc, arg[0] == '+' ? +1 : -1, minHz, maxHz);
   } else {
     double v[1];
-    if (parseNumbers(arg, v, 1) != 1) { LOGln("Usage: %s[Hz], %s+, %s-", hp ? "FH/Fh" : "FL/Fl", hp ? "Fh" : "Fl", hp ? "Fh" : "Fl"); return; }
-    if (v[0] < minHz || v[0] > maxHz) { LOGln("Rejected: %s cutoff must be %.0f..%.0f Hz", hp ? "high-pass" : "low-pass", minHz, maxHz); return; }
+    if (parseNumbers(arg, v, 1) != 1) { replyLine(output, LOG_LEVEL_ERROR, "Usage: %s[Hz], %s+, %s-", hp ? "FH/Fh" : "FL/Fl", hp ? "Fh" : "Fl", hp ? "Fh" : "Fl"); return; }
+    if (v[0] < minHz || v[0] > maxHz) { replyLine(output, LOG_LEVEL_INFO, "Rejected: %s cutoff must be %.0f..%.0f Hz", hp ? "high-pass" : "low-pass", minHz, maxHz); return; }
     fc = (float)v[0];
     if (upper) en = true;
   }
-  if (!commitSettings(next)) return;
-  if (hp) LOGln("High-pass filter = %s @ %.1f Hz", settings.hp_en ? "ON" : "OFF", settings.hp_fc);
-  else    LOGln("Low-pass filter = %s @ %.1f Hz",  settings.lp_en ? "ON" : "OFF", settings.lp_fc);
+  if (!commitSettings(output, next)) return;
+  if (hp) replyLine(output, LOG_LEVEL_INFO, "High-pass filter = %s @ %.1f Hz", settings.hp_en ? "ON" : "OFF", settings.hp_fc);
+  else    replyLine(output, LOG_LEVEL_INFO, "Low-pass filter = %s @ %.1f Hz",  settings.lp_en ? "ON" : "OFF", settings.lp_fc);
 }
 
 // G: Gi hardware input gain, Go hardware output gain, Gs software gain
-void handleGainCommand(const char *cmd) {
+void handleGainCommand(const char *cmd, Print &output) {
   const char kind = cmd[1];
   const char *arg = cmd + 2;
   const bool step = ((arg[0] == '+' || arg[0] == '-') && arg[1] == '\0');
@@ -2465,211 +4178,313 @@ void handleGainCommand(const char *cmd) {
       next.in_vol = inputVolLevels[idx];
     } else if (parseNumbers(arg, v, 1) == 1 && v[0] >= 0 && v[0] <= 8 && v[0] == floor(v[0])) {
       next.in_vol = inputVolLevels[(int)v[0]];
-    } else { LOGln("Usage: Gi<0-8>, Gi+, Gi-"); return; }
+    } else { replyLine(output, LOG_LEVEL_ERROR, "Usage: Gi<0-8>, Gi+, Gi-"); return; }
   } else if (kind == 'o') {
     if (step) {
       next.out_vol = (int)clampf((float)(next.out_vol + dir * AUDIO_OUTPUT_VOLUME_STEP), 0.0f, 100.0f);
-    } else if (parseNumbers(arg, v, 1) == 1 && v[0] >= 0 && v[0] <= 100) {
-      next.out_vol = (int)lrint(v[0]);
-    } else { LOGln("Usage: Go<0-100>, Go+, Go-"); return; }
+    } else if (parseNumbers(arg, v, 1) == 1 && v[0] >= 0 && v[0] <= 100 && v[0] == floor(v[0])) {
+      next.out_vol = (int)v[0];
+    } else { replyLine(output, LOG_LEVEL_ERROR, "Usage: Go<0-100>, Go+, Go-"); return; }
   } else if (kind == 's') {
     if (step) {
       next.sw_gain = clampf(dir > 0 ? next.sw_gain * SW_GAIN_STEP_FACTOR : next.sw_gain / SW_GAIN_STEP_FACTOR, SW_GAIN_MIN, SW_GAIN_MAX);
     } else if (parseNumbers(arg, v, 1) == 1) {
       next.sw_gain = (float)v[0];
-    } else { LOGln("Usage: Gs<%.1f-%.1f>, Gs+, Gs-", SW_GAIN_MIN, SW_GAIN_MAX); return; }
+    } else { replyLine(output, LOG_LEVEL_ERROR, "Usage: Gs<%.1f-%.1f>, Gs+, Gs-", SW_GAIN_MIN, SW_GAIN_MAX); return; }
   } else {
-    LOGln("Usage: Gi (HW input gain), Go (HW output gain), Gs (software gain)");
+    replyLine(output, LOG_LEVEL_ERROR, "Usage: Gi (HW input gain), Go (HW output gain), Gs (software gain)");
     return;
   }
-  if (!commitSettings(next)) return;
-  if (kind == 's') LOGln("Software gain = %.2f", settings.sw_gain);
-  else             printCodecVolumeStatus(settings);
+  if (!commitSettings(output, next)) return;
+  if (kind == 's') replyLine(output, LOG_LEVEL_INFO, "Software gain = %.2f", settings.sw_gain);
+  else             printCodecVolumeStatus(output, LOG_LEVEL_INFO, settings);
 }
 
 // N<0|1|2> subtraction mode, Ng<x> gain on the subtracted (left, background) channel, Nb<x> bias in counts
-void handleSubtractCommand(const char *cmd) {
+void handleSubtractCommand(const char *cmd, Print &output) {
   Settings next = settings;
   double v[1];
   if (cmd[1] == 'g') {
-    if (parseNumbers(cmd + 2, v, 1) != 1) { LOGln("Usage: Ng<%.1f-%.1f>", NOISE_LEFT_SCALE_MIN, NOISE_LEFT_SCALE_MAX); return; }
+    if (parseNumbers(cmd + 2, v, 1) != 1) { replyLine(output, LOG_LEVEL_ERROR, "Usage: Ng<%.1f-%.1f>", NOISE_LEFT_SCALE_MIN, NOISE_LEFT_SCALE_MAX); return; }
     next.nc_gain = (float)v[0];
   } else if (cmd[1] == 'b') {
-    if (parseNumbers(cmd + 2, v, 1) != 1) { LOGln("Usage: Nb<%.0f..%.0f> counts", -NC_BIAS_MAX, NC_BIAS_MAX); return; }
+    if (parseNumbers(cmd + 2, v, 1) != 1) { replyLine(output, LOG_LEVEL_ERROR, "Usage: Nb<%.0f..%.0f> counts", -NC_BIAS_MAX, NC_BIAS_MAX); return; }
     next.nc_bias = (float)v[0];
   } else if (parseNumbers(cmd + 1, v, 1) == 1 && (v[0] == 0 || v[0] == 1 || v[0] == 2)) {
     next.nc_mode = (uint8_t)v[0];
-  } else { LOGln("Usage: N0 off, N1 result in both ears, N2 left original and right result; Ng<x> gain; Nb<x> bias"); return; }
-  if (commitSettings(next)) LOGln("Subtraction R-L = %s, left gain %.2f, bias %.0f",
+  } else { replyLine(output, LOG_LEVEL_ERROR, "Usage: N0 off, N1 result in both ears, N2 left original and right result; Ng<x> gain; Nb<x> bias"); return; }
+  if (commitSettings(output, next)) replyLine(output, LOG_LEVEL_INFO, "Subtraction R-L = %s, left gain %.2f, bias %.0f",
                                   settings.nc_mode == 0 ? "OFF" : settings.nc_mode == 1 ? "ON, result in both ears" : "ON, left original and right result",
                                   settings.nc_gain, settings.nc_bias);
 }
 
-// L: La audio decimation, Ln BLE name, Ls serial baud rate
-void handleLinkCommand(const char *cmd) {
+// Shared link commands and Stethoscope audio and pressure reporting controls.
+void handleLinkCommand(const char *cmd, CommandReply &output, CommandSource source) {
   Settings next = settings;
   double v[1];
-  if (cmd[1] == 'a') {
-    if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 1 || v[0] > AUDIO_DECIMATION_MAX || v[0] != floor(v[0])) {
-      LOGln("Usage: La<1-%d>", AUDIO_DECIMATION_MAX); return;
+  if (strcmp(cmd, "Li") == 0 || strcmp(cmd, "LI") == 0) {
+    next.fast_i2c = cmd[1] == 'I';
+    const uint32_t clockHz = i2cClockHz(next);
+    if (!setSharedI2cClock(clockHz)) {
+      replyLine(output, LOG_LEVEL_ERROR, "I2C clock change failed. Send i for status or Lir to restart the bus.");
+      return;
     }
-    next.audio_decim = (uint16_t)v[0];
-    if (commitSettings(next)) LOGln("Audio decimation %u, output rate %.0f lines/s per link, audio output %s", settings.audio_decim, settings.fs_khz * 1000.0f / settings.audio_decim,
-                                    settings.aud_dec ? "follows (LH)" : "stays at full rate (Lh)");
-  } else if ((cmd[1] == 'h' || cmd[1] == 'H') && cmd[2] == '\0') {   // Lh: audio output at full rate, LH: audio output follows La
-    next.aud_dec = (cmd[1] == 'H');
-    if (commitSettings(next)) LOGln("Audio output %s: %.0f Hz (La %u), save with Ps", settings.aud_dec ? "follows La (LH)" : "stays at full rate (Lh), La thins only the data line",
-                                    settings.aud_dec ? settings.fs_khz * 1000.0f / settings.audio_decim : settings.fs_khz * 1000.0f, settings.audio_decim);
+    publishSettings(next);
+    replyLine(output, LOG_LEVEL_INFO, "I2C clock set to %lu kHz. Save with Ps.", (unsigned long)(clockHz / 1000));
+  } else if (strcmp(cmd, "Lir") == 0) {
+    const bool restarted = restartSharedI2c(false);
+    const bool verified = restarted && verifySharedI2c();
+    printI2cRecovery(output, !restarted ? LOG_LEVEL_ERROR : verified ? LOG_LEVEL_INFO : LOG_LEVEL_WARN);
+  } else if (strcmp(cmd, "Lss") == 0 || strcmp(cmd, "Lbs") == 0) {
+    const bool usb = cmd[1] == 's';
+    auto &queue = usb ? usb_out_buff : ble_out_buff;
+    replyLine(output, REPLY_QUERY, "%s telemetry %s, queue %u/%u bytes, %lu lines dropped, %lu bytes accepted",
+          usb ? "USB" : "BLE", data_reporting && (settings.data_out & (usb ? DATA_OUT_USB : DATA_OUT_BLE)) ? "on" : "off",
+          (unsigned)queue.available(), (unsigned)queue.capacity(),
+          (unsigned long)(usb ? usb_lines_dropped : ble_lines_dropped),
+          (unsigned long)(usb ? usb_bytes_sent : ble_bytes_sent));
+    if (usb) {
+      replyLine(output, REPLY_QUERY, "  USB link %s, transport %s, %lu queue resets since boot",
+                usbLinkPresent ? "present" : "absent", usbHostPolling ? "ready" : "waiting",
+                (unsigned long)usbQueueResets);
+    } else {
+      replyLine(output, REPLY_QUERY, "BLE %s, %lu stall disconnects",
+            bleShutdownIncomplete ? "shutdown incomplete" : !ble_on ? "stopped" : blePeerClosing ? "closing peer" :
+            ble_subscribed ? "subscribed" : ble.isConnected() ? "connected" : "advertising",
+            (unsigned long)ble_stall_disconnects);
+      if (bleLastRecoveryError) replyLine(output, REPLY_QUERY, "BLE last recovery error: %s", bleLastRecoveryError);
+      if (ble_on) output.printBleStats(ble);
+    }
+  } else if (strcmp(cmd, "Lsr") == 0 || strcmp(cmd, "Lbr") == 0) {
+    const bool usb = cmd[1] == 's';
+    const float factor = usb ? settings.usb_decim : settings.ble_decim;
+    const float audioRate = (appMode == APP_MODE_STETHOSCOPE || appMode == APP_MODE_BOTH) ?
+        settings.fs_khz * 1000.0f / factor : 0.0f;
+    const float pressureCandidateRate = (float)settings.p_rate / settings.p_decim;
+    const float audioBlockRate = HW_KHZ(settings.fs_khz) * 1000.0f / AUDIO_BLOCK_FRAMES;
+    const float pressureRate = appMode == APP_MODE_BOTH ? fminf(pressureCandidateRate, fminf(audioRate, audioBlockRate)) :
+        appMode == APP_MODE_PRESSURE ? pressureCandidateRate / factor : 0.0f;
+    replyLine(output, REPLY_QUERY, "%s nominal with telemetry and acquisition on: %.2f audio rows/s, %.2f pressure values/s",
+          usb ? "USB" : "BLE", audioRate, pressureRate);
+  } else if (strncmp(cmd, "Lsa", 3) == 0 || strncmp(cmd, "Lba", 3) == 0) {
+    const bool usb = cmd[1] == 's';
+    auto &factor = usb ? next.usb_decim : next.ble_decim;
+    if (!cmd[3]) {
+      replyLine(output, REPLY_QUERY, "%s%u", usb ? "Lsa" : "Lba", factor);
+      return;
+    }
+    if (parseNumbers(cmd + 3, v, 1) != 1 || v[0] < 1 || v[0] > AUDIO_DECIMATION_MAX || v[0] != floor(v[0])) {
+      replyLine(output, LOG_LEVEL_ERROR, "Use Lsa<1..255> or Lba<1..255>"); return;
+    }
+    factor = static_cast<uint16_t>(v[0]);
+    publishSettings(next);
+    replyLine(output, LOG_LEVEL_INFO, "%s%u, save with Ps", usb ? "Lsa" : "Lba", factor);
+  } else if (strncmp(cmd, "Lsu", 3) == 0 || strncmp(cmd, "Lbu", 3) == 0) {
+    const bool usb = cmd[1] == 's';
+    auto &estimate = usb ? next.usb_payload_bps : next.ble_payload_bps;
+    if (!cmd[3]) {
+      replyLine(output, REPLY_QUERY, "%s%lu estimated payload bytes/s", usb ? "Lsu" : "Lbu", (unsigned long)estimate);
+      return;
+    }
+    if (parseNumbers(cmd + 3, v, 1) != 1 || v[0] < MIN_PAYLOAD_BPS || v[0] > MAX_PAYLOAD_BPS || v[0] != floor(v[0])) {
+      replyLine(output, LOG_LEVEL_ERROR, "Use Lsu or Lbu with 500..4000000 bytes/s"); return;
+    }
+    estimate = static_cast<uint32_t>(v[0]);
+    publishSettings(next);
+    replyLine(output, LOG_LEVEL_INFO, "%s%lu, save with Ps", usb ? "Lsu" : "Lbu", (unsigned long)estimate);
+  } else if (cmd[1] == 'H' || strcmp(cmd, "Lh") == 0) {
+    if (cmd[2]) {
+      if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 1 || v[0] > AUDIO_DECIMATION_MAX || v[0] != floor(v[0])) {
+        replyLine(output, LOG_LEVEL_ERROR, "Use LH or LH<1..255> for playback sample and hold, or Lh for full-rate playback"); return;
+      }
+      next.playback_decim = static_cast<uint16_t>(v[0]);
+    }
+    next.aud_dec = cmd[1] == 'H';
+    publishSettings(next);
+    if (settings.aud_dec) replyLine(output, LOG_LEVEL_INFO, "Playback LH%u: sample and hold at %.0f Hz, save with Ps", settings.playback_decim,
+                              settings.fs_khz * 1000.0f / settings.playback_decim);
+    else replyLine(output, LOG_LEVEL_INFO, "Playback Lh: full rate, save with Ps");
   } else if (cmd[1] == 's') {
-    if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 9600 || v[0] > 2000000) { LOGln("Usage: Ls<baud>, 9600..2000000"); return; }
+    if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 9600 || v[0] > 2000000 || v[0] != floor(v[0])) { replyLine(output, LOG_LEVEL_ERROR, "Usage: Ls<baud>, 9600..2000000"); return; }
     settings.serial_baud = (uint32_t)v[0];
 #if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
-    LOGln("Serial baud rate %lu stored, but native USB has no baud rate, it only matters on boards with a UART bridge", (unsigned long)settings.serial_baud);
+    replyLine(output, LOG_LEVEL_INFO, "Serial baud rate %lu stored, but native USB has no baud rate, it only matters on boards with a UART bridge", (unsigned long)settings.serial_baud);
 #else
-    LOGln("Serial baud rate %lu, save with Ps and reboot with x to apply, then reconnect the terminal at the new rate", (unsigned long)settings.serial_baud);
+    replyLine(output, LOG_LEVEL_INFO, "Serial baud rate %lu, save with Ps and reboot with x to apply, then reconnect the terminal at the new rate", (unsigned long)settings.serial_baud);
 #endif
-  } else if (cmd[1] == 'b' && cmd[2] == 's' && cmd[3] == '\0') {   // Lbs: status of the BLE library (printed on USB)
-    if (ble_on) ble.printStats(Serial);
-    else        LOGln("BLE is stopped");
   } else if ((cmd[1] == 'b' || cmd[1] == 'B') && cmd[2] == '\0') {   // Lb: BLE off, LB: BLE on
     settings.ble_en = (cmd[1] == 'B');
     if (settings.ble_en) {
       bleStart();
-      LOGln(ble_on ? "BLE started as '%s', save with Ps to start it at boot" : "BLE start failed", settings.ble_name);
+      if (ble_on) replyLine(output, LOG_LEVEL_INFO, "BLE started as '%s', save with Ps to start it at boot", settings.ble_name);
+      else replyLine(output, LOG_LEVEL_ERROR, "BLE start failed");
     } else {
-      LOGln("BLE stopped, save with Ps to keep it off after a reboot");   // before the stop: this may be the reply to a BLE command
-      bleStop();
+      replyLine(output, LOG_LEVEL_INFO, "BLE stopped, save with Ps to keep it off after a reboot");   // before the stop: this may be the reply to a BLE command
+      scheduleReplyAction(ReplyAction::StopBle, source);
     }
   } else if (cmd[1] == 'p') {   // Lp: pressure output decimation
-    if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 1 || v[0] > P_DECIM_MAX || v[0] != floor(v[0])) { LOGln("Usage: Lp<1-%d>", P_DECIM_MAX); return; }
+    if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 1 || v[0] > P_DECIM_MAX || v[0] != floor(v[0])) { replyLine(output, LOG_LEVEL_ERROR, "Usage: Lp<1-%d>", P_DECIM_MAX); return; }
     next.p_decim = (uint16_t)v[0];
-    if (commitSettings(next)) LOGln("Pressure output every %u-th reading, %.1f values per second", settings.p_decim, (float)settings.p_rate / settings.p_decim);
-  } else if (cmd[1] == 'm') {   // BLE mode, BLE is restarted if it runs
-    if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 0 || v[0] > 3 || v[0] != floor(v[0])) { LOGln("Usage: Lm0 Fast, Lm1 LowPower, Lm2 LongRange, Lm3 Balanced"); return; }
+    if (commitSettings(output, next)) replyLine(output, LOG_LEVEL_INFO, "Pressure output every %u-th reading, %.1f values per second", settings.p_decim, (float)settings.p_rate / settings.p_decim);
+  } else if (strncmp(cmd, "Lbm", 3) == 0) {
+    if (parseNumbers(cmd + 3, v, 1) != 1 || v[0] < 0 || v[0] > 3 || v[0] != floor(v[0])) { replyLine(output, LOG_LEVEL_ERROR, "Usage: Lbm0 Fast, Lbm1 LowPower, Lbm2 LongRange, Lbm3 Balanced"); return; }
     settings.ble_mode = (uint8_t)v[0];
-    LOGln("BLE mode = %s, %s", bleModeName(settings.ble_mode), ble_on ? "BLE restarts" : "save with Ps");   // before the restart: this may be the reply to a BLE command
-    if (ble_on) { bleStop(); bleStart(); }
-  } else if (cmd[1] == 't') {   // BLE transmit power
-    const bool autoPwr = (cmd[2] == 'a' && cmd[3] == '\0');
-    if (!autoPwr && (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < BLE_PWR_MIN || v[0] > BLE_PWR_MAX || v[0] != floor(v[0]))) {
-      LOGln("Usage: Lt<%d..%d dBm>, Lta = default of the BLE mode", BLE_PWR_MIN, BLE_PWR_MAX); return;
+    const bool restart = ble_on && static_cast<uint8_t>(ble.getMode()) != settings.ble_mode;
+    replyLine(output, LOG_LEVEL_INFO, "BLE mode = %s, %s", bleModeName(settings.ble_mode), restart ? "BLE restarts" : "save with Ps");
+    if (restart) scheduleReplyAction(ReplyAction::RestartBle, source);
+  } else if (strncmp(cmd, "Lbp", 3) == 0) {
+    const bool autoPwr = strcmp(cmd, "Lbpd") == 0;
+    if (!autoPwr && (parseNumbers(cmd + 3, v, 1) != 1 || v[0] < BLE_PWR_MIN || v[0] > BLE_PWR_MAX || v[0] != floor(v[0]))) {
+      replyLine(output, LOG_LEVEL_ERROR, "Usage: Lbp<%d..%d dBm>, Lbpd = default of the BLE mode", BLE_PWR_MIN, BLE_PWR_MAX); return;
     }
     settings.ble_pwr = autoPwr ? (int8_t)BLE_PWR_AUTO : (int8_t)v[0];
-    if (autoPwr) LOGln("BLE power = default of the mode, %s", ble_on ? "BLE restarts" : "save with Ps");
-    else         LOGln("BLE power = %d dBm, %s", settings.ble_pwr, ble_on ? "applied now" : "save with Ps");
-    if (ble_on && autoPwr) { bleStop(); bleStart(); }
-    else if (ble_on)       ble.setPower(settings.ble_pwr, PWR_ALL);
-  } else if (cmd[1] == 'n') {
-    const char *name = cmd + 2;
+    if (autoPwr) replyLine(output, LOG_LEVEL_INFO, "BLE power = default of the mode, %s", ble_on ? "BLE restarts" : "save with Ps");
+    else         replyLine(output, LOG_LEVEL_INFO, "BLE power = %d dBm, %s", settings.ble_pwr, ble_on ? "applied now" : "save with Ps");
+    if (ble_on && autoPwr) scheduleReplyAction(ReplyAction::RestartBle, source);
+    else if (ble_on && NimBLEDevice::setPower(settings.ble_pwr, PWR_ALL)) activeBlePower = settings.ble_pwr;
+  } else if (strncmp(cmd, "Lbn", 3) == 0) {
+    const char *name = cmd + 3;
     while (*name == ' ') name++;
-    if (!validBleName(name)) { LOGln("Usage: Ln<name>, 1..%d printable ASCII characters", BLE_NAME_MAX); return; }
-    strlcpy(settings.ble_name, name, sizeof(settings.ble_name));
-    LOGln("BLE name '%s', save with Ps; Lb then LB applies it now", settings.ble_name);
+    if (!setBleName(settings, name, output)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: Lbn<name>, 1..%u printable ASCII characters", (unsigned)BLE_NAME_MAX); return; }
+    replyLine(output, LOG_LEVEL_INFO, "BLE name '%s', save with Ps; Lb then LB applies it now", settings.ble_name);
   } else {
-    LOGln("Usage: La<n> output decimation, LH/Lh audio follows La on/off, Lb/LB BLE off/on, Lm<0-3> BLE mode, Lt<dBm> BLE power, Ln<name> BLE name, Ls<baud> serial baud rate");
+    replyLine(output, LOG_LEVEL_ERROR, "Unknown link command '%s', send ? for link and audio reporting commands", cmd);
   }
 }
 
 // Q: pressure. QF/Qf low-pass (like FL/Fl), Qc<x> calibration factor, Qz zero now (cuff open to air)
 // Upper case QF: on, lower case Qf: off. No number: switch. Number: QF<Hz> sets the cutoff and switches on, Qf<Hz> sets the cutoff only.
-void handlePressureCommand(const char *cmd) {
+void handlePressureCommand(const char *cmd, Print &output) {
   Settings next = settings;
   double v[1];
-  if (cmd[1] == 'z' && cmd[2] == '\0') {
-    if (!pressureInitialized) { LOGln("Pressure sensor not started, use m1 or m3"); return; }
-    LOGln("Zeroing, keep the cuff open to air");
-    measurePressureZero();                         // takes half a second, reports the result, restarts the low-pass
+  if (strcmp(cmd, "Qs") == 0) {
+    replyLine(output, REPLY_QUERY, "Pressure %s, Qr%u, Lp%u, Qc%.4f, low-pass %s at %.2f Hz, zero %s",
+          pressureRunning ? "running" : pressureInitialized ? "stopped" : "unavailable",
+          settings.p_rate, settings.p_decim, settings.p_cal, settings.p_lp_en ? "on" : "off",
+          settings.p_lp_fc, pressureZeroOk ? "measured" : "unverified");
+    return;
+  } else if (cmd[1] == 'z' && cmd[2] == '\0') {
+    if (!pressureInitialized) { replyLine(output, LOG_LEVEL_ERROR, "Pressure sensor not started, use m1 or m3"); return; }
+    replyLine(output, REPLY_QUERY, "Zeroing, keep the cuff open to air");
+    oledMessage("Zeroing...", "Open cuff to air");
+    measurePressureZero(output);                         // takes half a second, reports the result, restarts the low-pass
+    updateOLED = true;
     return;
   } else if (cmd[1] == 'F' || cmd[1] == 'f') {
     if (cmd[2] == '\0') {
       next.p_lp_en = (cmd[1] == 'F');
     } else {
-      if (parseNumbers(cmd + 2, v, 1) != 1) { LOGln("Usage: QF[Hz] low-pass on, Qf low-pass off, Qf<%.1f-%.1f Hz> cutoff only (maximum is 0.4 x Qr)", P_LP_FC_MIN, P_LP_FC_MAX(settings.p_rate)); return; }
+      if (parseNumbers(cmd + 2, v, 1) != 1) { replyLine(output, LOG_LEVEL_ERROR, "Usage: QF[Hz] low-pass on, Qf low-pass off, Qf<%.1f-%.1f Hz> cutoff only (maximum is 0.4 x Qr)", P_LP_FC_MIN, P_LP_FC_MAX(settings.p_rate)); return; }
       next.p_lp_fc = (float)v[0];
       if (cmd[1] == 'F') next.p_lp_en = true;
     }
   } else if (cmd[1] == 'r') {   // Qr<n>: readings per second, the low-pass cutoff is moved into the range of the new rate
     if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < P_RATE_MIN || v[0] > P_RATE_MAX || v[0] != floor(v[0])) {
-      LOGln("Usage: Qr<%d-%d> readings per second, recommended %d-%d", P_RATE_MIN, P_RATE_MAX, P_RATE_REC_MIN, P_RATE_REC_MAX); return;
+      replyLine(output, LOG_LEVEL_ERROR, "Usage: Qr<%d-%d> readings per second, recommended %d-%d", P_RATE_MIN, P_RATE_MAX, P_RATE_REC_MIN, P_RATE_REC_MAX); return;
     }
     next.p_rate = (uint8_t)v[0];
     const float fcMax = P_LP_FC_MAX(next.p_rate);
     if (next.p_lp_fc > fcMax) {
-      LOGln("Warning: the pressure low-pass cutoff %.1f Hz is above 0.4 x the new rate (%.1f Hz), it is set to %.1f Hz", next.p_lp_fc, fcMax, fcMax);
+      replyLine(output, LOG_LEVEL_WARN, "Warning: the pressure low-pass cutoff %.1f Hz is above 0.4 x the new rate (%.1f Hz), it is set to %.1f Hz", next.p_lp_fc, fcMax, fcMax);
       next.p_lp_fc = fcMax;
     }
-    if (commitSettings(next)) {
-      LOGln("Pressure rate = %u readings per second (%.1f ms apart), low-pass range 0.1 to %.1f Hz, output %.2f values per second (Lp%u), save with Ps",
+    if (commitSettings(output, next)) {
+      replyLine(output, LOG_LEVEL_INFO, "Pressure rate = %u readings per second (%.1f ms apart), low-pass range 0.1 to %.1f Hz, output %.2f values per second (Lp%u), save with Ps",
             settings.p_rate, 1000.0f / settings.p_rate, fcMax, (float)settings.p_rate / settings.p_decim, settings.p_decim);
       if (settings.p_rate < P_RATE_REC_MIN || settings.p_rate > P_RATE_REC_MAX)
-        LOGln("Warning: outside the recommended %d to %d per second", P_RATE_REC_MIN, P_RATE_REC_MAX);
+        replyLine(output, LOG_LEVEL_WARN, "Warning: outside the recommended %d to %d per second", P_RATE_REC_MIN, P_RATE_REC_MAX);
     }
     return;
   } else if (cmd[1] == 'c') {
-    if (parseNumbers(cmd + 2, v, 1) != 1) { LOGln("Usage: Qc<%.1f-%.1f>, mmHg = (reading - zero) / Qc", P_CAL_MIN, P_CAL_MAX); return; }
+    if (parseNumbers(cmd + 2, v, 1) != 1) { replyLine(output, LOG_LEVEL_ERROR, "Usage: Qc<%.1f-%.1f>, mmHg = (reading - zero) / Qc", P_CAL_MIN, P_CAL_MAX); return; }
     next.p_cal = (float)v[0];
-  } else { LOGln("Usage: QF/Qf[Hz] low-pass on/off, Qr<n> readings per second, Qc<x> calibration factor, Qz zero now"); return; }
-  if (commitSettings(next)) LOGln("Pressure low-pass %s @ %.1f Hz, calibration factor %.4f, save with Ps", settings.p_lp_en ? "ON" : "OFF", settings.p_lp_fc, settings.p_cal);
+  } else { replyLine(output, LOG_LEVEL_ERROR, "Usage: QF/Qf[Hz] low-pass on/off, Qr<n> readings per second, Qc<x> calibration factor, Qz zero now"); return; }
+  if (commitSettings(output, next)) replyLine(output, LOG_LEVEL_INFO, "Pressure low-pass %s @ %.1f Hz, calibration factor %.4f, save with Ps", settings.p_lp_en ? "ON" : "OFF", settings.p_lp_fc, settings.p_cal);
 }
 
 // a<0-3> input source, o<1|2> output line, Tl / Tr / Tn simulated tones and noise
-void handleRoutingCommand(const char *cmd) {
+void handleRoutingCommand(const char *cmd, Print &output) {
   Settings next = settings;
   double v[2];
   if (cmd[0] == 'a') {
-    if (parseNumbers(cmd + 1, v, 1) != 1 || v[0] < IN_SRC_LINE1 || v[0] > IN_SRC_TONES_NOISE || v[0] != floor(v[0])) { LOGln("Usage: a1 Line 1, a2 Line 2, a3 simulated tones, a4 simulated tones + noise"); return; }
+    if (parseNumbers(cmd + 1, v, 1) != 1 || v[0] < IN_SRC_LINE1 || v[0] > IN_SRC_TONES_NOISE || v[0] != floor(v[0])) { replyLine(output, LOG_LEVEL_ERROR, "Usage: a1 Line 1, a2 Line 2, a3 simulated tones, a4 simulated tones + noise"); return; }
     next.in_src = (uint8_t)v[0];
-    if (commitSettings(next)) LOGln("Input source = %s", settings.in_src == IN_SRC_LINE1 ? "Line 1" : settings.in_src == IN_SRC_LINE2 ? "Line 2" :
+    if (commitSettings(output, next)) replyLine(output, LOG_LEVEL_INFO, "Input source = %s", settings.in_src == IN_SRC_LINE1 ? "Line 1" : settings.in_src == IN_SRC_LINE2 ? "Line 2" :
                                                       settings.in_src == IN_SRC_TONES ? "simulated tones" : "simulated tones + white noise");
   } else if (cmd[0] == 'o') {
-    if (parseNumbers(cmd + 1, v, 1) != 1 || (v[0] != 1 && v[0] != 2)) { LOGln("Usage: o1 Line 1 (line out), o2 Line 2 (headphone)"); return; }
+    if (parseNumbers(cmd + 1, v, 1) != 1 || (v[0] != 1 && v[0] != 2)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: o1 Line 1 (line out), o2 Line 2 (headphone)"); return; }
     next.out_line = (uint8_t)v[0];
-    if (commitSettings(next)) LOGln("Output line = Line %u", settings.out_line);
+    if (commitSettings(output, next)) replyLine(output, LOG_LEVEL_INFO, "Output line = Line %u", settings.out_line);
   } else if (cmd[1] == 'n') {   // Tn<amp>
-    if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 0 || v[0] > SIM_AMP_MAX) { LOGln("Usage: Tn<0-%d> peak counts", SIM_AMP_MAX); return; }
-    next.noise_amp = (uint16_t)lrint(v[0]);
-    if (commitSettings(next)) LOGln("Simulated noise amplitude = %u", settings.noise_amp);
+    if (parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 0 || v[0] > SIM_AMP_MAX || v[0] != floor(v[0])) { replyLine(output, LOG_LEVEL_ERROR, "Usage: Tn<0-%d> peak counts", SIM_AMP_MAX); return; }
+    next.noise_amp = (uint16_t)v[0];
+    if (commitSettings(output, next)) replyLine(output, LOG_LEVEL_INFO, "Simulated noise amplitude = %u", settings.noise_amp);
   } else if (cmd[1] == 'l' || cmd[1] == 'r') {   // Tl / Tr <Hz>[,<amp>]
     const int n = parseNumbers(cmd + 2, v, 2);
     const float toneMax = SIM_TONE_HZ_MAX;
-    if (n < 1 || v[0] < SIM_TONE_HZ_MIN || v[0] > toneMax || (n == 2 && (v[1] < 0 || v[1] > SIM_AMP_MAX))) {
-      LOGln("Usage: Tl or Tr <%.0f-%.0f Hz>[,<0-%d peak counts>]", SIM_TONE_HZ_MIN, toneMax, SIM_AMP_MAX); return;
+    if (n < 1 || v[0] < SIM_TONE_HZ_MIN || v[0] > toneMax || (n == 2 && (v[1] < 0 || v[1] > SIM_AMP_MAX || v[1] != floor(v[1])))) {
+      replyLine(output, LOG_LEVEL_ERROR, "Usage: Tl or Tr <%.0f-%.0f Hz>[,<0-%d peak counts>]", SIM_TONE_HZ_MIN, toneMax, SIM_AMP_MAX); return;
     }
     if (cmd[1] == 'l') { next.tone_l_hz = (float)v[0]; if (n == 2) next.tone_l_amp = (uint16_t)lrint(v[1]); }
     else               { next.tone_r_hz = (float)v[0]; if (n == 2) next.tone_r_amp = (uint16_t)lrint(v[1]); }
-    if (commitSettings(next)) {
-      LOGln("Simulated tones: left %.1f Hz amp %u, right %.1f Hz amp %u", settings.tone_l_hz, settings.tone_l_amp, settings.tone_r_hz, settings.tone_r_amp);
+    if (commitSettings(output, next)) {
+      replyLine(output, LOG_LEVEL_INFO, "Simulated tones: left %.1f Hz amp %u, right %.1f Hz amp %u", settings.tone_l_hz, settings.tone_l_amp, settings.tone_r_hz, settings.tone_r_amp);
       const float aliasHz = SIM_TONE_ALIAS_HZ(settings.fs_khz * 1000.0f);
       if (settings.tone_l_hz > aliasHz || settings.tone_r_hz > aliasHz)
-        LOGln("Warning: a tone is above 0.45 x the sample rate (%.0f Hz), it will alias (Aa) or be removed (AA)", aliasHz);
+        replyLine(output, LOG_LEVEL_WARN, "Warning: a tone is above 0.45 x the sample rate (%.0f Hz), it will alias (Aa) or be removed (AA)", aliasHz);
     }
   } else {
-    LOGln("Usage: Tl<Hz>[,<amp>], Tr<Hz>[,<amp>], Tn<amp>");
+    replyLine(output, LOG_LEVEL_ERROR, "Usage: Tl<Hz>[,<amp>], Tr<Hz>[,<amp>], Tn<amp>");
   }
 }
 
 // P: persistence
-void handlePersistenceCommand(const char *cmd) {
-  if (cmd[2] != '\0' && !(cmd[1] == 'r' && cmd[2] >= '1' && cmd[2] <= '4' && cmd[3] == '\0')) { LOGln("Usage: Ps (save), Pl (load), Pd (print saved), Pc (clear saved), Pr or Pr1 (default configuration), Pr2 Pr3 Pr4 (other configurations)"); return; }
+void handlePersistenceCommand(const char *cmd, Print &output, CommandSource source) {
+  if (cmd[2] != '\0' && !(cmd[1] == 'r' && cmd[2] >= '1' && cmd[2] <= '4' && cmd[3] == '\0')) { replyLine(output, LOG_LEVEL_ERROR, "Usage: Ps (save), Pl (load), Pd (print saved), Pc (clear saved), Pr or Pr1 (default configuration), Pr2 Pr3 Pr4 (other configurations)"); return; }
   switch (cmd[1]) {
     case 's':
-      LOGln(saveSettings(settings) ? "Settings saved" : "Saving settings failed");
+      if (saveSettings(settings)) replyLine(output, LOG_LEVEL_INFO, "Settings saved");
+      else replyLine(output, LOG_LEVEL_ERROR, "Saving settings failed");
       break;
     case 'l': {
-      Settings next = settings;
-      if (!readSettings(next)) { LOGln("No saved settings"); break; }
-      if (commitSettings(next)) { LOGln("Settings loaded"); printSettings(settings); }
+      Settings next{};
+      const ProfileRead result = readSettings(next, output);
+      if (result != ProfileRead::Loaded) {
+        replyLine(output, LOG_LEVEL_ERROR, "%s", result == ProfileRead::Missing ? "No saved settings" :
+                  "Saved profile is invalid or unsupported");
+        break;
+      }
+      const bool run = measurement_running && next.mode != APP_MODE_OFF;
+      applyProfileDevices(next, run, false);
+      applyLogLevel(settings.log_level);
+      if (profileClock.failure || profilePressure.failure || profileAudio.failure || profileOled.failure)
+        replyLine(output, LOG_LEVEL_WARN, "Profile applied with device fallbacks. Send i for results.");
+      else
+        replyLine(output, LOG_LEVEL_INFO, "Settings loaded");
+      if (profileChangesRadio() || bleShutdownIncomplete) {
+        replyLine(output, LOG_LEVEL_INFO, "Applying saved BLE settings after this reply");
+        scheduleReplyAction(ReplyAction::ApplyProfileRadio, source);
+      } else {
+        profileRadio = {};
+      }
+      if (logGetLevel() <= LOG_LEVEL_INFO) printSettings(output, LOG_LEVEL_INFO, settings);
       break;
     }
     case 'd': {
-      Settings saved; setDefaults(saved);
-      if (!readSettings(saved)) { LOGln("No saved settings"); break; }
-      LOGln("Saved settings:");
-      printSettings(saved);
+      Settings saved{};
+      const ProfileRead result = readSettings(saved, output);
+      if (result != ProfileRead::Loaded) {
+        replyLine(output, REPLY_QUERY, "%s", result == ProfileRead::Missing ? "No saved settings" :
+                  "Saved profile is invalid or unsupported");
+        break;
+      }
+      replyLine(output, REPLY_QUERY, "Saved settings:");
+      printSettings(output, REPLY_QUERY, saved);
       break;
     }
     case 'c':
-      LOGln(clearSettings() ? "Saved settings cleared" : "Clearing settings failed");
+      if (clearSettings()) replyLine(output, LOG_LEVEL_INFO, "Saved settings cleared");
+      else replyLine(output, LOG_LEVEL_ERROR, "Clearing settings failed");
       break;
     case 'r': {   // Pr or Pr1: the default configuration, Pr2, Pr3, Pr4: the configurations of Stethoscope_Firmware.md
       // The settings, the mode, the BLE radio and the data output all follow the configuration. Nothing of what was
@@ -2682,70 +4497,69 @@ void handlePersistenceCommand(const char *cmd) {
         d.fs_khz = 4;  d.in_vol = inputVolLevels[4];
         d.hp_en = true; d.lp_en = true; d.lp_fc = 1000.0f;
         d.nc_mode = 1;
-        d.audio_decim = 2;
+        d.playback_decim = d.usb_decim = d.ble_decim = 2;
         d.p_rate = 50; d.p_lp_en = true; d.p_lp_fc = 5.0f; d.p_decim = 4;
         d.ble_en = true; d.ble_mode = 0; d.ble_pwr = 0; d.data_out = DATA_OUT_ALL;
       } else if (cfg == 3) {                       // jack microphone to the headphones, 32 kHz, no filters
         d.fs_khz = 32; d.in_src = IN_SRC_LINE2;
         d.nc_mode = 1; d.nc_gain = 0.0f;
-        d.audio_decim = 2;
+        d.playback_decim = d.usb_decim = d.ble_decim = 2;
         d.mode = APP_MODE_STETHOSCOPE;
       } else if (cfg == 4) {                       // simulated tones and noise, 8 kHz, alias filter off
         d.fs_khz = 8;  d.aa_en = false; d.in_src = IN_SRC_TONES_NOISE;
         d.tone_l_hz = 1300.0f; d.tone_l_amp = 16000;
         d.tone_r_hz = 700.0f;  d.tone_r_amp = 16000;
         d.noise_amp = 8000;
-        d.audio_decim = 1;
+        d.playback_decim = d.usb_decim = d.ble_decim = 1;
         d.mode = APP_MODE_STETHOSCOPE;
       }
-      stopMeasurement();                           // the output is muted while the settings change
-      if (commitSettings(d)) {
+      if (commitModeSettings(output, d, d.mode != APP_MODE_OFF)) {
         applyLogLevel(settings.log_level);
         data_reporting = (cfg != 1);               // the default configuration has the data stream off
-        LOGln("Configuration %d (%s) active, save with Ps", cfg, cfgName[cfg - 1]);
-        printSettings(settings);                   // before BLE restarts: this may be the reply to a BLE command
-        if (ble_on) bleStop();
-        if (settings.ble_en) bleStart();
-        measurement_running = (settings.mode != APP_MODE_OFF);
-        setAppMode(settings.mode);
+        replyLine(output, LOG_LEVEL_INFO, "Configuration %d (%s) active, save with Ps", cfg, cfgName[cfg - 1]);
+        if (logGetLevel() <= LOG_LEVEL_INFO) printSettings(output, LOG_LEVEL_INFO, settings);                   // before BLE restarts: this may be the reply to a BLE command
+        if (ble_on || settings.ble_en) scheduleReplyAction(ReplyAction::RestartBle, source);
       }
       break;
     }
     default:
-      LOGln("Usage: Ps (save), Pl (load), Pd (print saved), Pc (clear saved), Pr or Pr1 (default configuration), Pr2 Pr3 Pr4 (other configurations)");
+      replyLine(output, LOG_LEVEL_ERROR, "Usage: Ps (save), Pl (load), Pd (print saved), Pc (clear saved), Pr or Pr1 (default configuration), Pr2 Pr3 Pr4 (other configurations)");
       break;
   }
 }
 
-void handleParameterCommand(const char *cmd) {
+void handleParameterCommand(const char *cmd, CommandReply &output, CommandSource source) {
   double v[1];
   switch (cmd[0]) {
     case 'm':
-      if (parseNumbers(cmd + 1, v, 1) != 1 || (v[0] != 0 && v[0] != 1 && v[0] != 2 && v[0] != 3)) { LOGln("Usage: m0 off, m1 pressure, m2 audio, m3 both"); return; }
-      settings.mode = (uint8_t)v[0];
-      measurement_running = (settings.mode != APP_MODE_OFF);   // a mode change starts measuring, m0 stops
-      setAppMode(settings.mode);
+      if (parseNumbers(cmd + 1, v, 1) != 1 || (v[0] != 0 && v[0] != 1 && v[0] != 2 && v[0] != 3)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: m0 off, m1 pressure, m2 audio, m3 both"); return; }
+      {
+        Settings next = settings;
+        next.mode = static_cast<uint8_t>(v[0]);   // a mode change starts measuring, m0 stops
+        if (commitModeSettings(output, next, next.mode != APP_MODE_OFF))
+          replyLine(output, LOG_LEVEL_INFO, "Mode active: %s", modeName(appMode));
+      }
       break;
     case 'A':
       if (cmd[1] == 'A' || cmd[1] == 'a') {   // AA alias filter on, Aa off
-        if (cmd[2] != '\0') { LOGln("Usage: AA alias filter on, Aa off"); return; }
+        if (cmd[2] != '\0') { replyLine(output, LOG_LEVEL_ERROR, "Usage: AA alias filter on, Aa off"); return; }
         Settings next = settings;
         next.aa_en = (cmd[1] == 'A');
-        if (commitSettings(next)) {
-          LOGln("Alias filter %s (4th order low-pass at 0.4 x sample rate, for simulated input and when R1, R2, R4 drop frames), save with Ps", settings.aa_en ? "ON" : "OFF");
+        if (commitSettings(output, next)) {
+          replyLine(output, LOG_LEVEL_INFO, "Alias filter %s (4th order low-pass at 0.4 x sample rate, for simulated input and when R1, R2, R4 drop frames), save with Ps", settings.aa_en ? "ON" : "OFF");
           if (!settings.aa_en && settings.in_src < IN_SRC_TONES && settings.fs_khz >= 8)
-            LOGln("Warning: for the audio input at 8 kHz and higher the alias filter of the codec can not be turned off, aliasing above half the sample rate is not possible. Use decimation with a higher sampling rate (for example R16 with La2, LH) or R1, R2, R4 to see aliasing.");
+            replyLine(output, LOG_LEVEL_WARN, "Warning: for the audio input at 8 kHz and higher the alias filter of the codec can not be turned off, aliasing above half the sample rate is not possible. Use playback sample and hold (for example R16 with LH2), or R1, R2, R4 to see aliasing.");
         }
         break;
       }
-      if (parseNumbers(cmd + 1, v, 1) != 1 || (v[0] != 0 && v[0] != 1)) { LOGln("Usage: A0 or A1, start measuring at boot off/on"); return; }
+      if (parseNumbers(cmd + 1, v, 1) != 1 || (v[0] != 0 && v[0] != 1)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: A0 or A1, start measuring at boot off/on"); return; }
       settings.autostart = (v[0] == 1);
-      LOGln("Autostart = %s, save with Ps", settings.autostart ? "ON" : "OFF");
+      replyLine(output, LOG_LEVEL_INFO, "Autostart = %s, save with Ps", settings.autostart ? "ON" : "OFF");
       break;
     case 'z': {   // data output links: lower case switches a link off, upper case switches it on and starts the data output
       uint8_t mask = settings.data_out;
       bool report = data_reporting;
-      if (cmd[2] != '\0') { LOGln("Data reporting commands must be exactly two characters"); return; }
+      if (cmd[2] != '\0') { replyLine(output, LOG_LEVEL_ERROR, "Data reporting commands must be exactly two characters"); return; }
       switch (cmd[1]) {
         case 's': mask &= (uint8_t)~DATA_OUT_USB; break;
         case 'b': mask &= (uint8_t)~DATA_OUT_BLE; break;
@@ -2753,91 +4567,117 @@ void handleParameterCommand(const char *cmd) {
         case 'S': mask |= DATA_OUT_USB; report = true; break;
         case 'B': mask |= DATA_OUT_BLE; report = true; break;
         case 'A': mask = DATA_OUT_ALL;  report = true; break;
-        default:  LOGln("Unknown data reporting command, z[s|b|a] switch off, z[S|B|A] switch on USB, BLE, all"); return;
+        default:  replyLine(output, LOG_LEVEL_ERROR, "Unknown data reporting command, z[s|b|a] switch off, z[S|B|A] switch on USB, BLE, all"); return;
       }
       if (mask == 0) report = false;
       settings.data_out = mask;
       data_reporting = report;
-      LOGln("Data reporting: %s, USB %s, BLE %s", data_reporting ? "ON" : "OFF",
+      replyLine(output, LOG_LEVEL_INFO, "Data reporting: %s, USB %s, BLE %s", data_reporting ? "ON" : "OFF",
             (mask & DATA_OUT_USB) ? "on" : "off", (mask & DATA_OUT_BLE) ? "on" : "off");
       break;
     }
     case 'R': {   // sample rate in kHz; cutoffs are moved into the range of the new rate (tones keep their frequency)
-      if (parseNumbers(cmd + 1, v, 1) != 1 || (v[0] != 1 && v[0] != 2 && v[0] != 4 && v[0] != 8 && v[0] != 16 && v[0] != 32 && v[0] != 48)) { LOGln("Usage: R1, R2, R4, R8, R16, R32 or R48 (sample rate in kHz)"); return; }
+      if (parseNumbers(cmd + 1, v, 1) != 1 || (v[0] != 1 && v[0] != 2 && v[0] != 4 && v[0] != 8 && v[0] != 16 && v[0] != 32 && v[0] != 48)) { replyLine(output, LOG_LEVEL_ERROR, "Usage: R1, R2, R4, R8, R16, R32 or R48 (sample rate in kHz)"); return; }
       Settings next = settings;
       next.fs_khz = (uint8_t)v[0];
       const float fs = next.fs_khz * 1000.0f;
       next.hp_fc     = clampf(next.hp_fc,     HP_CUTOFF_MIN_HZ,    HP_CUTOFF_MAX_HZ(fs));
       next.lp_fc     = clampf(next.lp_fc,     LP_CUTOFF_MIN_HZ(fs), LP_CUTOFF_MAX_HZ(fs));
-      if (commitSettings(next)) {
-        LOGln("Sample rate = %u kHz (codec %u kHz, keeps every %u-th frame): high-pass %.1f Hz, low-pass %.1f Hz, data output %.0f lines/s per link (La %u), save with Ps",
-              settings.fs_khz, HW_KHZ(settings.fs_khz), HW_KHZ(settings.fs_khz) / settings.fs_khz, settings.hp_fc, settings.lp_fc, fs / settings.audio_decim, settings.audio_decim);
+      if (commitSettings(output, next)) {
+        replyLine(output, LOG_LEVEL_INFO, "Sample rate = %u kHz (codec %u kHz, keeps every %u-th frame): high-pass %.1f Hz, low-pass %.1f Hz, audio rows/s USB %.0f and BLE %.0f, save with Ps",
+              settings.fs_khz, HW_KHZ(settings.fs_khz), HW_KHZ(settings.fs_khz) / settings.fs_khz, settings.hp_fc, settings.lp_fc,
+              fs / settings.usb_decim, fs / settings.ble_decim);
         if (settings.tone_l_hz > SIM_TONE_ALIAS_HZ(fs) || settings.tone_r_hz > SIM_TONE_ALIAS_HZ(fs))
-          LOGln("Warning: a tone is above 0.45 x the sample rate (%.0f Hz), it will alias (Aa) or be removed (AA)", SIM_TONE_ALIAS_HZ(fs));
+          replyLine(output, LOG_LEVEL_WARN, "Warning: a tone is above 0.45 x the sample rate (%.0f Hz), it will alias (Aa) or be removed (AA)", SIM_TONE_ALIAS_HZ(fs));
       }
       break;
     }
-    case 'F': handleFilterCommand(cmd);      break;
-    case 'G': handleGainCommand(cmd);        break;
-    case 'N': handleSubtractCommand(cmd);    break;
+    case 'F': handleFilterCommand(cmd, output);      break;
+    case 'G': handleGainCommand(cmd, output);        break;
+    case 'N': handleSubtractCommand(cmd, output);    break;
     case 'B': {   // Bq<1-16>: quantizer bits, 16 = off
-      if (cmd[1] != 'q' || parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 1 || v[0] > 16 || v[0] != floor(v[0])) { LOGln("Usage: Bq<1-16> quantizer bits, Bq16 = off"); return; }
+      if (cmd[1] != 'q' || parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 1 || v[0] > 16 || v[0] != floor(v[0])) { replyLine(output, LOG_LEVEL_ERROR, "Usage: Bq<1-16> quantizer bits, Bq16 = off"); return; }
       Settings next = settings;
       next.q_bits = (uint8_t)v[0];
-      if (commitSettings(next)) {
-        if (settings.q_bits == 16) LOGln("Quantizer OFF (16 bit), save with Ps");
-        else LOGln("Quantizer %u bit, step %u counts, %u levels, save with Ps", settings.q_bits, 1U << (16 - settings.q_bits), 1U << settings.q_bits);
+      if (commitSettings(output, next)) {
+        if (settings.q_bits == 16) replyLine(output, LOG_LEVEL_INFO, "Quantizer OFF (16 bit), save with Ps");
+        else replyLine(output, LOG_LEVEL_INFO, "Quantizer %u bit, step %u counts, %u levels, save with Ps", settings.q_bits, 1U << (16 - settings.q_bits), 1U << settings.q_bits);
       }
       break;
     }
     case 'a':
     case 'o':
-    case 'T': handleRoutingCommand(cmd);     break;
-    case 'Q': handlePressureCommand(cmd);    break;
-    case 'L': handleLinkCommand(cmd);        break;
-    case 'P': handlePersistenceCommand(cmd); break;
+    case 'T': handleRoutingCommand(cmd, output);     break;
+    case 'Q': handlePressureCommand(cmd, output);    break;
+    case 'L': handleLinkCommand(cmd, output, source); break;
+    case 'O': {
+      if (strcmp(cmd, "Oc") == 0) {
+        replyLine(output, REPLY_QUERY, "OLED contrast Oc%u (%s)", settings.oled_contrast,
+                  oledReady && oledEnabled ? "applied" : "at next OLED power-on");
+        break;
+      }
+      if (cmd[1] != 'c' || parseNumbers(cmd + 2, v, 1) != 1 || v[0] < 0 || v[0] > 255 || v[0] != floor(v[0])) {
+        replyLine(output, LOG_LEVEL_ERROR, "Usage: O / o: OLED on / off, Oc<0-255>: contrast");
+        return;
+      }
+      Settings next = settings;
+      next.oled_contrast = (uint8_t)v[0];
+      if (commitSettings(output, next)) replyLine(output, LOG_LEVEL_INFO, "OLED contrast Oc%u, save with Ps", settings.oled_contrast);
+      break;
+    }
+    case 'P': handlePersistenceCommand(cmd, output, source); break;
     case 'l': {
       if (parseNumbers(cmd + 1, v, 1) != 1 || v[0] < LOG_LEVEL_DEBUG || v[0] > LOG_LEVEL_NONE || v[0] != floor(v[0])) {
-        LOGln("Usage: l<0-5>  0 debug, 1 info, 2 warning, 3 error, 4 critical, 5 none"); return;
+        replyLine(output, LOG_LEVEL_ERROR, "Usage: l<0-5>  0 debug, 1 info, 2 warning, 3 error, 4 critical, 5 none"); return;
       }
       settings.log_level = (uint8_t)v[0];
       applyLogLevel(settings.log_level);
-      LOGln("Log level %u", settings.log_level);
+      replyLine(output, LOG_LEVEL_INFO, "Log level %u", settings.log_level);
       break;
     }
     default:
-      LOGln("Unknown command '%s', ? for help", cmd);
+      replyLine(output, LOG_LEVEL_ERROR, "Unknown command '%s', ? for help", cmd);
       break;
   }
 }
 
-void processCommand(const char *input, CommandSource source) {
-  while (*input == ' ' || *input == '\t') input++;
-  char cmd[128];
-  size_t len = strnlen(input, sizeof(cmd) - 1);
-  memcpy(cmd, input, len);
-  cmd[len] = '\0';
-  while (len > 0 && (cmd[len - 1] == ' ' || cmd[len - 1] == '\t')) cmd[--len] = '\0';
-  if (len == 0) return;
-  logSetOutput(source == CommandSource::Ble ? (Print &)ble : (Print &)Serial);   // answer on the link the command came from
-  if (len == 1) handleGeneralCommand(cmd[0]);
-  else          handleParameterCommand(cmd);
-  logSetOutput(Serial);
+void serviceCommands(Stream &stream, LineReader<128> &reader, char *input,
+                     OutputQueue &queue, CommandSource source) {
+  if (replyAction != ReplyAction::None || queue.capacity() - queue.available() < REPLY_BYTES) return;
+  const auto result = reader.pollResult(stream, input, 128, COMMAND_BYTES_PER_PASS);
+  const bool fromBle = source == CommandSource::Ble;
+  if (result == LineReader<128>::Result::Pending ||
+      (fromBle && !bleSessionReady())) return;
+  commandReply.clear();
+  if (result == LineReader<128>::Result::Rejected) {
+    replyLine(commandReply, LOG_LEVEL_ERROR, "Invalid or oversized command. Send ? for help.");
+  } else {
+    while (*input == ' ' || *input == '\t') ++input;
+    size_t length = strlen(input);
+    while (length && (input[length - 1] == ' ' || input[length - 1] == '\t')) input[--length] = '\0';
+    if (!length) return;
+    if (length == 1) handleGeneralCommand(input[0], commandReply, source);
+    else handleParameterCommand(input, commandReply, source);
+    refreshTelemetryStreams();
+  }
+  if (!fromBle || bleSessionReady()) {
+    commandReply.enqueue(queue);
+  }
 }
 
 // Boot helper
-// Prints message and waits until timeout or user sends a character on the serial terminal
-void serialTrigger(const char* mess, int timeout) {
-  uint32_t startTime = millis();
-  Serial.println(); Serial.println(mess);
-  while ( !Serial.available() && ( (millis() - startTime) < timeout ) ) {
-    delay(500);
+// A bench build can pause briefly for the serial monitor before initialization.
+void serialTrigger(uint32_t timeout) {
+  if (timeout == 0) return;
+  LOGI("Press Enter to continue or wait %lu ms.", static_cast<unsigned long>(timeout));
+  const uint32_t startTime = millis();
+  while (!Serial.available() && millis() - startTime < timeout) {
+    firmwareDiagnostics.drain();
+    drainUsb();
+    delay(10);
   }
-  // Clear the serial input buffer
   while (Serial.available()) { Serial.read(); }
 }
-
-const char waitmsg[] = {"Enter to continue or wait 5 seconds."};
 
 // ===================== SETUP =====================
 
@@ -2851,99 +4691,128 @@ void setup() {
   Serial.setTxBufferSize(4096);   // must be before begin(), more room for the data between two passes of the main loop
 #endif
   Serial.begin(BAUDRATE);
-  logSetOutput(Serial);
+  logSetOutput(firmwareDiagnostics);
+#if AUDIO_DRIVER_LOGGIN_ACTVIE && !defined(AUDIO_DRIVER_LOGGING_IDF)
+  // The sketch reports codec errors with the shared logger and USB queue.
+  audio_driver::AudioDriverLogger.end();
+#endif
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0);
+#endif
   Serial.setTimeout(1000);      // default is 1000
-  serialTrigger(waitmsg, 5000); // give user time to open serial terminal and the cuff
-
   // Settings -------------------
   setDefaults(settings);
-  const bool loaded = readSettings(settings);
+  const ProfileRead savedProfile = readSettings(settings, firmwareDiagnostics);
+  bootLoadedProfile = savedProfile == ProfileRead::Loaded;
   applyLogLevel(settings.log_level);
 #if !defined(ARDUINO_USB_CDC_ON_BOOT) || !ARDUINO_USB_CDC_ON_BOOT   // native USB CDC has no baud rate
   if (settings.serial_baud != BAUDRATE) Serial.updateBaudRate(settings.serial_baud);
 #endif
   printWakeReason();
-  if (loaded) LOGI("Loaded saved settings");
-  else        LOGI("No saved settings, using defaults");
+  if (bootLoadedProfile) LOGI("Loaded saved settings");
+  else if (savedProfile == ProfileRead::Invalid) LOGW("Saved profile is invalid or unsupported; using defaults");
+  else LOGI("No saved settings, using defaults");
   updateFilterCoefficients();
 
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) rtc_gpio_deinit(MY_BUTTON);
   pinMode(MY_BUTTON, INPUT_PULLUP);
+  if constexpr (VBUS_SENSE_PIN >= 0) pinMode(VBUS_SENSE_PIN, INPUT);
   button_raw_state = button_state = digitalRead(MY_BUTTON);
   button_ignore_release = (button_state == LOW);      // still held from the wake up
   last_button_change_us = micros();
 
-  Wire.begin(MY_I2C_SDA, MY_I2C_SCL);              // SDA, SCL
-  Wire.setClock(MY_I2CSPEED);
-  Wire.setTimeOut(MY_I2CCLOCKSTRETCH);
+  releaseSleepPinPair(MY_I2C_SDA, MY_I2C_SCL);
+  releaseSleepPinPair(MY_MPRLS_EOC, MY_MPRLS_RST);
+#ifdef NEOPIXEL_POWER
+  restorePowerEnable(static_cast<gpio_num_t>(NEOPIXEL_POWER));
+#endif
+#ifdef PIN_I2C_POWER
+  restoreStemmaPower();
+#endif
+  applyProfileClock(settings);
 
-  // Does every part on the I2C bus answer? An address-only transfer is acknowledged by the part when it is there. A part
-  // that is missing is reported here, before its driver fails with a less obvious message. The OLED is required (the
-  // firmware stops below without it), the others are optional. The pressure sensor and the codec are only started when
-  // the mode includes them, so without this check a missing one would not be noticed in a mode that does not use it.
-  static const struct { const char *name; uint8_t addr; const char *effect; } i2cParts[4] = {
-    {"OLED display",           OLED_ADDR,         "the firmware stops"},
-    {"Battery gauge MAX17048", 0x36,              "no battery percentage and no low battery shutdown"},
+  initBatteryGauge();
+  if (batteryGaugeInitialized && !externalPowerPresent()) {
+    // Allow a new conversion after waking or disabling hibernate.
+    delay(GAUGE_WAKE_SAMPLE_MS);
+    sampleBattery();
+  }
+  bootGaugeReady = batteryGaugeInitialized;
+  if (!batteryStartupAllowed()) {
+    batteryStartupBlocked = true;
+    requestDeepSleep("Battery below startup threshold", false, true);
+    return;
+  }
+  lowBatteryWakeLock = false;
+  serialTrigger(STETHOSCOPE_BOOT_PAUSE_MS);
+
+  // Probe the other peripherals before their drivers report a less specific failure.
+  static const struct { const char *name; uint8_t addr; const char *effect; } i2cParts[] = {
     {"Pressure sensor MPRLS",  MPR_I2C_ADDRESS,   "no pressure, only the audio runs"},
     {"Audio codec ES8388",     MY_ES8388ADDR,     "no audio, only the pressure runs"}
   };
   for (const auto &part : i2cParts) {
     Wire.beginTransmission(part.addr);
-    if (Wire.endTransmission() != 0) LOGW("%s not found at I2C address 0x%02X: %s", part.name, part.addr, part.effect);
+    const bool present = Wire.endTransmission() == 0;
+    if (!present) LOGW("%s not found at I2C address 0x%02X: %s", part.name, part.addr, part.effect);
   }
 
-  if (!initOLED()) {
-    while (true) delay(100);
-  }
+  const bool run = settings.autostart && settings.mode != APP_MODE_OFF;
+  applyProfileDevices(settings, run, true);
+  bootOledDetected = oledReady;
+  if (!oledReady) LOGW("OLED unavailable, retrying in the background");
+  applyProfileRadio();
 
-  batteryGaugeInitialized = initBatteryGauge();
-
-  // BLE Serial: a background task moves the data between the BLE stack and the BLESerial buffers
-  // BLE can be switched off (Lb): no advertising, no radio activity next to the microphone preamplifier.
-  if (settings.ble_en) bleStart();
-  else                 LOGI("BLE is off (LB starts it)");
-
-  helpMenu();
-  LOGI("Booting in configured default mode");
-  measurement_running = settings.autostart && settings.mode != APP_MODE_OFF;
-  setAppMode(settings.mode);
+  LOGI("Booting in configured mode. Send ? for help.");
+  bootAudioReady = audioInitialized;
+  bootPressureReady = pressureInitialized;
+  bootBleReady = ble_on;
   awakeStartMs = millis();
 }
 
 // ===================== MAIN LOOP =====================
 
 void loop() {
+  ++foregroundPasses;
+  if (batteryStartupBlocked) {
+    if (replyAction == ReplyAction::None) {
+      const uint32_t now = millis();
+      serviceBatteryGauge(now);
+      if (batteryStartupAllowed()) ESP.restart();
+      if (!batteryGaugeSettling && now - sleepRejectedMs >= SLEEP_RETRY_MS)
+        requestDeepSleep("Battery below startup threshold", false, true);
+    }
+    firmwareDiagnostics.drain();
+    drainUsb();
+    serviceReplyAction();
+    delay(10);
+    return;
+  }
   serviceButton(micros());
-  ble_subscribed = ble_on && ble.isSubscribed();
-  if (ble_on && ble_lr.poll(ble, ble_input_buff, sizeof(ble_input_buff))) {
-    processCommand(ble_input_buff, CommandSource::Ble);
-  }
-  if (serial_lr.poll(Serial, serial_input_buff, sizeof(serial_input_buff))) {
-    processCommand(serial_input_buff, CommandSource::Usb);
-  }
+  refreshBleSession(millis());
+  refreshTelemetryStreams();
+  if (bleSessionReady()) serviceCommands(ble, ble_lr, ble_input_buff, ble_out_buff, CommandSource::Ble);
+  serviceCommands(Serial, serial_lr, serial_input_buff, usb_out_buff, CommandSource::Usb);
 
   unsigned long currentTime = millis();
 
   // ------------------------------------
 
   if (currentTime - awakeStartMs >= AUTO_SHUTOFF_MS) {
-     enterDeepSleep("Auto shutoff");
+     requestDeepSleep("Auto shutoff");
   }
-
-  // ------------------------------------
-  // Queue pressure data if data reporting is enabled (in both mode the audio task adds it to its lines)
-  if (data_reporting && measurement_running && pressureInitialized && appMode == APP_MODE_PRESSURE && newPressure) {
-    newPressure = false;
-    int n = snprintf(line, sizeof(line), "%.1f\n", pressure_mmHg);
-    queueLine(line, n);
-  } // end plot pressure
 
   // ------------------------------------
   // Read pressure data. update() returns at once when nothing is due. The driver drops bad readings and queues the good
   // ones with the time they were taken. Pressure is converted with the zero and calibration the driver holds.
   if (pressureRunning) {
+    const uint32_t pressureStartedUs = micros();
     mpr.update();
     MprSample s;
     while (mpr.pop(s)) {
+      ++pressureAccepted;
+      pressureSampleUs = s.t_us;
+      pressureSampleValid = true;
       pressureCounts = s.counts;
       // The time between two readings comes from the driver's time stamps: the loop does not run at exactly the reading
       // interval and dropped bad readings make gaps. The first reading after a start only starts the low-pass.
@@ -2964,7 +4833,27 @@ void loop() {
 
       if (++pressureDecimCount >= settings.p_decim) {   // every p_decim-th reading is output
         pressureDecimCount = 0;
-        newPressure = true;
+        if (appMode == APP_MODE_BOTH) {
+          publishPressureTelemetry(pressure_mmHg, true, s.t_us);
+        } else if (appMode == APP_MODE_PRESSURE) {
+          const auto streams = snapshotTelemetry();
+          const uint16_t factors[] = {settings.usb_decim, settings.ble_decim};
+          uint8_t due = 0;
+          for (size_t link = 0; link < 2; ++link) {
+            if (pressureLinkDecimators[link].firstDue(factors[link], streams.links & TELEMETRY_LINKS[link], 1) == 0) {
+              due |= TELEMETRY_LINKS[link];
+            }
+          }
+          if (due) {
+            const int length = snprintf(line, sizeof(line), "%.1f\n", pressure_mmHg);
+            if (length > 0 && (size_t)length < sizeof(line)) {
+              for (size_t link = 0; link < 2; ++link) {
+                if (due & TELEMETRY_LINKS[link])
+                  queueTelemetryBlock(link, line, length, streams.generation[link], PRESSURE_ROWS);
+              }
+            }
+          }
+        }
       }
       updateOLED = true;
     }
@@ -2983,6 +4872,8 @@ void loop() {
       pressureStatsPrev = st;
 
       if (mask) {
+        lastMprError = mask;
+        lastMprI2cStatus = mpr.lastI2CResult();
         pressureEpisodeBad += badNow;
         if (!pressureErrActive || (currentTime - pressureReportMs) >= PRESSURE_REPORT_MS) {
           char msg[128];
@@ -3002,74 +4893,43 @@ void loop() {
         updateOLED = true;
       }
     }
+    pressureServiceMaxUs = max(pressureServiceMaxUs, (uint32_t)(micros() - pressureStartedUs));
   } // end pressure reading
+
+  if (sharedI2cCheckPending) {
+    const bool verified = verifySharedI2c();
+    static uint32_t lastReportMs = 0;
+    const uint32_t now = millis();
+    if (lastReportMs == 0 || now - lastReportMs >= 5000) {
+      printI2cRecovery(firmwareDiagnostics, verified ? LOG_LEVEL_INFO : LOG_LEVEL_WARN);
+      lastReportMs = now;
+    }
+  }
 
   // ------------------------------------
   // Read battery level
-  if (batteryGaugeInitialized && currentTime - lastBatteryMs >= BATTERY_INTERVAL_MS) {
-    lastBatteryMs = currentTime;
-    const float pct = maxlipo.getSOC(), volt = maxlipo.getVoltage(), rate = maxlipo.getChangeRate();
-    if (!isnan(pct))     batteryPercent = clampf(pct, 0.0f, 100.0f);
-    if (isfinite(volt))  batteryVoltage = volt;
-    if (isfinite(rate))  batteryChargeRate = rate;
+  if (replyAction == ReplyAction::None && serviceBatteryGauge(millis())) {
     updateOLED = true;                              // the screens only write the display when a value changed
     static bool lowLogged = false;
     const bool low = (batteryPercent >= 0.0f && batteryPercent < BATTERY_LOW_PERCENT);
     if (low && !lowLogged) LOGW("Low battery: %.0f %%", batteryPercent);
     lowLogged = low;
 
-    // Battery empty: shut down to protect the battery and to avoid a brown-out of the 3.3 V rail. Not while a USB host is
-    // plugged in (Serial.isPlugged(), a power-only charger has no host) and not while the battery charges. The condition
-    // has to hold for BATTERY_SHUTDOWN_HOLD_MS. A voltage below 2.5 V is a gauge without battery and is ignored.
-#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 1
-    const bool usbHost = Serial.isPlugged();
-#else
-    const bool usbHost = false;                     // can not tell with this USB mode, only the charge rate is used
-#endif
-    const bool charging = isfinite(batteryChargeRate) && batteryChargeRate > 0.0f;
-    const bool empty = (batteryPercent >= 0.0f && batteryPercent <= BATTERY_SHUTDOWN_PERCENT) ||
-                       (isfinite(batteryVoltage) && batteryVoltage > 2.5f && batteryVoltage <= BATTERY_SHUTDOWN_VOLT);
-    static uint32_t emptySinceMs = 0;
-    if (!empty || usbHost || charging) {
-      emptySinceMs = 0;
-    } else if (emptySinceMs == 0) {
-      emptySinceMs = currentTime | 1UL;             // |1: never 0, 0 means "not empty"
-      LOGW("Battery empty (%.0f %%, %.2f V), shutting down in %lu s unless USB or a charger is connected", batteryPercent, batteryVoltage, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
-    } else if (currentTime - emptySinceMs >= BATTERY_SHUTDOWN_HOLD_MS) {
-      enterDeepSleep("Battery empty");
-    }
+    if (batteryNeedsShutdown(millis())) requestDeepSleep("Battery below shutdown threshold", false, true);
   } // end battery read
 
   // ------------------------------------
-  // Update the OLED display
-  if (currentTime - lastOledMs >= OLED_INTERVAL_MS) {
-    lastOledMs = currentTime;
-    if (updateOLED) {
-      updateOLED = false;
-      if (screenMode == SCREEN_BATTERY) drawBatteryScreen();
-      else                              drawStatusScreen();
-    }
-  } // end OLED update
+  serviceOled(millis());
 
   // ------------------------------------
   // Output
+  firmwareDiagnostics.drain();
+  bleDiagnostics.drain();
   drainUsb();
   drainBle();
-
-  // BLE watchdog: data is on, a client is subscribed, the BLE output buffer is at least half full and no byte went out for
-  // BLE_STALL_MS. The BLE sender is stuck (e.g. after an overload), restart BLE; the client has to connect again.
-  static uint32_t bleProgressMs = 0, bleLastBytes = 0;
-  if (!data_reporting || !ble_subscribed || ble_bytes_sent != bleLastBytes || ble_out_buff.available() < OUT_BUFFER_SIZE / 2) {
-    bleLastBytes = ble_bytes_sent;
-    bleProgressMs = currentTime;
-  } else if (currentTime - bleProgressMs > BLE_STALL_MS) {
-    LOGW("BLE transmit stalled, restarting BLE (connect the client again)");
-    bleStop();
-    bleStart();
-    ble_stall_restarts = ble_stall_restarts + 1;
-    bleLastBytes = ble_bytes_sent;
-    bleProgressMs = currentTime;
-  }
+  if (ble_on && bleSessionReady()) ble.update();
+  checkBleProgress(millis());
+  serviceReplyAction();
   delay(1);   // 1 ms tick: the idle task runs (yield() returned at once and kept this core at 100 %); everything above is fine with 1 kHz
 
 } // end loop()

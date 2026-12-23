@@ -555,11 +555,11 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "| i: show boot report, status, limits    | zB / zb: BLE telemetry on / off        |",
     "| x: reboot                              | zA / za: both links on / off           |",
     "| D12: tap to change display page        | .: toggle measurement                  |",
-    "| Hold 2 s and release to sleep          | >: start measurement                   |",
-    "| Press D12 again to wake                | <: stop measurement                    |",
-    "| l / l<0-5>: show / set logger level    | A / A0 / A1: show / disable / enable   |",
-    "|  0 debug, 1 info, 2 warning, 3 error   | acquisition autostart at boot          |",
-    "|  4 critical, 5 none                    |                                        |",
+    "|  hold 2 s and release to sleep         | >: start measurement                   |",
+    "|  press D12 again to wake               | <: stop measurement                    |",
+    "| l / l<0-5>: show / set logger level    | H: show data field headers             |",
+    "|  0 debug, 1 info, 2 warning, 3 error   | A / A0 / A1: show / disable / enable   |",
+    "|  4 critical, 5 none                    |  acquisition autostart at boot         |",
     "|========================================|========================================|",
     "| PERSISTENCE                            | MEASUREMENT MODES                      |",
     "|----------------------------------------|----------------------------------------|",
@@ -568,18 +568,18 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "| Pl: load NVS settings                  | m2: Body + Barometer, m3: GNSS only    |",
     "| Pd: print NVS settings                 | m4: Body Sensors + Barometer + GNSS    |",
     "| Pc: clear NVS settings                 | m5: Fusion, m6: Fusion + Barometer     |",
-    "| Pr, Pr1: default configuration         | m7: Fusion + Barometer + GNSS          |",
+    "| Pr: apply board defaults               | m7: Fusion + Barometer + GNSS          |",
     "|========================================|========================================|",
     "| ENGINEERING: BMI323 IMU                | ENGINEERING: BMM350 MAGNETOMETER       |",
     "|----------------------------------------|----------------------------------------|",
     "| I: show accel and gyro XYZ + norm      | M: show magnetic XYZ + norm in uT      |",
-    "| Ir<Hz>: 25/50/100/200/400 Hz           | Mr<Hz>,<avg>: rate and averaging       |",
-    "| Ia<g>,<avg>,<mode>,<bw>: accel         | 1.5625 to 400 Hz in powers of two      |",
-    "| Ig<dps>,<avg>,<mode>,<bw>: gyro        | avg: 1, 2, 4, 8                        |",
-    "| g: 2/4/8/16  dps:125/250/500/1000/2000 | 400/200/100/<=50 Hz: max avg 1/2/4/8   |",
-    "| avg: 1/2/4/8/16/32/64  bw: ODR/(2|4)   |                                        |",
-    "| mode: 3 low, 4 normal, 7 high          |                                        |",
-    "| low mode: rate x avg < 6400            |                                        |",
+    "| R<Hz>: 25/50/100/200/400 Hz            | Mr<Hz>,<avg>: rate and averaging       |",
+    "| Ia<g>,<avg>,<mode>,<bw>: accel         |  1.5625 to 400 Hz in powers of two     |",
+    "| Ig<dps>,<avg>,<mode>,<bw>: gyro        |  avg: 1, 2, 4, 8                       |",
+    "|  g: 2/4/8/16 dps:125/250/500/1000/2000 |  400/200/100/<=50 Hz: max avg 1/2/4/8  |",
+    "|  avg: 1/2/4/8/16/32/64  bw: ODR/(2|4)  |                                        |",
+    "|  mode: 3 low, 4 normal, 7 high         |                                        |",
+    "|  low mode: rate x avg < 6400           |                                        |",
     "|========================================|========================================|",
     "| ENGINEERING: BMP581 BAROMETER          | ENGINEERING: MAX-M10S GNSS             |",
     "|----------------------------------------|----------------------------------------|",
@@ -599,10 +599,10 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "|========================================|========================================|",
     "| ENGINEERING: MOTION (detects stillness, attempts velocity and postion)          |",
     "|----------------------------------------|----------------------------------------|",
-    "| T: show pose and motion state          | NED accel, gyro, velocity, position    |",
-    "| T0 / T1: motion output off / on        | Adds NED velocity/position to Fusion   |",
-    "| Tz: zero velocity and position         | Uses the current orientation           |",
-    "| Ts<g>,<deg/s>,<ms>: stillness          | Ts: show thresholds                    |",
+    "| T: show pose and motion state          | Tz: zero velocity and position         |",
+    "|  shows NED accel, gyro, vel., position |  uses the current orientation          |",
+    "| T0 / T1: motion output off / on        | Ts<g>,<deg/s>,<ms>: stillness          |",
+    "|  adds NED velocity/position to Fusion  | Ts: show thresholds                    |",
     "|========================================|========================================|",
     "| ENGINEERING: CALIBRATION  (uses WMM2025 for mag and WGS-84 for gravity)         |",
     "|----------------------------------------|----------------------------------------|",
@@ -618,16 +618,16 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "| LINK: USB                              |                                        |",
     "|----------------------------------------| Lsa / Lsa<n>: decimation 1..255        |",
     "| Ls<baud>: 9600..2000000, at boot       | Lsu / Lsu<bytes/s>: throughput est.    |",
-    "|  Native USB CDC ignores UART baud      | Lss: transport status                  |",
+    "|  ignored by native USB CDC             | Lss: transport status                  |",
     "| Lsu / Lbu: 500..4000000 bytes/s        | Lsr: show nominal row rates            |",
     "|========================================|========================================|",
-    "| LINK: BLUETOOTH                        | Lbm<0-3>: change restarts active radio |",
+    "| LINK: BLUETOOTH                        | Lbm<0-3>: BLE link mode, restarts rad  |",
     "|----------------------------------------|  0 Fast, 1 LowPower,                   |",
     "| Lb / LB: BLE stop / start (default off)|  2 LongRange, 3 Balanced (default)     |",
     "| Lbn<name>: 1-21 ASCII, next radio start| Lba / Lba<n>: decimation 1..255        |",
     "| Lbp<dBm>: TX power, -24..+9 dBm        | Lbu / Lbu<bytes/s>: throughput est.    |",
-    "| Lbpd: restore mode default power       | Lbr: show nominal row rates            |",
-    "|  Restoring from manual restarts radio  | Lbs: transport status                  |",
+    "| Lbpd: restore mode power, restarts rad |  500..4000000 bytes/s                  |",
+    "| Lbs: transport status                  | Lbr: show nominal row rates            |",
     "|========================================|========================================|",
     "| DEBUGGING                              | Lq / Lq0 / Lq1: sensor wait policy     |",
     "|----------------------------------------| Lw<0-2>: panel timeout default/1/2 ms  |",
@@ -654,8 +654,6 @@ BLESerial ble;
 bool bleOn = false;
 bool bleSubscribed = false;
 bool dataReporting = false;
-bool usbHeaderSent = false;
-bool bleHeaderSent = false;
 enum class BleChange { Idle, DrainReply, ClosePeer };
 BleChange bleChange = BleChange::Idle;
 CommandSource bleReplySource = CommandSource::Usb;
@@ -681,14 +679,14 @@ uint32_t usbGnssDropped = 0;
 uint64_t eligibleSensorRows = 0;
 
 constexpr char kBodyCsvHeader[] =
-    "# time_us,a_mag_g,ax_g,ay_g,az_g,g_mag_dps,gx_dps,gy_dps,gz_dps,mag_time_us,m_mag_ut,mx_ut,my_ut,mz_ut";
+    "time_us,a_mag_g,ax_g,ay_g,az_g,g_mag_dps,gx_dps,gy_dps,gz_dps,mag_time_us,m_mag_ut,mx_ut,my_ut,mz_ut";
 constexpr char kFusionCsvHeader[] =
-    "# time_us,roll_deg,pitch_deg,yaw_deg,moving,startup,a_mag_mps2,aN_mps2,aE_mps2,aD_mps2";
+    "time_us,roll_deg,pitch_deg,yaw_deg,moving,startup,a_mag_mps2,aN_mps2,aE_mps2,aD_mps2";
 constexpr char kBarometerCsvFields[] =
     ",baro_time_us,baro_present,pressure_abs_mbar,pressure_mbar,altitude_m,baro_temp_c,baro_zeroed";
 constexpr char kMotionCsvFields[] = ",v_mag_mps,vN_mps,vE_mps,vD_mps,p_mag_m,pN_m,pE_m,pD_m";
-constexpr char kUsbGnssHeader[] =
-    "[#] GNSS_FIELDS,rx_us,fix_valid,fix_type,satellites,utc,lat_deg,lon_deg,alt_msl_m,speed_mps,"
+constexpr char kGnssHeader[] =
+    "GNSS_FIELDS,rx_us,fix_valid,fix_type,satellites,utc,lat_deg,lon_deg,alt_msl_m,speed_mps,"
     "vel_mag_mps,vel_n_mps,vel_e_mps,vel_d_mps,hacc_m,vacc_m,sacc_mps";
 constexpr char kGnssStreamPrefix[] = "# ";
 
@@ -719,50 +717,20 @@ size_t outputRoom(const OutputQueue &queue) {
 void queueTelemetry(const char *row, size_t bufferSize, int length, uint8_t links,
                     uint32_t &usbDropped, uint32_t &bleDropped) {
   const size_t bytes = length > 0 ? static_cast<size_t>(length) : 0;
-  if ((links & kDataUsb) && usbHeaderSent) {
+  if (links & kDataUsb) {
     if (bytes == 0 || bytes >= bufferSize || outputRoom(usbOutput) < kUsbReplyBytes + bytes) {
       ++usbDropped;
     } else {
       usbOutput.push(row, bytes);
     }
   }
-  if ((links & kDataBle) && bleHeaderSent) {
+  if (links & kDataBle) {
     if (bytes == 0 || bytes >= bufferSize || outputRoom(bleOutput) < kUsbReplyBytes + bytes) {
       ++bleDropped;
     } else {
       bleOutput.push(row, bytes);
     }
   }
-}
-
-// Send the column names once when each link begins reporting or reconnects.
-void serviceHeaders(OutputQueue &queue, bool enabled, bool &sent);
-void serviceHeaders(OutputQueue &queue, bool enabled, bool &sent) {
-  if (!enabled) {
-    sent = false;
-    return;
-  }
-  if (sent) return;
-  const bool fused = modeRunsFusion(settings.mode);
-  const bool hasSensorRows = measurementRunning && modeHasMotionSensors(settings.mode);
-  const char *sensorHeader = fused ? kFusionCsvHeader : kBodyCsvHeader;
-  const size_t sensorLength = hasSensorRows ? strlen(sensorHeader) : 0;
-  const size_t barometerLength =
-      hasSensorRows && modeHasBarometer(settings.mode) ? sizeof(kBarometerCsvFields) - 1 : 0;
-  const size_t motionLength =
-      hasSensorRows && fused && settings.fusion.motionOutput ? sizeof(kMotionCsvFields) - 1 : 0;
-  const size_t gnssLength = sizeof(kUsbGnssHeader) - 1;
-  if (outputRoom(queue) < kUsbReplyBytes + sensorLength + barometerLength +
-                          motionLength + gnssLength + 2) return;
-  if (hasSensorRows) {
-    queue.push(sensorHeader, sensorLength);
-    if (barometerLength) queue.push(kBarometerCsvFields, barometerLength);
-    if (motionLength) queue.push(kMotionCsvFields, motionLength);
-    queue.push('\n');
-  }
-  queue.push(kUsbGnssHeader, gnssLength);
-  queue.push('\n');
-  sent = true;
 }
 
 FusionVector gyroInNed(FusionVector bodyGyro) {
@@ -921,6 +889,18 @@ void replyLine(Print &output, int level, const char *format, ...) {
   va_end(args);
 }
 
+void printTelemetryHeaders(Print &output) {
+  const bool hasSensors = modeHasMotionSensors(settings.mode);
+  if (hasSensors) {
+    const bool fused = modeRunsFusion(settings.mode);
+    replyLine(output, kReplyText, "%s%s%s", fused ? kFusionCsvHeader : kBodyCsvHeader,
+              modeHasBarometer(settings.mode) ? kBarometerCsvFields : "",
+              fused && settings.fusion.motionOutput ? kMotionCsvFields : "");
+  }
+  if (settings.gnssEnabled) replyLine(output, kReplyText, "%s", kGnssHeader);
+  if (!hasSensors && !settings.gnssEnabled) replyLine(output, kReplyText, "No telemetry fields in the current configuration.");
+}
+
 // Restart the sensors after a profile change and reinitialize Fusion when requested.
 bool startMotion(const Settings &requested, Print &output) {
   acquisition.stop();
@@ -1067,12 +1047,6 @@ bool setMeasurementGnss(bool on, Print &output) {
   if (gnss.requestedOn() == on || gnss.requestPower(on)) return true;
   replyLine(output, LOG_LEVEL_ERROR, on ? "Could not request GNSS power-on." : "Could not request GNSS power-off.");
   return false;
-}
-
-// Flush new headers at the next measurement boundary without dropping queued replies.
-void resetMeasurementHeaders() {
-  usbHeaderSent = false;
-  bleHeaderSent = false;
 }
 
 // Applies the motion thresholds and requires a quiet interval before declaring stillness.
@@ -1388,7 +1362,6 @@ void startBle() {
 void clearBleSession() {
   bleOutput.clear();
   bleReader.reset();
-  bleHeaderSent = false;
 }
 
 void discardBleInput(size_t limit) {
@@ -1671,14 +1644,12 @@ bool editFusionSettings(const char *command, Settings &profile) {
     profile.gravityMps2 = static_cast<float>(gravity);
     return true;
   }
-  if (strcmp(command, "FM") == 0 || strcmp(command, "Fm1") == 0 ||
-      strcmp(command, "Fm") == 0 || strcmp(command, "Fm0") == 0) {
-    next.useMagnetometer = command[1] == 'M' || command[2] == '1';
+  if (strcmp(command, "FM") == 0 || strcmp(command, "Fm") == 0) {
+    next.useMagnetometer = command[1] == 'M';
     return true;
   }
-  if (strcmp(command, "FC") == 0 || strcmp(command, "Fc1") == 0 ||
-      strcmp(command, "Fc") == 0 || strcmp(command, "Fc0") == 0) {
-    next.useCalibration = command[1] == 'C' || command[2] == '1';
+  if (strcmp(command, "FC") == 0 || strcmp(command, "Fc") == 0) {
+    next.useCalibration = command[1] == 'C';
     return true;
   }
   if (command[1] == '\0' || command[2] == '\0') return false;
@@ -1724,10 +1695,9 @@ bool doublingCode(double value, unsigned first, uint8_t lastCode, uint8_t &code)
 // Stage all fields for a command before validating the complete candidate profile.
 bool editEngineeringSettings(const char *command, Settings &next) {
   double v[4];
-  if (command[0] == 'R' || strncmp(command, "Ir", 2) == 0) {
-    const char *rateValue = command + (command[0] == 'R' ? 1 : 2);
+  if (command[0] == 'R') {
     uint8_t rate;
-    if (!parseSettingsValues(rateValue, v, 1) || !doublingCode(v[0], 25, 4, rate)) return false;
+    if (!parseSettingsValues(command + 1, v, 1) || !doublingCode(v[0], 25, 4, rate)) return false;
     next.imuOdr = BMI3_ACC_ODR_25HZ + rate;
     return true;
   }
@@ -1780,7 +1750,6 @@ bool applyProfile(const Settings &next, Print &output, CommandSource source,
   applyLocalMeasurement(output, false);
   const bool gnssApplied = setMeasurementGnss(start && settings.gnssEnabled, output);
   if (settings.mode == MeasurementMode::Gnss) measurementRunning = gnss.requestedOn();
-  resetMeasurementHeaders();
   applyLinkSettings(previous, source);
   if (!sensorsApplied) replyLine(output, LOG_LEVEL_WARN, "Link settings applied. Sensor profile was rejected.");
   return sensorsApplied && gnssApplied;
@@ -1793,7 +1762,7 @@ void handlePersistenceCommand(const char *command, Print &output, CommandSource 
   } else if (strcmp(command, "Pc") == 0) {
     if (clearSettings()) replyLine(output, LOG_LEVEL_INFO, "Saved settings cleared.");
     else replyLine(output, LOG_LEVEL_ERROR, "Clearing saved settings failed.");
-  } else if (strcmp(command, "Pr") == 0 || strcmp(command, "Pr1") == 0) {
+  } else if (strcmp(command, "Pr") == 0) {
     const bool reportSuccess = logGetLevel() <= LOG_LEVEL_INFO;
     if (applyProfile(kDefaultSettings, output, source) && reportSuccess) {
       replyLine(output, LOG_LEVEL_INFO, "Default settings applied. Send s to review.");
@@ -1815,7 +1784,7 @@ void handlePersistenceCommand(const char *command, Print &output, CommandSource 
       }
     }
   } else {
-    replyLine(output, LOG_LEVEL_ERROR, "Use Ps, Pl, Pd, Pc, Pr or Pr1.");
+    replyLine(output, LOG_LEVEL_ERROR, "Use Ps, Pl, Pd, Pc or Pr.");
   }
 }
 
@@ -1961,7 +1930,6 @@ void handleGnssCommand(const char *command, Print &output) {
     if (length > 0 && static_cast<size_t>(length) < sizeof(row)) {
       // The logger supplies the reply prefix and line ending.
       row[length - 1] = '\0';
-      replyLine(output, kReplyText, "%s", kUsbGnssHeader + (sizeof(kReplyPrefix) - 1));
       replyLine(output, kReplyText, "%s", row + (sizeof(kGnssStreamPrefix) - 1));
     }
   } else if (strcmp(command, "Gs") == 0) {
@@ -2063,7 +2031,6 @@ void handleMeasurementCommand(const char *command, Print &output) {
   settings.gnssEnabled = gnssEnabled;
   measurementRunning = start && (modeHasMotionSensors(mode) || mode == MeasurementMode::Gnss);
   const bool localReady = applyLocalMeasurement(output, true);
-  resetMeasurementHeaders();
   if (!start || localReady) replyLine(output, LOG_LEVEL_INFO, start ? "Started %s." : "Stopped %s.",
                                      measurementModeName(settings.mode));
 }
@@ -2388,23 +2355,20 @@ void printSystemInfo(Print &output) {
 }
 
 void handleTelemetryDecimation(const char *command, Print &output) {
-  const bool both = command[1] == 'a';
-  const char *argument = command + (both ? 2 : 3);
-  auto &usb = settings.links.usbDecimation;
-  auto &bluetooth = settings.bleDecimation;
+  const bool usb = command[1] == 's';
+  const char *argument = command + 3;
+  auto &factor = usb ? settings.links.usbDecimation : settings.bleDecimation;
   if (*argument) {
     double value;
     if (!parseSettingsValues(argument, &value, 1) || !(value >= 1 && value <= UINT8_MAX) ||
         std::floor(value) != value) {
-      replyLine(output, LOG_LEVEL_ERROR, "Use Lsa<1..255> or Lba<1..255>. La<1..255> sets both.");
+      replyLine(output, LOG_LEVEL_ERROR, "Use Lsa<1..255> or Lba<1..255>.");
       return;
     }
-    if (both || command[1] == 's') usb = static_cast<uint8_t>(value);
-    if (both || command[1] == 'b') bluetooth = static_cast<uint8_t>(value);
+    factor = static_cast<uint8_t>(value);
   }
   const int level = *argument ? LOG_LEVEL_INFO : kReplyText;
-  if (both || command[1] == 's') replyLine(output, level, "USB sensor decimation Lsa%u", usb);
-  if (both || command[1] == 'b') replyLine(output, level, "BLE sensor decimation Lba%u", bluetooth);
+  replyLine(output, level, "%s sensor decimation %s%u", usb ? "USB" : "BLE", usb ? "Lsa" : "Lba", factor);
 }
 
 void handlePayloadEstimate(const char *command, Print &output) {
@@ -2446,8 +2410,7 @@ void handleLinkCommand(const char *command, CommandReply &output, CommandSource 
     else if (!bleShutdownIncomplete) output.println("[#] BLE is stopped.");
   } else if (strcmp(command, "Lsr") == 0 || strcmp(command, "Lbr") == 0) {
     printNominalLinkRates(command[1] == 's', output);
-  } else if (strncmp(command, "Lsa", 3) == 0 || strncmp(command, "Lba", 3) == 0 ||
-             strncmp(command, "La", 2) == 0) {
+  } else if (strncmp(command, "Lsa", 3) == 0 || strncmp(command, "Lba", 3) == 0) {
     handleTelemetryDecimation(command, output);
   } else if (strncmp(command, "Lsu", 3) == 0 || strncmp(command, "Lbu", 3) == 0) {
     handlePayloadEstimate(command, output);
@@ -2459,8 +2422,8 @@ void handleLinkCommand(const char *command, CommandReply &output, CommandSource 
     link.bleEnabled = command[1] == 'B';
     if (bleChange != BleChange::Idle || bleOn != static_cast<bool>(link.bleEnabled)) scheduleBleChange(source);
     replyLine(output, LOG_LEVEL_INFO, "BLE %s selected. Save with Ps for boot.", link.bleEnabled ? "start" : "stop");
-  } else if (strncmp(command, "Lbn", 3) == 0 || strncmp(command, "Ln", 2) == 0) {
-    const char *name = command + (command[1] == 'b' ? 3 : 2);
+  } else if (strncmp(command, "Lbn", 3) == 0) {
+    const char *name = command + 3;
     while (*name == ' ' || *name == '\t') ++name;
     const size_t length = strlen(name);
     if (!validBleName(name, length)) {
@@ -2476,9 +2439,8 @@ void handleLinkCommand(const char *command, CommandReply &output, CommandSource 
     } else {
       replyLine(output, LOG_LEVEL_INFO, "BLE name %s. Lb then LB applies it. Ps saves it.", link.bleName);
     }
-  } else if (strncmp(command, "Lbm", 3) == 0 || strncmp(command, "Lm", 2) == 0) {
-    const char *argument = command + (command[1] == 'b' ? 3 : 2);
-    if (!parseSettingsValues(argument, &value, 1) || !(value >= 0 && value <= 3) ||
+  } else if (strncmp(command, "Lbm", 3) == 0) {
+    if (!parseSettingsValues(command + 3, &value, 1) || !(value >= 0 && value <= 3) ||
         std::floor(value) != value) {
       replyLine(output, LOG_LEVEL_ERROR, "Use Lbm0 Fast, Lbm1 LowPower, Lbm2 LongRange, or Lbm3 Balanced.");
       return;
@@ -2487,16 +2449,15 @@ void handleLinkCommand(const char *command, CommandReply &output, CommandSource 
     link.bleMode = static_cast<uint8_t>(value);
     if (restart) scheduleBleChange(source);
     replyLine(output, LOG_LEVEL_INFO, "BLE mode %s. %s", bleModeName(link.bleMode), restart ? "BLE will restart." : "Save with Ps.");
-  } else if (strncmp(command, "Lbp", 3) == 0 || strncmp(command, "Lt", 2) == 0) {
-    if (strcmp(command, "Lbpd") == 0 || strcmp(command, "Lta") == 0) {
+  } else if (strncmp(command, "Lbp", 3) == 0) {
+    if (strcmp(command, "Lbpd") == 0) {
       const bool restart = bleOn && bleActivePower != kBlePowerAuto;
       link.blePower = kBlePowerAuto;
       if (restart) scheduleBleChange(source);
       replyLine(output, LOG_LEVEL_INFO, "BLE power set to mode default. %s",
                 restart ? "BLE will restart." : "Save with Ps.");
     } else {
-      const char *argument = command + (command[1] == 'b' ? 3 : 2);
-      if (!parseSettingsValues(argument, &value, 1) || !(value >= kBlePowerMin && value <= kBlePowerMax) ||
+      if (!parseSettingsValues(command + 3, &value, 1) || !(value >= kBlePowerMin && value <= kBlePowerMax) ||
           std::floor(value) != value) {
         replyLine(output, LOG_LEVEL_ERROR, "Use Lbp<-24..9> in dBm or Lbpd for the mode default.");
         return;
@@ -2543,7 +2504,7 @@ void handleLinkCommand(const char *command, CommandReply &output, CommandSource 
     replyLine(output, command[2] ? LOG_LEVEL_INFO : kReplyText, "Sensor wait %s (%s, current session).",
                 acquisitionWaitState(),
                   acquisitionWait == AcquisitionWait::ModeDefault ? "mode default" : "bench override");
-  } else if (strcmp(command, "Lir") == 0 || strcmp(command, "Lr") == 0) {
+  } else if (strcmp(command, "Lir") == 0) {
     SensorAcquisition::ReleasedBusLevels released;
     const bool restarted = acquisition.restartBus(Wire, &released);
     if (released.sampled) {
@@ -2699,7 +2660,6 @@ void handleMotionCommand(const char *command, Print &output) {
     const bool enabled = command[1] == '1';
     if (settings.fusion.motionOutput != enabled) {
       settings.fusion.motionOutput = enabled;
-      if (modeRunsFusion(settings.mode)) resetMeasurementHeaders();
     }
     replyLine(output, LOG_LEVEL_INFO, "Motion output %s. Send Ps to save.", enabled ? "on" : "off");
   } else if (strcmp(command, "Tz") == 0) {
@@ -3006,6 +2966,7 @@ void processCommand(const char *input, CommandReply &output, CommandSource sourc
   if (input[1] == '\0') {
     switch (*input) {
       case '?': printHelp(output); return;
+      case 'H': printTelemetryHeaders(output); return;
       case 'i': printSystemInfo(output); return;
       case 's': printSettings(settings, output); return;
       case 'I': printImuSample(output); return;
@@ -3038,7 +2999,7 @@ void processCommand(const char *input, CommandReply &output, CommandSource sourc
     handleDataCommand(input, output);
     return;
   }
-  if (strncmp(input, "Oc", 2) == 0 || strncmp(input, "Lc", 2) == 0) {
+  if (strncmp(input, "Oc", 2) == 0) {
     handleOledContrast(input + 2, output);
     return;
   }
@@ -3083,7 +3044,7 @@ void processCommand(const char *input, CommandReply &output, CommandSource sourc
     return;
   }
   if (*input == 'F') {
-    if (strcmp(input, "Fs") == 0 || strcmp(input, "FS") == 0) {
+    if (strcmp(input, "Fs") == 0) {
       printFusionSettings(settings, output);
       return;
     }
@@ -3814,8 +3775,6 @@ void loop() {
     serviceCommands(ble, bleReader, bleOutput, CommandSource::Ble);
   }
   const bool measuring = measurementRunning || gnss.requestedOn();
-  serviceHeaders(usbOutput, measuring && usbDataEnabled(), usbHeaderSent);
-  serviceHeaders(bleOutput, measuring && bleDataEnabled(), bleHeaderSent);
   if (!rebootPending && !sleepPending) serviceCalibrationCapture();
   if (!calibrationCapture.exporting()) {
     firmwareDiagnostics.drain();

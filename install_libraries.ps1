@@ -66,7 +66,7 @@ function Get-ArduinoLibDir {
 $LibDir = Get-ArduinoLibDir
 
 # Keep in sync with README.md (duplicates removed).
-# Entries are "url" (folder = repository name), "url|folder" or "url|folder|tag".
+# Entries are "url" (folder = repository name), "url|folder", "url|folder|tag", or "url|folder||branch".
 # With a tag the library is pinned: that release or a newer release of the same major version is accepted (it is never
 # replaced by an older one), a clone or an update goes to the tag. This also accepts a copy from the Arduino Library
 # Manager (not a git checkout, possibly under an old folder name, see $Legacy). NimBLE-Arduino master is 3.0 with an
@@ -89,7 +89,7 @@ $Repos = @(
     "https://github.com/uutzinger/UUtzinger_ELVH",
     "https://github.com/uutzinger/Arduino_AFE44XX|UUtzinger_AFE44XX",
     "https://github.com/pschatzmann/arduino-audio-tools",
-    "https://github.com/pschatzmann/arduino-audio-driver",
+    "https://github.com/uutzinger/Arduino_AudioDriver|arduino-audio-driver||fix/es8388-standby",
     "https://github.com/uutzinger/Arduino_MPR|UUtzinger_MPR",
     "https://github.com/sparkfun/SparkFun_ICM-20948_ArduinoLibrary",
     "https://github.com/uutzinger/Arduino_BMP581|SparkFun_BMP581_Arduino_Library",
@@ -142,8 +142,8 @@ function Get-LibVersion($dir) {
     try { return [version]($m.Matches[0].Groups[1].Value.Trim()) } catch { return $null }
 }
 
-function Install-Clone($url, $dir, $tag) {
-    if ($tag) { Invoke-Git clone --quiet --depth 1 --branch $tag $url $dir | Out-Null }
+function Install-Clone($url, $dir, $ref) {
+    if ($ref) { Invoke-Git clone --quiet --depth 1 --branch $ref $url $dir | Out-Null }
     else      { Invoke-Git clone --quiet --depth 1 $url $dir | Out-Null }
     if ($script:GitOk) { $script:new++ } else { Write-Host "           clone failed"; $script:fail++ }
 }
@@ -168,6 +168,8 @@ foreach ($entry in $Repos) {
     $url  = $f[0]
     $name = if ($f.Count -gt 1) { $f[1] } else { $url.TrimEnd('/').Split('/')[-1] }
     $tag  = if ($f.Count -gt 2) { $f[2] } else { "" }
+    $branch = if ($f.Count -gt 3) { $f[3] } else { "" }
+    $ref = if ($tag) { $tag } else { $branch }
     $dir  = Join-Path $LibDir $name
 
     # Pinned library: already installed at the tag or newer (this folder or an old folder name of the same library)?
@@ -188,7 +190,7 @@ foreach ($entry in $Repos) {
     if (-not (Test-Path $dir)) {
         if ($Check) { Write-Host "[MISSING]  $name"; $new++; continue }
         Write-Host "[INSTALL]  $name"
-        Install-Clone $url $dir $tag
+        Install-Clone $url $dir $ref
         continue
     }
 
@@ -197,7 +199,7 @@ foreach ($entry in $Repos) {
             Write-Host "[REPLACE]  $name (not a git checkout, old copy moved to $name.bak)"
             if (Test-Path "$dir.bak") { Remove-Item -Recurse -Force "$dir.bak" }
             Move-Item $dir "$dir.bak"
-            Install-Clone $url $dir $tag
+            Install-Clone $url $dir $ref
         } else {
             Write-Host "[SKIP]     $name installed but not a git checkout (use -Force to replace)"
             $skip++
@@ -209,12 +211,15 @@ foreach ($entry in $Repos) {
     $upstreamRepo = switch ($name) {
         'SparkFun_BMP581_Arduino_Library' { 'sparkfun/SparkFun_BMP581_Arduino_Library' }
         'arduino-i2c-sfm3000' { 'Sensirion/arduino-i2c-sfm3000' }
+        'arduino-audio-driver' { 'pschatzmann/arduino-audio-driver' }
     }
+    $migrate = $false
     if ($upstreamRepo) {
         $forkRepo = $url -replace '^https://github\.com/', ''
         $installedOrigin = (Invoke-Git -C $dir config --get remote.origin.url) -replace '\.git$', ''
         $githubPrefix = '^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)'
-        if ($installedOrigin -match ($githubPrefix + [regex]::Escape($upstreamRepo) + '$')) {
+        $migrate = $installedOrigin -match ($githubPrefix + [regex]::Escape($upstreamRepo) + '$')
+        if ($migrate -and -not $branch) {
             $changes = Invoke-Git -C $dir status --porcelain
             if (-not $script:GitOk -or $changes -or (Invoke-Git -C $dir branch --show-current) -cne 'main') {
                 Write-Host "[SKIP]     $name needs a clean main branch to switch to the MediBrick fork"
@@ -246,11 +251,67 @@ foreach ($entry in $Repos) {
             if ($script:GitOk) { $upd++ } else { Write-Host "[FAIL]     $name could not switch to the MediBrick fork"; $fail++ }
             continue
         }
-        if ($installedOrigin -notmatch ($githubPrefix + [regex]::Escape($forkRepo) + '$')) {
+        if (-not $migrate -and $installedOrigin -notmatch ($githubPrefix + [regex]::Escape($forkRepo) + '$')) {
             Write-Host "[SKIP]     $name has a different origin. Expected $url"
             $skip++
             continue
         }
+    }
+
+    # Track an explicit branch when the required fix is awaiting an upstream merge.
+    if ($branch) {
+        $current = Invoke-Git -C $dir branch --show-current
+        $branchRef = "refs/heads/$branch"
+        $remoteRef = "refs/remotes/origin/$branch"
+        if ($Check) {
+            $remoteHead = Invoke-Git -C $dir ls-remote --exit-code $url $branchRef
+            if (-not $script:GitOk) {
+                Write-Host "[FAIL]     $name could not check $branch"; $fail++
+            } elseif (-not $migrate -and $current -ceq $branch -and ($remoteHead -split '\s+')[0] -eq (Invoke-Git -C $dir rev-parse HEAD)) {
+                Write-Host "[OK]       $name is current on $branch"; $ok++
+            } else {
+                Write-Host "[OUTDATED] $name needs the MediBrick fork's $branch branch"; $upd++
+            }
+            continue
+        }
+        $changes = Invoke-Git -C $dir status --porcelain
+        if (-not $script:GitOk -or $changes -or ($current -cne 'main' -and $current -cne $branch)) {
+            Write-Host "[SKIP]     $name needs a clean main or $branch branch"; $skip++; continue
+        }
+        Invoke-Git -C $dir fetch --quiet $url $branchRef | Out-Null
+        $forkRev = if ($script:GitOk) { Invoke-Git -C $dir rev-parse --verify 'FETCH_HEAD^{commit}' }
+        if (-not $forkRev) {
+            Write-Host "[FAIL]     $name could not fetch $branch"; $fail++; continue
+        }
+        Invoke-Git -C $dir merge-base --is-ancestor HEAD $forkRev | Out-Null
+        if (-not $script:GitOk) {
+            Write-Host "[SKIP]     $name has local commits outside $branch"; $skip++; continue
+        }
+        Invoke-Git -C $dir show-ref --verify --quiet $branchRef | Out-Null
+        $branchExists = $script:GitOk
+        if ($branchExists) {
+            Invoke-Git -C $dir merge-base --is-ancestor $branchRef $forkRev | Out-Null
+            if (-not $script:GitOk) {
+                Write-Host "[SKIP]     $name has local commits outside $branch"; $skip++; continue
+            }
+        }
+        if (-not $migrate -and $current -ceq $branch -and (Invoke-Git -C $dir rev-parse HEAD) -eq $forkRev -and
+            (Invoke-Git -C $dir rev-parse --symbolic-full-name '@{u}') -eq $remoteRef) {
+            Write-Host "[OK]       $name is current on $branch"; $ok++; continue
+        }
+        Write-Host "[UPDATE]   $name -> MediBrick fork ($branch)"
+        if ($branchExists) { Invoke-Git -C $dir switch --quiet $branch | Out-Null }
+        else { Invoke-Git -C $dir switch --quiet --no-track -c $branch $forkRev | Out-Null }
+        if ($script:GitOk) { Invoke-Git -C $dir merge --quiet --ff-only $forkRev | Out-Null }
+        if ($script:GitOk -and $migrate) { Invoke-Git -C $dir remote set-url origin $url | Out-Null }
+        if ($script:GitOk) { Invoke-Git -C $dir update-ref $remoteRef $forkRev | Out-Null }
+        if ($script:GitOk -and (Invoke-Git -C $dir rev-parse --symbolic-full-name '@{u}') -ne $remoteRef) {
+            Invoke-Git -C $dir remote set-branches --add origin $branch | Out-Null
+            if ($script:GitOk) { Invoke-Git -C $dir branch "--set-upstream-to=origin/$branch" | Out-Null }
+        }
+        if ($script:GitOk) { $upd++ }
+        else { Write-Host "[FAIL]     $name could not switch to $branch"; $fail++ }
+        continue
     }
 
     # Pinned library: must be at the tag's commit, whatever branch or release it was cloned from.
