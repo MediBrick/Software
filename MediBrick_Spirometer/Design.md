@@ -24,11 +24,11 @@ A full 128×32 OLED refresh sends 512 data bytes and takes at least 11.5 ms at 4
 
 ### SFM3300-D bench test
 
-Open [MediBrick_Spirometer_SFM3300D_Test](MediBrick_Spirometer_SFM3300D_Test/MediBrick_Spirometer_SFM3300D_Test.ino) on the Adafruit Feather ESP32-S3. The board’s 5 V flow regulator on D6 starts off. The sketch uses the Feather’s SDA and SCL pins through the Spirometer PCB’s level shifter.
+Open [MediBrick_Spirometer_SFM3300D_Test](MediBrick_Spirometer_SFM3300D_Test/MediBrick_Spirometer_SFM3300D_Test.ino) on the Adafruit Feather ESP32-S3. D12 (GPIO12) enables the 5 V supply for the flow sensor and the 5 V side of the I²C level shifter. It starts low. D9 (GPIO9) reads the button with a pull-up. The button connects D9 to GND when pressed. The ELVH pressure sensor has its own 3.3 V supply. [Feather pinout](https://learn.adafruit.com/adafruit-esp32-s3-feather/pinouts)
 
-Open USB Serial at 115200 baud. With the sensor disconnected, send `1` to enable the supply without starting I²C. Measure DC voltage between VDD and GND at the flow sensor connector. Sensirion's datasheet specifies 5.0 V ±5% (4.75–5.25 V) at the sensor. Send `0` and verify the rail is off before connecting the sensor. [SFM3300-D datasheet, section 2.1](https://sensirion.com/media/documents/8ECF0D28/62D13110/Sensirion_Datasheet_SFM3300-AW_SFM3300-D.pdf#page=3)
+Check for a short between the 5 V rail and GND with USB and battery disconnected. For the first powered check, leave the flow sensor unplugged. Open USB Serial at 115200 baud with **New Line** and send `B` to confirm the boost is off and I²C is idle. Send `B1` to drive D12 high and enable the supply. In DC voltage mode, measure between VDD and GND at the flow connector. Sensirion specifies 5.0 V ±5% (4.75–5.25 V) at the sensor. Send `B0` to drive D12 low, verify the rail stops supplying 5 V, and remove power before connecting the sensor. [SFM3300-D datasheet, section 2.1](https://sensirion.com/media/documents/8ECF0D28/62D13110/Sensirion_Datasheet_SFM3300-AW_SFM3300-D.pdf#page=3)
 
-With the sensor connected, send `1` to enable power, then `r` to initialize the sensor and start readings. The sketch prints up to 20 timestamped flow samples and one statistics line per second. Send `?` for status and help. To recover from a sensor lockup, send `0`, wait for the rail to discharge, then send `1` and `r`.
+With the sensor connected, send `B1` to enable power, then `r` to initialize the sensor and start readings. The sketch prints up to 20 timestamped flow samples and one statistics line per second. Send `?` for status and help. To recover from a sensor lockup, send `B0`, wait for the rail to discharge, then send `B1` and `r`.
 
 ### Task List Flow Driver
 
@@ -45,7 +45,7 @@ The `UUtzinger_ELVH` Arduino library uses the caller's `TwoWire` bus and returns
 
 ### ELVH pressure bench test
 
-With power off, fit the `ELVH-M100D-HRND-I-N2A4` in the **3.3 V pressure socket**. Install `UUtzinger_ELVH` with the MediBrick library installer and upload [MediBrick_Spirometer_Pressure_Test](MediBrick_Spirometer_Pressure_Test/MediBrick_Spirometer_Pressure_Test.ino) to the Adafruit Feather ESP32-S3. The sketch configures address `0x28` and a range of −100 to +100 mbar automatically. It runs `Wire` at 100 kHz. The pressure socket supplies 3.3 V by default. The sketch keeps the separate D6 flow regulator off.
+With power off, fit the `ELVH-M100D-HRND-I-N2A4` in the **3.3 V pressure socket**. Install `UUtzinger_ELVH` with the MediBrick library installer and upload [MediBrick_Spirometer_Pressure_Test](MediBrick_Spirometer_Pressure_Test/MediBrick_Spirometer_Pressure_Test.ino) to the Adafruit Feather ESP32-S3. The sketch configures address `0x28` and a range of −100 to +100 mbar automatically. It runs `Wire` at 100 kHz. The pressure socket supplies 3.3 V by default. The sketch keeps the separate D12 flow regulator off.
 
 Open USB Serial at 115200 baud. Send `?` for commands or `r` to retry initialization. The test prints pressure in mbar, internal sensor temperature in °C, and the raw counts at 10 readings per second. The once-per-second statistics report successful reads, stale frames, errors, and the most recent driver error in the interval. [Driver return codes](https://github.com/uutzinger/UUtzinger_ELVH/blob/main/API.md#return-codes)
 
@@ -62,23 +62,23 @@ Open USB Serial at 115200 baud. Send `?` for commands or `r` to retry initializa
 ## Spirometer Firmware
 
 - [x] Create the [Spirometer firmware skeleton](Spirometer_Firmware/Spirometer_Firmware.md) using Activity v2 startup, OLED and battery service, sleep, flash settings, and USB and BLE commands and queues. Use uptime and battery CSV to check both links.
-    - [ ] Verify boot, OLED, battery, USB and BLE reporting, settings persistence, and D12 sleep and wake on the Spirometer hardware.
+    - [ ] Verify boot, OLED, battery, USB and BLE reporting, settings persistence, and D9 sleep and wake on the Spirometer hardware.
 - [x] Wire the SFM3300-D driver into the firmware, report flow over USB and BLE, and show cached serial number, article number, and factory calibration in system information.
     - [ ] Verify the sensor identity, signed flow, and shared-bus poll timing in the firmware on the physical Spirometer.
 - [x] Wire the pressure driver with defaults for `ELVH-M100D-HRND-I-N2A4` and add saved address (`Qa`) and transfer function (`Qt`) settings.
     - [ ] Verify default pressure readings and the engineering settings on the physical Spirometer.
 - [x] Add pressure-only (`m1`), flow-only (`m2`), and combined (`m3`) acquisition. Save the selected mode with `Ps`.
-- [x] Add command-armed volume measurement. Integrate the signed flow against elapsed sample time, retain the standard-liter totals, and apply a user-supplied volume correction factor separately.
+- [x] Add command-started volume measurement. Integrate signed flow against elapsed sample time, track the volume extrema, and apply a user-supplied correction factor to all reported volume values.
     - [ ] Verify sensor selection with each operating mode and compare a completed capture against a known bench volume.
 
 ### Volume measurement
 
-Use `V1` to arm one capture in a flow-enabled mode. The firmware carries over the original sketch's 0.5 slm start threshold, 0.1 slm integration deadband, and 0.3 slm quiet threshold sustained for 800 ms. Use `V0` to finish manually, `V` to read the result, and `Vz` to clear it. [Original sketch](original/sketch_readV.ino) · [Firmware controls](Spirometer_Firmware/Spirometer_Firmware.md#breath-volume)
+Use `VS` to start or resume continuous integration in a flow-enabled mode, `Vs` to hold, `V` for the latest result, and `Vz` to zero the trace. A saved `VS` starts integration when flow acquisition starts on boot. Quiet intervals leave the capture running. The 0.1 slm integration deadband also qualifies the flow direction, which must persist for 20 ms before a phase changes. [Firmware controls](Spirometer_Firmware/Spirometer_Firmware.md#breath-volume)
 
-Integrate each valid flow sample with a trapezoid using the elapsed microseconds since the previous sample. The interval in minutes is `delta_us / 60000000`. For a sign change, split the interval at the interpolated zero crossing and add each part to its directional total. The original sketch's convention is negative for inhale and positive for exhale. Gaps over 20 ms interrupt a capture and preserve its partial totals. This also covers a pause or a mode change that disables flow.
+Integrate each valid flow sample with a trapezoid using `delta_us / 60000000` for the interval in minutes. The raw flow convention is positive exhalation and negative inhalation. Integrate the negative of the raw flow so inhalation raises the lung-volume trace and exhalation lowers it. At a flow reversal, include the volume at the interpolated zero crossing when updating the extrema. Gaps over 20 ms, a pause, or a mode change that disables flow interrupt a capture and preserve the partial result.
 
-The standard tidal volume is the larger of the inhale and exhale totals. `Vc<factor>` sets the multiplier for the displayed corrected tidal volume, with a default of `1.0`. The firmware retains the original totals so a factor can be applied to a held result. `Ps` persists the factor and mode.
+Tidal volume is the inhaled maximum minus the following exhaled minimum for the last completed breath. `Vc<factor>` scales the current, maximum, minimum, and tidal volume, with a default of `1.0`. The firmware retains unscaled values for recalculating a held result. `Ps` persists the factor and mode.
 
 ## Cleanup
 
-- [x] Label BMI323, BMM350, BMP581, ELVH, and SFM3300-D in the [ESP32 I²C scan](../ESP32/MediBrick_I2C_Scan/MediBrick_I2C_Scan.ino). For the Spirometer, send `s` at 115200 baud to enable the D6 boost rail before scanning. Expect `0x28` for the ELVH and `0x40` for the SFM3300-D. The scan checks for an address response. Use the pressure and flow bench sketches to verify measurements.
+- [x] Label BMI323, BMM350, BMP581, ELVH, and SFM3300-D in the [ESP32 I²C scan](../ESP32/MediBrick_I2C_Scan/MediBrick_I2C_Scan.ino). At 115200 baud, send `?` for help, `r` or `f` to scan at 100 or 400 kHz, and `+` or `-` to enable or disable the Spirometer's D12 boost and rescan. Expect `0x28` for the ELVH and `0x40` for the powered SFM3300-D. The scan checks for an address response. Use the pressure and flow bench sketches to verify measurements.

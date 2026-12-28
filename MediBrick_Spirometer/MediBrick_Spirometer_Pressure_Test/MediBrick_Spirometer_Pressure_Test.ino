@@ -5,7 +5,7 @@
 #include <UUtzinger_ELVH.h>
 #include <Wire.h>
 
-constexpr int kBoostEnablePin = 6; // Feather D6
+constexpr int kBoostEnablePin = 12; // Feather D12
 constexpr uint32_t kI2cClockHz = 100000;
 constexpr uint32_t kSampleIntervalMs = 100;
 constexpr uint32_t kReportIntervalMs = 1000;
