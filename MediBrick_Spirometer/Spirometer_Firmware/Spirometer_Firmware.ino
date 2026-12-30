@@ -362,7 +362,7 @@ bool clearSettings() {
 // The help text determines how much space each output queue reserves for replies.
 // ============================================================================
 
-constexpr char kFirmwareVersion[] = "v0.1.0-rc.2";
+constexpr char kFirmwareVersion[] = "v0.1.1";
 constexpr char kHelpBorder[] = "===================================================================================";
 constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "| GENERAL COMMANDS                       | DATA AND START/STOP                    |",

@@ -2,7 +2,7 @@
 
 The firmware uses the Activity v2 controls for startup, battery and OLED service, USB and Bluetooth Serial, saved settings, and sleep. It reports signed SFM3300-D air flow and ELVH differential pressure over USB and BLE and integrates flow to measure breath volume. [Design](../Design.md) · [Implementation and bench checklist](TaskList.md)
 
-Version v0.1.0-rc.2 adopts the shared Status and Battery layouts and sends only changed OLED regions when that reduces bus traffic. The candidate targets the 8 MB No-PSRAM Feather with Hardware CDC at 100 kHz. Reference-volume calibration and physical flow-direction verification remain open. Automatic low-battery shutdown is inactive. The bench checklist records the deferred fault-injection tests.
+Version v0.1.1 adopts the shared Status and Battery layouts and sends only changed OLED regions when that reduces bus traffic. The firmware targets the 8 MB No-PSRAM Feather with Hardware CDC at 100 kHz. Reference-volume calibration and physical flow-direction verification remain open. Automatic low-battery shutdown is inactive. The bench checklist records the deferred fault-injection tests.
 
 ## Installation and startup
 
