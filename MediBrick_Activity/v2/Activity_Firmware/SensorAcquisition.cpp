@@ -105,7 +105,7 @@ void SensorAcquisition::stopBarometer()
 
 bool SensorAcquisition::begin(TwoWire& wire, const SensorCalibration& calibration, const SensorSampling& config)
 {
-    if (ready) return true;
+    if (isReady()) return true;
     setupOperation = nullptr;
     setupStatus = 0;
     calibration_ = calibration;
@@ -119,38 +119,51 @@ bool SensorAcquisition::begin(TwoWire& wire, const SensorCalibration& calibratio
         return setupFailure("sensor axis map");
     }
     if (!startBus(wire)) return setupFailure("I2C initialization", BMI3_E_COM_FAIL);
-    if (!initializeSensors(wire, config)) return false;
-
-    imuIrq.count = stats_.imuEdges;
-    imuIrq.timeUs = 0;
-    magIrq.count = stats_.magEdges;
-    magIrq.timeUs = 0;
-    pinMode(Board::Bmi323::kDataReady, INPUT);
-    pinMode(Board::Bmm350::kDataReady, INPUT);
-    attachInterruptArg(digitalPinToInterrupt(Board::Bmi323::kDataReady), onImuReady, this, RISING);
-    attachInterruptArg(digitalPinToInterrupt(Board::Bmm350::kDataReady), onMagReady, this, RISING);
-    ready = checkSetup("BMM350 enable INT", magnetometer.setDataReadyOutput(true)) &&
-            checkSetup("BMI323 enable INT1", imu.setDataReadyOutput(true));
-    if (!ready)
+    imuReady = initializeImu(wire, config.imu);
+    if (imuReady)
     {
-        detachInterrupt(digitalPinToInterrupt(Board::Bmi323::kDataReady));
-        detachInterrupt(digitalPinToInterrupt(Board::Bmm350::kDataReady));
-        imu.setDataReadyOutput(false);
-        magnetometer.setDataReadyOutput(false);
+        imuIrq.count = stats_.imuEdges;
+        imuIrq.timeUs = 0;
+        pinMode(Board::Bmi323::kDataReady, INPUT);
+        attachInterruptArg(digitalPinToInterrupt(Board::Bmi323::kDataReady), onImuReady, this, RISING);
+        imuReady = checkSetup("BMI323 enable INT1", imu.setDataReadyOutput(true));
+        if (!imuReady) detachInterrupt(digitalPinToInterrupt(Board::Bmi323::kDataReady));
     }
-    return ready;
+
+    const char* imuFailure = setupOperation;
+    const int8_t imuStatus = setupStatus;
+    if (imuFailure) imuSetupError = {imuFailure, imuStatus};
+    setupOperation = nullptr;
+    setupStatus = 0;
+    magReady = initializeMagnetometer(wire, config);
+    if (magReady)
+    {
+        magIrq.count = stats_.magEdges;
+        magIrq.timeUs = 0;
+        pinMode(Board::Bmm350::kDataReady, INPUT);
+        attachInterruptArg(digitalPinToInterrupt(Board::Bmm350::kDataReady), onMagReady, this, RISING);
+        magReady = checkSetup("BMM350 enable INT", magnetometer.setDataReadyOutput(true));
+        if (!magReady) detachInterrupt(digitalPinToInterrupt(Board::Bmm350::kDataReady));
+    }
+    if (setupOperation) magSetupError = {setupOperation, setupStatus};
+    if (imuFailure) setupFailure(imuFailure, imuStatus);
+    return isReady();
 }
 
 void SensorAcquisition::stop()
 {
-    if (ready)
+    if (imuReady)
     {
         detachInterrupt(digitalPinToInterrupt(Board::Bmi323::kDataReady));
-        detachInterrupt(digitalPinToInterrupt(Board::Bmm350::kDataReady));
         imu.setDataReadyOutput(false);
+    }
+    if (magReady)
+    {
+        detachInterrupt(digitalPinToInterrupt(Board::Bmm350::kDataReady));
         magnetometer.setDataReadyOutput(false);
     }
-    ready = false;
+    imuReady = false;
+    magReady = false;
     imuPending = false;
     magPending = false;
     latestMag = {};
@@ -164,6 +177,7 @@ SensorAcquisition::SleepStatus SensorAcquisition::prepareForDeepSleep(TwoWire& w
     // After an ordinary measurement stop, the sensor may still be sampling.
     if (imuInitialized)
     {
+        const int8_t interruptStatus = imu.setDataReadyOutput(false);
         UUtzinger_BMI323::Sampling sampling{};
         status.imu = imu.getSampling(sampling);
         if (status.imu == BMI3_OK)
@@ -179,14 +193,22 @@ SensorAcquisition::SleepStatus SensorAcquisition::prepareForDeepSleep(TwoWire& w
                                          sampling.gyro.gyr_mode != BMI3_GYR_MODE_DISABLE))
                 status.imu = BMI3_E_INVALID_INPUT;
         }
+        if (status.imu == BMI3_OK) status.imu = interruptStatus;
     }
-    if (magInitialized) status.magnetometer = suspendBmm350(wire);
+    if (magInitialized) {
+        const int8_t interruptStatus = magnetometer.setDataReadyOutput(false);
+        status.magnetometer = suspendBmm350(wire);
+        if (status.magnetometer == BMM350_OK) status.magnetometer = interruptStatus;
+    }
 
     if (barometerReady) detachInterrupt(digitalPinToInterrupt(Board::Bmp581::kDataReady));
     barometerReady = false;
     barometerValid = false;
     if (barometerInitialized)
     {
+        BMP581_InterruptConfig interrupt{};
+        interrupt.enable = BMP5_INTR_DISABLE;
+        const int8_t interruptStatus = barometer.setInterruptConfig(&interrupt);
         status.barometer = barometer.setMode(BMP5_POWERMODE_DEEP_STANDBY);
         if (status.barometer == BMP5_OK)
         {
@@ -196,15 +218,15 @@ SensorAcquisition::SleepStatus SensorAcquisition::prepareForDeepSleep(TwoWire& w
                 status.barometer = BMP5_E_INVALID_POWERMODE;
         }
         if (status.barometer != BMP5_OK) barometer.setMode(BMP5_POWERMODE_STANDBY);
+        else status.barometer = interruptStatus;
     }
     return status;
 }
 
 bool SensorAcquisition::service()
 {
-    if (!ready) return false;
-    serviceMagnetometer();
-    return serviceImu();
+    if (magReady) serviceMagnetometer();
+    return imuReady && serviceImu();
 }
 
 void SensorAcquisition::serviceBarometer()
@@ -282,7 +304,7 @@ const char* SensorAcquisition::failedBarometerOperation() const
 { return baroSetupOperation; }
 
 bool SensorAcquisition::isReady() const
-{ return ready; }
+{ return imuReady && magReady; }
 
 const char* SensorAcquisition::failedOperation() const
 { return setupOperation; }
@@ -324,10 +346,19 @@ bool SensorAcquisition::startBus(TwoWire &wire)
     return busReady;
 }
 
+bool SensorAcquisition::stopBus(TwoWire& wire)
+{
+    if (busReady && !wire.end()) {
+        busClockConfirmed = false;
+        return false;
+    }
+    busReady = false;
+    return true;
+}
+
 bool SensorAcquisition::restartBus(TwoWire& wire, ReleasedBusLevels* released)
 {
-    const bool stopped = !busReady || wire.end();
-    busReady = false;
+    const bool stopped = stopBus(wire);
     if (stopped && released)
     {
         // Sample the lines with the controller detached and weak pull-ups enabled.
@@ -445,10 +476,9 @@ SensorAcquisition::ReadyEvent SensorAcquisition::snapshot(const volatile ReadyEv
     return copy;
 }
 
-// Program both sensor profiles and verify the effective settings before enabling interrupts.
-bool SensorAcquisition::initializeSensors(TwoWire& wire, const SensorSampling& config)
+// Verify effective sensor settings before enabling their interrupts.
+bool SensorAcquisition::initializeImu(TwoWire& wire, const UUtzinger_BMI323::Sampling& requested)
 {
-    const auto& requested = config.imu;
     UUtzinger_BMI323::Sampling effective{};
     if (!checkSetup("BMI323 begin", imu.begin(wire, Board::Bmi323::kAddress))) return false;
     imuInitialized = true;
@@ -466,6 +496,11 @@ bool SensorAcquisition::initializeSensors(TwoWire& wire, const SensorSampling& c
         return setupFailure("BMI323 sampling readback differs from requested settings");
     }
 
+    return true;
+}
+
+bool SensorAcquisition::initializeMagnetometer(TwoWire& wire, const SensorSampling& config)
+{
     const auto expectedRate = config.magRate;
     const auto expectedAveraging = config.magAverage;
     bmm350_data_rates rate{};

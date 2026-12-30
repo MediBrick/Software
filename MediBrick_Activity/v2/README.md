@@ -1,10 +1,10 @@
 ## Activity Brick v2 Driver and Firmware
 
-See the [board and driver specifications](Specifications.md) and [development tasks](TaskList.md). Install the Arduino libraries with the [Bash](../../install_libraries.sh) or [PowerShell](../../install_libraries.ps1) script in the repository root.
+See the [board and driver specifications](Specifications.md) and [development tasks](Activity_Firmware/TaskList.md). Install the Arduino libraries with the [Bash](../../install_libraries.sh) or [PowerShell](../../install_libraries.ps1) script in the repository root.
 
 ### Activity firmware
 
-Activity_Firmware uses the same BMI323 and BMM350 acquisition as the bench sketch. Each sketch keeps its Fusion functions in its own `.ino` and reads the pin and sampling settings from the [shared board profile](ActivityBrickV2Board.h). USB Serial accepts `?` for help and `i` for setup and sample status. See the [firmware instructions](Activity_Firmware/Activity_Firmware.md) and [firmware tasks](TaskList.md#activity_firmware).
+Activity_Firmware uses the same BMI323 and BMM350 acquisition as the bench sketch. Each sketch keeps its Fusion functions in its own `.ino` and reads the pin and sampling settings from the [shared board profile](ActivityBrickV2Board.h). USB Serial accepts `?` for help and `i` for setup and sample status. See the [firmware instructions](Activity_Firmware/Activity_Firmware.md) and [firmware tasks](Activity_Firmware/TaskList.md#activity_firmware).
 
 ### BMI323 IMU
 

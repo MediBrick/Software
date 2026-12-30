@@ -2,7 +2,7 @@
 
 The firmware uses the Activity v2 controls for startup, battery and OLED service, USB and Bluetooth Serial, saved settings, and sleep. It reports signed SFM3300-D air flow and ELVH differential pressure over USB and BLE and integrates flow to measure breath volume. [Design](../Design.md) · [Implementation and bench checklist](TaskList.md)
 
-The v0.1.0-rc.1 bench candidate targets the 8 MB No-PSRAM Feather with Hardware CDC at 100 kHz. Reference-volume calibration and physical flow-direction verification remain open. Automatic low-battery shutdown is inactive. The bench checklist records the deferred fault-injection tests.
+Version v0.1.0-rc.2 adopts the shared Status and Battery layouts and sends only changed OLED regions when that reduces bus traffic. The candidate targets the 8 MB No-PSRAM Feather with Hardware CDC at 100 kHz. Reference-volume calibration and physical flow-direction verification remain open. Automatic low-battery shutdown is inactive. The bench checklist records the deferred fault-injection tests.
 
 ## Installation and startup
 
@@ -113,7 +113,7 @@ The SFM3300-D histogram counts gaps between successive accepted samples in six r
 
 The Panel section of `i` reports the MAX17048 and OLED service attempt counts, total time, and longest attempt separately. The timing includes failed foreground transfers. Initialization and explicit device commands are reported separately through their error counters. Take two `i` snapshots to compare attempt counts and total service time over a test window. The maxima cover the boot session and survive `Lir`.
 
-At 100 kHz, starting a volume capture limits OLED data writes to six payload bytes per transaction until capture ends. The foreground can poll flow between writes, and the battery gauge keeps its normal cadence. The usual 12-byte OLED limit applies outside capture and at 400 kHz. Shared sensor reads use a 5 ms Wire timeout. Foreground panel transfers temporarily use 2 ms at 100 kHz or 1 ms at 400 kHz. Use the flow gap histogram to check the combined workload during a reference-volume capture.
+At 100 kHz, starting a volume capture limits OLED data writes to six payload bytes per transaction until capture ends. The foreground can poll flow between OLED transactions, and the battery gauge keeps its normal cadence. The OLED skips unchanged regions and uses a bounded full refresh when most of the display changes or after recovery. The `i` report counts successfully sent OLED frame I²C bytes since boot, including address and control overhead. The usual 12-byte OLED limit applies outside capture and at 400 kHz. Shared sensor reads use a 5 ms Wire timeout. Foreground panel transfers temporarily use 2 ms at 100 kHz or 1 ms at 400 kHz. Use the flow gap histogram to check the combined workload during a reference-volume capture.
 
 If sustained read failures put either sensor into retry backoff, `i` shows that state and the last read error. USB diagnostics warn once per observed outage, with at least five seconds between warnings for each sensor, and log recovery after fresh readings resume. Brief failures still count in `i` at every log level.
 
@@ -135,7 +135,7 @@ Save `VS` with `Ps` to start a new zeroed trace when flow acquisition starts aft
 
 ## Display and sleep
 
-The OLED starts on the Status page after boot or D9 wake. Tap D9 to cycle through Status, Measurement, and Battery. Status shows the wake source, requested acquisition mode, USB and BLE readiness, and battery level. Measurement shows cached sensor values or the live or held volume result. Battery shows charge, voltage, and charge or discharge trend. The gauge refreshes roughly every five seconds. It publishes all three values together, discards freshness on a failed transfer, and expires the reading after 10 seconds.
+The OLED starts on the Status page after boot or D9 wake. Tap D9 to cycle through Status, Measurement, and Battery. Status shows the selected mode and live acquisition state, battery level, USB and BLE readiness, and flow and pressure health. The last row shows a low-battery warning, a current reading, or an operating detail. Send `i` for the wake source. Measurement shows cached sensor values or the live or held volume result. On the Battery page, the battery icon fills with the state of charge. The left bar shows discharge and the right bar shows charge, with full scale at 10% per hour. The page also shows the signed rate, voltage, percentage, and a low-battery warning below 10%. The gauge refreshes roughly every five seconds. It publishes all three values together, discards freshness on a failed transfer, and expires the reading after 10 seconds.
 
 `o` blanks the display while leaving STEMMA QT power on and the I²C bus available to the sensors and gauge. The session's display choice and configured contrast survive `Lir` or a canceled sleep.
 

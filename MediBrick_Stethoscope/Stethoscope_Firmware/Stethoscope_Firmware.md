@@ -1,7 +1,9 @@
-# MediBrick Stethoscope and Blood Pressure Firmware (v1.6)
+# MediBrick Stethoscope and Blood Pressure Firmware (v1.7)
 
 Firmware for the ESP32-S3 Feather (Thing Plus C also supported) with the ES8388 audio codec, MPRLS pressure sensor, SSD1306 OLED, MAX17048 battery gauge, a button and Bluetooth serial.
 Design decisions, the command map and the hardware test tables are in [Design.md](Design.md).
+
+Version v1.7 adopts the shared Status and Battery layouts, adds a dedicated large cuff-pressure page, and sends changed OLED regions in bounded transfers.
 
 ## Contents
 
@@ -66,7 +68,9 @@ By default the board runs in mode 3 (audio and pressure). The pressure is zeroed
 
 The firmware checks the gauge before starting acquisition or BLE. There is no default serial-monitor pause. A bench build can set `STETHOSCOPE_BOOT_PAUSE_MS` to delay peripheral initialization after the battery check. If the OLED is unavailable at boot, the firmware continues and retries it every five seconds. Use `i` to review the boot and live peripheral results.
 
-The OLED returns to the Status page on wake. Changed screens are sent in 12-byte data bursts at the selected I²C speed, one burst per foreground pass, with a 3 ms timeout per transfer. The Status page labels stale or unavailable pressure, and the Battery page indicates when its cached reading is stale or unavailable. Use `i` to inspect OLED transfer timing and the last recorded failure.
+The OLED starts on Status at cold boot and on wake. Status shows the mode and run state, battery, USB and BLE readiness, and audio and cuff-pressure health. In Pressure or Both mode, the next button tap opens Cuff Pressure with large digits when the reading is fresh. The next page is Battery, with charge percentage, voltage, signed rate, and a low-battery warning. In Audio and Off modes, Status advances directly to Battery.
+
+The OLED skips unchanged regions and sends at most one address command or 12-byte data burst per foreground pass, with a 3 ms timeout per transfer. Use `i` to inspect successfully sent OLED frame I²C bytes, transfer timing, and the last recorded failure.
 
 `Li` selects 100 kHz, the default for factory presets and older saved settings. `LI` selects 400 kHz. Both commands apply immediately to the shared bus. Use `Ps` to save the speed for `Pl` and the next boot. Use `i` to see the controller clock and selected speed.
 

@@ -7,6 +7,8 @@ Sketch: [Temperature_Firmware.ino](Temperature_Firmware.ino)
 
 The current development target is the SparkFun Thing Plus ESP32-C5. The original sketch and command set are available in the [legacy firmware](../Temperature_Firmware_legacy/Temperature_Firmware_legacy.md).
 
+Version 2.0.1 adopts the shared Status and Battery layouts, opens on Status at cold boot, and sends OLED address and data writes in separate foreground passes.
+
 ## Device information
 
 ### Supported boards
@@ -109,8 +111,8 @@ Loop and CPU sampling runs about every 500 ms. The report uses intervals that en
 
 The MAX17048 battery gauge stays on the shared I²C bus whenever the firmware is awake, including when acquisition is stopped. The optional 128×32 SSD1306 OLED at address `0x3C` shares the STEMMA QT or Qwiic bus. `o` turns off the panel and its charge pump for the current session. `O` restores the current page and selected contrast. Gauge monitoring continues with either setting. The legacy bus toggles `w0` and `w1` are retired.
 
-* **Status** opens on deep-sleep wake. It shows the wake source, current ADC state and mode, BLE link state, and battery charge or gauge status.
-* **Battery** opens on cold boot and shows battery level, charge rate in %/hr, and a charge/discharge indicator.
+* **Status** opens at cold boot and on deep-sleep wake. It shows the mode, acquisition and ADC state, USB and BLE readiness, and battery charge. Send `i` for the wake source.
+* **Battery** shows the fillable battery icon, charge percentage, cell voltage, and signed charge rate. The left bar shows discharge and the right shows charge. The page shows `LOW BAT` when charge is below 10%.
 * **Measurements** shows the run state, unit, and the latest thermistor values. Each reading has a fixed-width field. `MISSING` means no bin is available, `STALE` means the latest bin is too old, `INVALID` means the conversion failed, and `STOPPED` means acquisition is off. `RANGE` marks a value too wide for its field. The firmware prepares a new frame twice per second and transfers one region of up to 24 bytes per loop pass. Identical regions are skipped.
 * A short press cycles Status → Battery → Measurements → Status. Releasing a wake button that was still held at startup leaves the wake page visible. Holding the button for 2 seconds starts shutdown and shows the sleep notice. On the ESP32-C5, shutdown can enter deep sleep with the button still down. Release the button, then press it again to wake the board. On the ESP32 and ESP32-S3, deep sleep starts once the button is released because their wake input uses a low level.
   Use GPIO27 (A10) on the SparkFun Thing Plus C, GPIO12 (D12) on the Adafruit Feather ESP32-S3, or GPIO0 on the SparkFun ESP32-C5 Thing Plus. On the C5, leave the `ALRT` solder jumper open and wire the button from GPIO0 to GND. [SparkFun schematic](https://cdn.sparkfun.com/assets/1/9/7/4/2/SparkFun_Thing_Plus_ESP32_C5.pdf) · [ESP32-C5 sleep modes](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c5/api-reference/system/sleep_modes.html)
@@ -123,7 +125,7 @@ An unavailable gauge or enabled OLED is retried every five seconds. Startup and 
 
 Use `Li` for 100 kHz or `LI` for 400 kHz on the shared panel bus. `Lir` restarts the controller at its active clock, or the selected clock if the controller is unavailable. It discards any partial gauge sample and rechecks the gauge and enabled OLED. If the controller remains unavailable, the firmware retries the same recovery every five seconds. `i` shows the active or selected clock. Use `Oc` to inspect the selected and applied OLED contrast and `Oc<0–255>` to set it. Contrast takes effect when the OLED is available. Save clock and contrast with `Ps`. `O` and `o` apply until reboot or deep-sleep wake, including through `Lir`, `Pl`, and `Pr`.
 
-In `i`, **Panel timing maxima since boot** shows the longest single gauge register read, OLED region transfer, and screen render, in microseconds. OLED transfer timing includes the address and data writes for one changed region. Render timing covers drawing one frame into memory. Failed transactions count toward the maxima, and operations that have yet to run show `unavailable (no samples)`. These timings cover scheduled panel work after initialization and reset at reboot or deep-sleep wake.
+In `i`, **Panel timing maxima since boot** shows the longest single gauge register read, OLED frame transaction, and screen render, in microseconds. The OLED skips unchanged regions and sends address commands and data bursts in separate foreground passes. Each data burst carries up to 24 bytes. The report also counts successfully sent OLED frame I²C bytes since boot. Render timing covers drawing one frame into memory. Failed transactions count toward the maxima, and operations that have yet to run show `unavailable (no samples)`. These timings cover scheduled panel work after initialization and reset at reboot or deep-sleep wake.
 
 The sleep notice and reply drain use a timed transition. The C5 can enter button-requested sleep while the button is held. The ESP32 and ESP32-S3 wait for release for manual sleep. The firmware closes the BLE peer before stopping the radio and stops acquisition. It requests MAX17048 standby and checks the sleep bit. With I²C still open, it cancels pending OLED transfers and sends display-off (`0xAE`) followed by charge-pump disable (`0x8D 0x10`) when the pump may be on. It allows 5 ms before closing I²C and switching off the panel rail. The Feather holds STEMMA QT and NeoPixel power low during sleep. On wake, the firmware restores the bus, clears the gauge sleep bit, and enables the OLED pump before turning on the Status page. The `i` report retains the preceding sleep results across wake. A rejected manual sleep attempts to restore the previous peripherals and display selection. The `x` command uses the bounded reply drain and peripheral teardown before restarting.
 
@@ -429,7 +431,7 @@ Both installers check the upstream [NimBLE-Arduino tags](https://github.com/h2ze
 
 1. Start from the new upstream tag in the MediBrick fork. Verify that it includes the ESP32-C5 host-task shutdown fix and apply the patch if needed.
 2. Build and flash the Temperature Firmware on the ESP32-C5. Test BLE reconnect and notifications, radio mode changes, explicit radio stop and restart, and repeated sleep and wake cycles. Verify that the NimBLE host task shuts down without an abort and that advertising resumes after a restart or wake.
-3. Record the results in the [Temperature Firmware task list](../TaskList.md), tag the qualified fork commit, and update the qualified version, branch, and exact commit in both installers.
+3. Record the results in the [Temperature Firmware task list](TaskList.md), tag the qualified fork commit, and update the qualified version, branch, and exact commit in both installers.
 
 The option `CDCOnBoot=cdc` selects **Disabled** on this board and core. The USB Serial/JTAG port can still enumerate in that configuration, so check that the compiler defines `ARDUINO_USB_CDC_ON_BOOT=1` when troubleshooting USB command access.
 
@@ -441,4 +443,4 @@ Use UUtzinger_BLESerial 2.2.0 or a compatible newer build that provides `discard
 
 The ESP32-C5 Thing Plus has been exercised on USB and BLE, including native USB backpressure and unplug/replug on battery power, saved Off and active button wakes, and OLED and gauge recovery. The power bench measured battery-feed current with USB disconnected. Direct GPIO26 and Qwiic rail measurements were outside the bench scope. Automatic cutoff remains disabled on the stock build. The Feather ESP32-S3 and original ESP32 Thing Plus C builds passed compilation. Their hardware checks are deferred until those boards are available.
 
-For hardware validation, start with the [remaining-board bench procedures](../TaskList.md#remaining-board-pass-criteria). On the Feather, select **USB-OTG (TinyUSB)** with **USB CDC On Boot** enabled to exercise remount recovery. The Thing Plus C uses a USB–UART bridge at the selected baud rate and has no native USB session indication. For a suspected connection issue, compare `Lss` with `i` so you can see whether the transport changed while acquisition continued.
+For hardware validation, start with the [remaining-board bench procedures](TaskList.md#remaining-board-pass-criteria). On the Feather, select **USB-OTG (TinyUSB)** with **USB CDC On Boot** enabled to exercise remount recovery. The Thing Plus C uses a USB–UART bridge at the selected baud rate and has no native USB session indication. For a suspected connection issue, compare `Lss` with `i` so you can see whether the transport changed while acquisition continued.

@@ -4,10 +4,13 @@
 #include <Adafruit_SSD1306.h>
 #include <Wire.h>
 #include <optional>
+#include "../../Common/OledFrameTransfer.h"
 
-struct SpirometerPanelText
+struct SpirometerPanelFrame
 {
     char lines[4][22]{};
+    int batteryFill = -1; // Negative for text-only frames.
+    int rateFill = 0;     // Negative for discharge, positive for charge.
 };
 
 struct SpirometerBattery
@@ -36,7 +39,8 @@ public:
 
     void begin(uint32_t clockHz);
     void invalidateBus();
-    void show(const SpirometerPanelText& text);
+    void show(const SpirometerPanelFrame& frame);
+    void showBattery();
     void service(uint32_t nowMs, bool fastBus, bool volumeCaptureActive = false);
     bool setDisplayPower(bool on);
     bool setContrast(uint8_t contrast);
@@ -51,6 +55,7 @@ public:
     bool displayPowerKnown() const { return displayPowerKnown_; }
     uint32_t batteryErrors() const;
     uint32_t displayErrors() const;
+    uint32_t displayFrameBytes() const { return frameTransfer_.transferredBytes(); }
     int8_t lastGaugeError() const;
     int8_t lastDisplayError() const;
     uint32_t gaugeSetupFailures() const { return gaugeSetupFailures_; }
@@ -70,7 +75,7 @@ private:
 
     TwoWire& wire_;
     std::optional<Adafruit_SSD1306> display_;
-    SpirometerPanelText lastText_{};
+    SpirometerPanelFrame lastFrame_{};
     SpirometerBattery battery_{};
     SpirometerBattery pendingBattery_{};
     bool gaugeFound_ = false;
@@ -88,8 +93,7 @@ private:
     uint8_t contrast_ = kDefaultContrast;
     bool displayOn_ = false;
     bool displayPowerKnown_ = false;
-    bool windowPending_ = false;
-    size_t displayOffset_ = 0;
+    MediBrickPanel::OledFrameTransfer frameTransfer_;
     bool displayRetry_ = false;
     uint32_t displayFailedMs_ = 0;
     uint32_t displayErrors_ = 0;

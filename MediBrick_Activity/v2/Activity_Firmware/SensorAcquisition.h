@@ -85,6 +85,10 @@ public:
         float pressurePa = 0;
         float temperatureC = 0;
     };
+    struct SetupError {
+        const char* operation = nullptr;
+        int8_t status = 0;
+    };
 
     // Bring up BMP581 independently of the BMI323/BMM350 profile.
     void beginBarometer(TwoWire& wire, const BarometerSampling& sampling);
@@ -102,6 +106,7 @@ public:
     bool setBusClock(TwoWire& wire, uint32_t clockHz);
     bool isBusClockConfirmed() const;
     bool startBus(TwoWire& wire);
+    bool stopBus(TwoWire& wire);
     struct ReleasedBusLevels
     {
         bool sampled = false;
@@ -135,6 +140,10 @@ public:
     bool isBarometerReady() const;
     const char* failedBarometerOperation() const;
     bool isReady() const;
+    bool isImuReady() const { return imuReady; }
+    bool isMagnetometerReady() const { return magReady; }
+    const SetupError& lastImuSetupError() const { return imuSetupError; }
+    const SetupError& lastMagnetometerSetupError() const { return magSetupError; }
     const char* failedOperation() const;
     int8_t failedStatus() const;
     const Stats& stats() const;
@@ -166,7 +175,8 @@ private:
     ReadyEvent snapshot(const volatile ReadyEvent& event);
     bool setupFailure(const char* operation, int8_t status = 0);
     bool checkSetup(const char* operation, int8_t status);
-    bool initializeSensors(TwoWire& wire, const SensorSampling& config);
+    bool initializeImu(TwoWire& wire, const UUtzinger_BMI323::Sampling& requested);
+    bool initializeMagnetometer(TwoWire& wire, const SensorSampling& config);
     void serviceMagnetometer();
     bool serviceImu();
 
@@ -187,9 +197,12 @@ private:
     bool imuInitialized = false;
     bool magInitialized = false;
     bool barometerInitialized = false;
-    bool ready = false;
+    bool imuReady = false;
+    bool magReady = false;
     const char* setupOperation = nullptr;
     int8_t setupStatus = 0;
+    SetupError imuSetupError;
+    SetupError magSetupError;
     int8_t baroSetupStatus = BMP5_E_COM_FAIL;
     const char* baroSetupOperation = nullptr;
     BarometerSample latestBarometer{};

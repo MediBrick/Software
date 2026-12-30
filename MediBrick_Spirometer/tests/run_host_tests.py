@@ -65,6 +65,7 @@ def main():
         cases = [
             ("measurement", [], ["SpirometerBatteryPolicy.cpp", "SpirometerFlow.cpp", "SpirometerPressure.cpp", "SpirometerVolume.cpp"]),
             ("storage", [], []),
+            ("panel_transfer", [], []),
             ("control", [], ["SpirometerBatteryPolicy.cpp", "SpirometerVolume.cpp"]),
             ("transport", [], []),
             ("transport", ["-DARDUINO_USB_MODE=1"], []),

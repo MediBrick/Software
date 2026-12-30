@@ -93,7 +93,10 @@ void GnssReceiver::changeState(State state, const char *errorOperation)
     portENTER_CRITICAL(&statusLock);
     status_.state = state;
     status_.stateSinceMs = now;
-    if (errorOperation) status_.lastErrorOperation = errorOperation;
+    if (errorOperation) {
+        status_.lastErrorOperation = errorOperation;
+        ++status_.failures;
+    }
     if (state == State::Off || state == State::Settling) {
         status_.havePvt = false;
         status_.versionKnown = false;
@@ -101,7 +104,16 @@ void GnssReceiver::changeState(State state, const char *errorOperation)
         status_.configuredRateHz = 0;
         rateSampleReady = false;
         failedRateHz = 0;
+        pvtTimedOut = false;
     }
+    portEXIT_CRITICAL(&statusLock);
+}
+
+void GnssReceiver::recordFailure(const char *operation)
+{
+    portENTER_CRITICAL(&statusLock);
+    status_.lastErrorOperation = operation;
+    ++status_.failures;
     portEXIT_CRITICAL(&statusLock);
 }
 
@@ -227,12 +239,14 @@ void GnssReceiver::service()
                 (requested != failedRateHz || now - rateFailedMs >= kRetryMs) && !applyRate(requested)) {
                 failedRateHz = requested;
                 rateFailedMs = millis();
-                portENTER_CRITICAL(&statusLock);
-                status_.lastErrorOperation = "change navigation frequency";
-                portEXIT_CRITICAL(&statusLock);
+                recordFailure("change navigation frequency");
             }
             receiver.checkUblox();
             receiver.checkCallbacks();
+            const uint32_t lastPvtMs = status_.havePvt ? status_.receivedMs : status_.stateSinceMs;
+            const bool timedOut = millis() - lastPvtMs >= kPvtTimeoutMs;
+            if (timedOut && !pvtTimedOut) recordFailure("receive NAV-PVT (timeout)");
+            pvtTimedOut = timedOut;
             break;
         }
     }

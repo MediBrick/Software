@@ -1,12 +1,13 @@
 #include "ActivityPanel.h"
+#include "../../../Common/PanelPages.h"
 
+#include <cstdlib>
 #include <cstring>
 #include "../ActivityBrickV2Board.h"
 
 namespace {
 namespace Panel = ActivityBrickV2::Panel;
 constexpr uint16_t kTransferTimeoutMs = 2;
-constexpr uint16_t kDisplayInitTimeoutMs = 25;
 constexpr uint32_t kDisplayRetryMs = 1000;
 constexpr uint8_t kGaugeRegisters[] = {0x02, 0x04, 0x16}; // VCELL, SOC, CRATE
 constexpr uint8_t kGaugeVersion = 0x08;
@@ -17,28 +18,9 @@ constexpr uint16_t kGaugeEnableSleep = 0x2000;
 constexpr uint16_t kGaugeSleep = 0x0080;
 constexpr uint8_t kDisplayCommands = 0x00;
 constexpr uint8_t kDisplayNop = 0xE3;
-constexpr uint8_t kDisplayData = 0x40;
 constexpr size_t kDisplayChunkBytes = 12;
 constexpr size_t kDisplayBytes = Panel::kWidth * (Panel::kHeight / 8);
 // The 64 x 16 battery outline matches the Stethoscope firmware.
-constexpr uint8_t kBatteryBitmap[] PROGMEM = {
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0,
-    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
-    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
-    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
-    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E,
-    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,
-    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,
-    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,
-    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,
-    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E,
-    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
-    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
-    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
-    0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-};
 }
 
 ActivityPanel::ActivityPanel(TwoWire& wire) : wire_(wire)
@@ -57,7 +39,12 @@ void ActivityPanel::beginBattery()
     const uint16_t previousTimeout = wire_.getTimeOut();
     wire_.setTimeOut(kTransferTimeoutMs);
     uint16_t version = 0;
-    gaugeFound_ = readGaugeWord(kGaugeVersion, version) && (version & 0xFFF0) == 0x0010;
+    const bool versionRead = readGaugeWord(kGaugeVersion, version);
+    gaugeFound_ = versionRead && (version & 0xFFF0) == 0x0010;
+    if (!gaugeFound_) {
+        if (versionRead) gaugeFailure_ = {"MAX17048 version mismatch", version};
+        ++batteryErrors_;
+    }
     wire_.setTimeOut(previousTimeout);
     setBatterySleep(false);
 }
@@ -72,81 +59,111 @@ bool ActivityPanel::readBatteryVoltage(float& voltage)
     wire_.setTimeOut(previousTimeout);
     voltage = word * 0.000078125f;
     if (ok && voltage >= 2.5f && voltage <= 4.5f) return true;
+    if (ok) gaugeFailure_ = {"gauge voltage outside range (raw)", word};
     ++batteryErrors_;
     battery_.valid = batteryVoltageRead_ = false;
     batteryStep_ = 0;
     return false;
 }
 
-void ActivityPanel::beginDisplay(uint32_t clockHz)
+ActivityPanel::DisplayBuffer::DisplayBuffer(TwoWire& wire)
+    : Adafruit_SSD1306(Panel::kWidth, Panel::kHeight, &wire, -1)
 {
-    tryDisplay(clockHz, kDisplayInitTimeoutMs);
+    buffer = static_cast<uint8_t*>(calloc(kDisplayBytes, 1));
+    setRotation(2);
+    setTextWrap(false);
+    setTextColor(SSD1306_WHITE);
 }
 
-void ActivityPanel::tryDisplay(uint32_t clockHz, uint16_t timeoutMs)
+void ActivityPanel::resetBusState()
 {
-    const uint16_t previousTimeout = wire_.getTimeOut();
-    wire_.setTimeOut(timeoutMs);
+    frameTransfer_.invalidate();
     display_.reset();
     displayPowerPending_ = false;
+    displayDetected_ = false;
+    busReady_ = false;
+    gaugeFound_ = false;
+    battery_.valid = batteryVoltageRead_ = false;
+    batteryStep_ = 0;
+    batteryPollStarted_ = false;
+}
 
-    // A write of SSD1306 NOP tests the same I2C path as display commands.
-    wire_.beginTransmission(Panel::kOledAddress);
-    wire_.write(kDisplayCommands);
-    wire_.write(kDisplayNop);
-    displayProbeStatus_ = wire_.endTransmission();
-    if (displayProbeStatus_ == 0)
-    {
-        // Keep the current shared clock and leave Wire open.
-        display_.emplace(Panel::kWidth, Panel::kHeight, &wire_, -1, clockHz, clockHz);
-        if (display_->begin(SSD1306_SWITCHCAPVCC, Panel::kOledAddress, false, false))
-        {
-            display_->setRotation(2);
-            display_->setTextWrap(false);
-            display_->setTextColor(SSD1306_WHITE);
-            display_->clearDisplay();
-            contrastPending_ = contrast_ != kDefaultContrast;
-            lastText_ = {};
-            windowPending_ = true;
-            displayOffset_ = 0;
-        }
-        else
-        {
-            display_.reset();
-            ++displayErrors_;
-        }
-    }
-    else
-    {
-        ++displayProbeFailures_;
-    }
+void ActivityPanel::beginDisplay(uint32_t)
+{
+    const uint16_t previousTimeout = wire_.getTimeOut();
+    wire_.setTimeOut(kTransferTimeoutMs);
+    tryDisplay(millis());
     wire_.setTimeOut(previousTimeout);
-    lastDisplayAttemptMs_ = millis();
+}
+
+void ActivityPanel::tryDisplay(uint32_t nowMs)
+{
+    lastDisplayAttemptMs_ = nowMs;
+    const uint8_t probe = kDisplayNop;
+    if (!sendDisplayBytes(kDisplayCommands, &probe, sizeof(probe)))
+    {
+        displayProbeStatus_ = displayFailure_.detail;
+        ++displayProbeFailures_;
+        return;
+    }
+    displayProbeStatus_ = 0;
+    displayDetected_ = true;
+    display_.emplace(wire_);
+    if (!display_->getBuffer())
+    {
+        display_.reset();
+        displayFailure_ = {"allocate frame buffer", 0};
+        ++displayErrors_;
+        return;
+    }
+    displayInitStep_ = 0;
+}
+
+void ActivityPanel::initializeDisplayStep()
+{
+    // 128x32 internal charge-pump panel. Each step is one bounded bus write.
+    static constexpr uint8_t timing[] = {0xAE, 0xD5, 0x80, 0xA8, Panel::kHeight - 1,
+                                         0xD3, 0x00, 0x40};
+    static constexpr uint8_t geometry[] = {0x20, 0x00, 0xA1, 0xC8, 0xDA, 0x02,
+                                           0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0x2E};
+    bool ok;
+    if (displayInitStep_ == 0) ok = sendDisplayBytes(kDisplayCommands, timing, sizeof(timing));
+    else if (displayInitStep_ == 1) ok = sendDisplayBytes(kDisplayCommands, geometry, sizeof(geometry));
+    else ok = writeDisplayPower(displayWantedOn_);
+    if (!ok)
+    {
+        ++displayErrors_;
+        display_.reset();
+        lastDisplayAttemptMs_ = millis();
+        return;
+    }
+    if (++displayInitStep_ == kDisplayInitSteps)
+    {
+        displayPowerPending_ = false;
+        contrastPending_ = true;
+        lastText_ = {};
+        frameTransfer_.invalidate();
+        frameTransfer_.queue();
+    }
 }
 
 void ActivityPanel::show(const ActivityPanelText& text)
 {
-    if (!display_) return;
+    if (!hasDisplay()) return;
     if (lastText_.layout == text.layout &&
-        lastText_.batteryPercent == text.batteryPercent &&
+        lastText_.batteryFill == text.batteryFill &&
         lastText_.chargeBarPixels == text.chargeBarPixels &&
         std::memcmp(lastText_.lines, text.lines, sizeof(text.lines)) == 0) return;
     lastText_ = text;
     display_->clearDisplay();
     if (text.layout == ActivityPanelText::Layout::Battery)
     {
-        display_->drawBitmap(0, 16, kBatteryBitmap, 64, 16, SSD1306_WHITE);
-        const int fill = (55 * text.batteryPercent + 50) / 100;
-        if (fill > 0) display_->fillRect(3, 19, fill, 10, SSD1306_WHITE);
-        display_->drawRect(1, 1, 32, 14, SSD1306_WHITE);
-        display_->drawRect(34, 1, 32, 14, SSD1306_WHITE);
-        const int rate = text.chargeBarPixels;
-        if (rate < 0) display_->fillRect(33 + rate, 3, -rate, 10, SSD1306_WHITE);
-        if (rate > 0) display_->fillRect(35, 3, rate, 10, SSD1306_WHITE);
-        display_->setCursor(68, 4);
-        display_->print(text.lines[0]);
-        display_->setCursor(68, 20);
-        display_->print(text.lines[1]);
+        MediBrickPanel::drawBatteryBars(*display_, text.batteryFill, text.chargeBarPixels);
+        for (uint8_t row = 0; row < 4; ++row)
+        {
+            display_->setCursor(68, row * 8);
+            display_->print(text.lines[row]);
+        }
     }
     else if (text.layout == ActivityPanelText::Layout::Clock)
     {
@@ -178,8 +195,7 @@ void ActivityPanel::show(const ActivityPanelText& text)
             display_->print(text.lines[row]);
         }
     }
-    windowPending_ = true;
-    displayOffset_ = 0;
+    frameTransfer_.queue();
 }
 
 void ActivityPanel::service(uint32_t nowMs, bool pollBattery, bool shortTimeout,
@@ -216,11 +232,35 @@ void ActivityPanel::setDisplayPower(bool on)
     wire_.setTimeOut(previousTimeout);
 }
 
+bool ActivityPanel::writeDisplayPower(bool on)
+{
+    const uint8_t enable[] = {0x8D, 0x14, SSD1306_DISPLAYON};
+    const uint8_t disable[] = {SSD1306_DISPLAYOFF, 0x8D, 0x10};
+    const bool ok = sendDisplayBytes(kDisplayCommands, on ? enable : disable, sizeof(enable));
+    if (!ok) displayFailure_.operation = on ? "enable OLED charge pump" : "disable OLED charge pump";
+    return ok;
+}
+
+bool ActivityPanel::prepareDisplaySleep()
+{
+    displayPowerPending_ = false;
+    frameTransfer_.invalidate();
+    if (!displayDetected_) return true;
+    const uint16_t previousTimeout = wire_.getTimeOut();
+    wire_.setTimeOut(kTransferTimeoutMs);
+    const bool ok = writeDisplayPower(false);
+    wire_.setTimeOut(previousTimeout);
+    if (!ok) ++displayErrors_;
+    // Force initialization if sleep is canceled, without changing the session preference.
+    display_.reset();
+    lastDisplayAttemptMs_ = millis();
+    return ok;
+}
+
 void ActivityPanel::applyDisplayPower(uint32_t nowMs)
 {
     displayPowerPending_ = false;
-    const uint8_t command = displayWantedOn_ ? SSD1306_DISPLAYON : SSD1306_DISPLAYOFF;
-    if (!sendDisplayBytes(kDisplayCommands, &command, 1))
+    if (!writeDisplayPower(displayWantedOn_))
     {
         ++displayErrors_;
         display_.reset();
@@ -229,8 +269,7 @@ void ActivityPanel::applyDisplayPower(uint32_t nowMs)
     }
     if (displayWantedOn_)
     {
-        windowPending_ = true;
-        displayOffset_ = 0;
+        frameTransfer_.queue();
     }
 }
 
@@ -241,7 +280,7 @@ void ActivityPanel::setContrast(uint8_t contrast)
     contrastPending_ = true;
 }
 
-bool ActivityPanel::contrastApplied() const { return display_ && !contrastPending_; }
+bool ActivityPanel::contrastApplied() const { return hasDisplay() && !contrastPending_; }
 
 const ActivityBattery& ActivityPanel::battery() const { return battery_; }
 bool ActivityPanel::latestBatteryVoltage(float& voltage) const
@@ -252,7 +291,7 @@ bool ActivityPanel::latestBatteryVoltage(float& voltage) const
 }
 
 bool ActivityPanel::hasGauge() const { return gaugeFound_; }
-bool ActivityPanel::hasDisplay() const { return display_.has_value(); }
+bool ActivityPanel::hasDisplay() const { return display_ && !displayInitializing(); }
 uint8_t ActivityPanel::displayProbeStatus() const { return displayProbeStatus_; }
 uint32_t ActivityPanel::displayProbeFailures() const { return displayProbeFailures_; }
 uint32_t ActivityPanel::batteryErrors() const { return batteryErrors_; }
@@ -265,10 +304,22 @@ bool ActivityPanel::readGaugeWord(uint8_t reg, uint16_t& word)
 {
     wire_.beginTransmission(Panel::kBatteryGaugeAddress);
     wire_.write(reg);
-    if (wire_.endTransmission(false) != 0 || wire_.requestFrom(Panel::kBatteryGaugeAddress, 2) != 2) return false;
+    const int status = wire_.endTransmission(false);
+    if (status != 0) {
+        gaugeFailure_ = {"gauge register select (Wire status)", status};
+        return false;
+    }
+    const int received = wire_.requestFrom(Panel::kBatteryGaugeAddress, 2);
+    if (received != 2) {
+        gaugeFailure_ = {"gauge short read (bytes)", received};
+        return false;
+    }
     const int high = wire_.read();
     const int low = wire_.read();
-    if (high < 0 || low < 0) return false;
+    if (high < 0 || low < 0) {
+        gaugeFailure_ = {"gauge short read (bytes)", high < 0 ? 0 : 1};
+        return false;
+    }
     word = static_cast<uint16_t>((high << 8) | low);
     return true;
 }
@@ -278,7 +329,10 @@ bool ActivityPanel::writeGaugeWord(uint8_t reg, uint16_t word)
     const uint8_t bytes[] = {reg, static_cast<uint8_t>(word >> 8), static_cast<uint8_t>(word)};
     wire_.beginTransmission(Panel::kBatteryGaugeAddress);
     const size_t written = wire_.write(bytes, sizeof(bytes));
-    return wire_.endTransmission() == 0 && written == sizeof(bytes);
+    const int status = wire_.endTransmission();
+    if (status != 0) gaugeFailure_ = {"gauge register write (Wire status)", status};
+    else if (written != sizeof(bytes)) gaugeFailure_ = {"gauge short write (bytes)", static_cast<int>(written)};
+    return status == 0 && written == sizeof(bytes);
 }
 
 bool ActivityPanel::setBatterySleep(bool sleep)
@@ -298,8 +352,12 @@ bool ActivityPanel::setBatterySleep(bool sleep)
         ok = ((config & kGaugeSleep) == 0 || writeGaugeWord(kGaugeConfig, config & ~kGaugeSleep)) &&
              writeGaugeWord(kGaugeMode, 0) && writeGaugeWord(kGaugeHibernate, 0);
     }
-    if (ok)
-        ok = readGaugeWord(kGaugeConfig, config) && ((config & kGaugeSleep) != 0) == sleep;
+    if (ok && readGaugeWord(kGaugeConfig, config))
+    {
+        ok = ((config & kGaugeSleep) != 0) == sleep;
+        if (!ok) gaugeFailure_ = {"verify gauge sleep bit", config};
+    }
+    else ok = false;
     wire_.setTimeOut(previousTimeout);
     gaugeWakePending_ = !sleep && !ok;
     battery_.valid = false;
@@ -336,6 +394,7 @@ bool ActivityPanel::serviceBattery(uint32_t nowMs)
             batteryVoltageRead_ = true;
             if (pendingBattery_.voltage < 2.5f || pendingBattery_.voltage > 4.5f)
             {
+                gaugeFailure_ = {"gauge voltage outside range (raw)", word};
                 ++batteryErrors_;
                 battery_.valid = batteryVoltageRead_ = false;
                 return true;
@@ -360,15 +419,21 @@ bool ActivityPanel::sendDisplayBytes(uint8_t control, const uint8_t* bytes, size
 {
     wire_.beginTransmission(Panel::kOledAddress);
     const bool controlQueued = wire_.write(control) == 1;
-    const bool bytesQueued = wire_.write(bytes, length) == length;
+    const size_t written = wire_.write(bytes, length);
     const uint8_t status = wire_.endTransmission();
-    return controlQueued && bytesQueued && status == 0;
+    if (status != 0) displayFailure_ = {"OLED transfer (Wire status)", status};
+    else if (!controlQueued || written != length) displayFailure_ = {"OLED short write (bytes)", static_cast<int>(written)};
+    return controlQueued && written == length && status == 0;
 }
 
-// Set the address window once per changed frame, then send one short burst per
-// service call. The foreground can service sensor interrupts between bursts.
+// The foreground can service sensor interrupts between OLED transactions.
 bool ActivityPanel::serviceDisplay(uint32_t nowMs, bool allowRecovery)
 {
+    if (displayInitializing())
+    {
+        initializeDisplayStep();
+        return true;
+    }
     if (displayPowerPending_)
     {
         applyDisplayPower(nowMs);
@@ -379,7 +444,7 @@ bool ActivityPanel::serviceDisplay(uint32_t nowMs, bool allowRecovery)
     {
         if (!allowRecovery || nowMs - lastDisplayAttemptMs_ < kDisplayRetryMs) return false;
         // A missing OLED costs one short probe. Reinitialize only after an ACK.
-        tryDisplay(wire_.getClock(), wire_.getTimeOut());
+        tryDisplay(nowMs);
         return true;
     }
     bool ok;
@@ -389,22 +454,16 @@ bool ActivityPanel::serviceDisplay(uint32_t nowMs, bool allowRecovery)
         ok = sendDisplayBytes(kDisplayCommands, contrast, sizeof(contrast));
         contrastPending_ = !ok;
     }
-    else if (windowPending_)
+    else
     {
-        constexpr uint8_t window[] = {
-            SSD1306_COLUMNADDR, 0, Panel::kWidth - 1, SSD1306_PAGEADDR, 0, Panel::kHeight / 8 - 1
-        };
-        ok = sendDisplayBytes(kDisplayCommands, window, sizeof(window));
-        windowPending_ = !ok;
+        using Step = MediBrickPanel::OledFrameTransfer::Step;
+        const auto step = frameTransfer_.service(display_->getBuffer(), kDisplayChunkBytes,
+            [this](uint8_t control, const uint8_t* bytes, size_t count) {
+                return sendDisplayBytes(control, bytes, count);
+            });
+        if (step == Step::Idle) return false;
+        ok = step == Step::Sent;
     }
-    else if (displayOffset_ < kDisplayBytes)
-    {
-        const size_t remaining = kDisplayBytes - displayOffset_;
-        const size_t count = remaining < kDisplayChunkBytes ? remaining : kDisplayChunkBytes;
-        ok = sendDisplayBytes(kDisplayData, display_->getBuffer() + displayOffset_, count);
-        if (ok) displayOffset_ += count;
-    }
-    else return false;
     if (!ok)
     {
         ++displayErrors_;

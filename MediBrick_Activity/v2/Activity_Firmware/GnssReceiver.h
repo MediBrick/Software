@@ -27,6 +27,7 @@ public:
         uint32_t sampleIntervalUs = 0;
         uint8_t configuredRateHz = 0;
         const char *lastErrorOperation = nullptr;
+        uint32_t failures = 0;
         UBX_NAV_PVT_data_t pvt{};
     };
 
@@ -61,6 +62,7 @@ private:
     uint8_t failedRateHz = 0;
     uint32_t rateFailedMs = 0;
     bool rateSampleReady = false;
+    bool pvtTimedOut = false;
     portMUX_TYPE statusLock = portMUX_INITIALIZER_UNLOCKED;
     Status status_{};
 
@@ -68,6 +70,7 @@ private:
     void run();
     static void releasePins();
     void changeState(State state, const char *errorOperation = nullptr);
+    void recordFailure(const char *operation);
     void enable();
     void disable();
     void configure();

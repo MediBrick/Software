@@ -11,7 +11,7 @@ See the [Activity firmware comparison](../../Firmware_Comparison.md#transport-ba
 
 ## Harmonize Firmware
 
-Use the [shared Firmware Specifications](../../Frimware_Specifications.md) and the [Activity harmonization checklist](../../MediBrick_Activity/v2/TaskList.md#harmonize-with-firmware-specifications). Keep the [earlier Stethoscope bench captures](Design.md#test-procedure) for comparison. Test the candidate with the [current procedures and pass criteria](#proposed-bench-procedures-and-pass-criteria).
+Use the [shared Firmware Specifications](../../Frimware_Specifications.md) and the [Activity harmonization checklist](../../MediBrick_Activity/v2/Activity_Firmware/TaskList.md#harmonize-with-firmware-specifications). Keep the [earlier Stethoscope bench captures](Design.md#test-procedure) for comparison. Test the candidate with the [current procedures and pass criteria](#proposed-bench-procedures-and-pass-criteria).
 
 `[d]` marks an open bench check deferred to a named procedure in item 5. Track completion there and keep earlier results in sections 1–4.
 
@@ -221,3 +221,12 @@ For each run, record the build and dependency versions, Feather variant and boar
       - After USB was reconnected, `i` confirmed reset code 8 and button wake, resumed `m3` / `A1` with the OLED, pressure, audio, and battery gauge ready, fresh 4.21 V, and 100 kHz I²C. It reported zero I²S errors and bad pressure readings, retained the expected codec standby values, and showed both pin pairs isolated and OLED shutdown commands acknowledged. Restored the original live and saved `m2` profile and verified it against the pre-test snapshot.
     - [d] Direct NeoPixel voltage verification is deferred because `NEOPIX_PWR` is inaccessible on the assembled Brick. The [Adafruit 8 MB schematic](https://raw.githubusercontent.com/adafruit/Adafruit-Feather-ESP32-S3-PCB/main/Adafruit%20ESP32-S3%208MB%20No%20PSRAM.sch) and [PCB file](https://raw.githubusercontent.com/adafruit/Adafruit-Feather-ESP32-S3-PCB/main/Adafruit%20ESP32-S3%208MB%20No%20PSRAM.brd) show GPIO21 (U1 pad 25) directly connected to NeoPixel LED1 VDD (pad 2), with no header or dedicated test pad. On a board where the net is accessible, verify near 3.3 V awake, near 0 V asleep, and near 3.3 V after wake.
   - [d] Low-voltage cutoff, wake rejection, and restart qualification were deferred. This run used a normally charged battery.
+
+## Shared OLED panel harmonization
+
+- [x] Implemented the common Status and Battery pages and a separate large cuff-pressure page reachable in one tap from Status in Pressure and Both modes.
+- [x] Implemented changed-region detection with one address command or up to 12 data bytes per foreground pass. Retained OLED shutdown notices and recovery.
+- [x] Offline verification. Both Feather ESP32-S3 Hardware CDC builds and the SparkFun Thing Plus C build passed. The [shared OLED transfer host test](../../MediBrick_Spirometer/tests/panel_transfer_test.cpp) passed.
+- [ ] Bench-test audio and cuff pressure while cycling pages and recovering the OLED. Compare missed pressure readings, audio overruns, OLED traffic, and button response with the baseline.
+  - Pass when pressure and audio meet their baseline rate and integrity criteria while using the OLED, with no additional pressure misses or audio overruns attributable to the panel.
+  - Record matched off, steady-page, repeated-page-change, and OLED recovery runs. Use the OLED frame I²C byte counter in `i` and record the longest service time and button-to-visible delay. A steady frame should produce no frame writes. A small field change should send fewer bytes than a full refresh.

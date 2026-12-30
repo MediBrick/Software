@@ -23,6 +23,8 @@
 #include <BLESerial.h>
 #include "DriverDiagnostics.h"
 #include "TemperatureAdc.h"
+#include "../../Common/OledFrameTransfer.h"
+#include "../../Common/PanelPages.h"
 #define LOG_LEVEL LOG_LEVEL_INFO
 #include <Linereader.h>
 #include <Wire.h>
@@ -44,7 +46,7 @@
 // Constants and types
 /* ============================================================================================================================ */
 
-constexpr char FIRMWARE_VERSION[] = "2.0.0";
+constexpr char FIRMWARE_VERSION[] = "2.0.1";
 
 #define BAUDRATE 500000                        // baud rate of the USB serial port (ignored by native USB)
 #define BLE_NAME "MediBrickThermistor"         // default BLE device name
@@ -142,14 +144,6 @@ constexpr uint32_t PANEL_I2C_FAST_HZ = 400000;
 constexpr uint8_t DEFAULT_OLED_CONTRAST = 0x8F; // Adafruit SSD1306 default for the 128x32 panel.
 constexpr size_t OLED_CHUNK_BYTES = 24;  // Fits a 32-byte Wire buffer with its control byte.
 constexpr size_t OLED_FRAME_BYTES = SCREEN_WIDTH * (SCREEN_HEIGHT / 8);
-#define BAT_X 0
-#define BAT_Y 16
-#define BAT_W 64
-#define BAT_H 16
-#define BAT_FULL (BAT_W - 9)
-#define BAT_THICK 10
-#define CHRG_X 1
-#define CHRG_Y 1
 
 // Where a command came from, the answer goes back there
 // (needs to be before the first function, the Arduino build generates function prototypes there)
@@ -422,11 +416,9 @@ float    cell_percent = NAN;
 float    charge_rate_percent_per_hour = NAN;
 float    cell_voltage = NAN;
 enum DisplayMode { DISPLAY_STATUS, DISPLAY_BATTERY, DISPLAY_DATA };
-DisplayMode display_mode = DISPLAY_BATTERY;
+DisplayMode display_mode = DISPLAY_STATUS;
 bool     display_update_requested = false;
-uint8_t  oled_last_frame[OLED_FRAME_BYTES];
-size_t   oled_offset = OLED_FRAME_BYTES;
-bool     oled_frame_known = false;
+MediBrickPanel::OledFrameTransfer oled_transfer;
 uint8_t  battery_read_phase = 0;
 uint16_t battery_raw[3] = {};
 uint32_t battery_empty_since_us = 0;
@@ -450,25 +442,6 @@ BatterySampleState batterySampleState(uint32_t now_us) {
   return battery_sample_current && now_us - last_battery_sample_us <= BATTERY_STALE_US ?
       BatterySampleState::Fresh : BatterySampleState::Stale;
 }
-
-const unsigned char BATTERY_BITMAP[] PROGMEM = {
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000
-  0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0,  // 00111111, 11111111, 11111111, 11111111, 01111111, 11111111, 11111111, 11110000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00010000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011110
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011010
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011010
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011010
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011010
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011110
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,  // 01000000, 00000000, 00000000, 00010000, 00000000, 00000000, 00000000, 00010000
-  0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0,  // 00111111, 11111111, 11111111, 11111111, 11111111, 11111111, 11111111, 11110000
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00   // 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000
-};
 
 char    out_text_buffer[64];                // one output line while it is formatted
 
@@ -1704,7 +1677,9 @@ void printSystemInfo(Print& output) {
   }
   replyLine(output, REPLY_QUERY, "  Panel timing maxima since boot:");
   printPanelTiming(output, "Gauge register read", max_gauge_read_us);
-  printPanelTiming(output, "OLED region transfer", max_oled_transfer_us);
+  printPanelTiming(output, "OLED frame transaction", max_oled_transfer_us);
+  replyLine(output, REPLY_QUERY, "  OLED frame I2C bytes sent since boot: %lu",
+            static_cast<unsigned long>(oled_transfer.transferredBytes()));
   printPanelTiming(output, "Screen render", max_screen_render_us);
   replyLine(output, REPLY_QUERY, "  USB                       : %s, default %lu bytes/s", SYS.usb_native ? "native, baud rate ignored" : "UART bridge", (unsigned long)SYS.usb_default_bps);
   replyLine(output, REPLY_QUERY, "  BLE                       : default %lu bytes/s", (unsigned long)SYS.ble_default_bps);
@@ -2529,8 +2504,7 @@ void resetOledTransfer() {
   display_available = false;
   applied_oled_contrast = -1;
   oled_needs_enable = false;
-  oled_frame_known = false;
-  oled_offset = OLED_FRAME_BYTES;
+  oled_transfer.invalidate();
 }
 
 void markOledUnavailable(const char* reason, const char* operation, DriverError error) {
@@ -2652,28 +2626,22 @@ bool setPanelClock(uint32_t hz) {
 }
 
 void sendOledChunk() {
-  if (oled_offset == OLED_FRAME_BYTES) return;
-  const uint8_t* data = display.getBuffer() + oled_offset;
-  const uint8_t column = oled_offset % SCREEN_WIDTH;
-  const uint8_t page = oled_offset / SCREEN_WIDTH;
-  const size_t length = min(OLED_CHUNK_BYTES, size_t(SCREEN_WIDTH - column));
-  if (!oled_frame_known || memcmp(oled_last_frame + oled_offset, data, length) != 0) {
-    const uint8_t address[] = {SSD1306_PAGEADDR, page, page, SSD1306_COLUMNADDR, column, uint8_t(column + length - 1)};
-    const int64_t started_us = esp_timer_get_time();
-    const DriverError address_error = writeOled(0x00, address, sizeof(address));
-    const DriverError error = address_error ? address_error : writeOled(0x40, data, length);
-    max_oled_transfer_us = std::max(max_oled_transfer_us, esp_timer_get_time() - started_us);
-    if (error) {
-      markOledUnavailable("OLED frame transfer failed", address_error ? "set frame address" : "write frame data", error);
-      return;
-    }
+  DriverError error{};
+  const char* operation = nullptr;
+  const auto step = oled_transfer.service(display.getBuffer(), OLED_CHUNK_BYTES,
+      [&](uint8_t control, const uint8_t* bytes, size_t length) {
+        operation = control == 0x00 ? "set frame address" : "write frame data";
+        const int64_t started_us = esp_timer_get_time();
+        error = writeOled(control, bytes, length);
+        max_oled_transfer_us = std::max(max_oled_transfer_us, esp_timer_get_time() - started_us);
+        return !error;
+      });
+  using Step = MediBrickPanel::OledFrameTransfer::Step;
+  if (step == Step::Failed) {
+    markOledUnavailable("OLED frame transfer failed", operation, error);
+  } else if (step == Step::Sent) {
     last_oled_attempt_us = micros();
-    memcpy(oled_last_frame + oled_offset, data, length);
-  }
-  oled_offset += length;
-  if (oled_offset == OLED_FRAME_BYTES) {
-    oled_frame_known = true;
-    oled_driver.recover("SSD1306");
+    if (!oled_transfer.pending()) oled_driver.recover("SSD1306");
   }
 }
 
@@ -2787,67 +2755,29 @@ float displayValue(int16_t raw, int ch) {
   return calctemp(R, settings.sh[0], settings.sh[1], settings.sh[2]);
 }
 
-void drawBatteryIndicator(int x, int y, float percent) {
-  display.drawBitmap(x, y, BATTERY_BITMAP, BAT_W, BAT_H, SSD1306_WHITE);
-  float pct = isfinite(percent) ? percent : 0.0f;
-  if (pct < 0.0f) pct = 0.0f;
-  if (pct > 100.0f) pct = 100.0f;
-  int width = (int)roundf((pct / 100.0f) * BAT_FULL);
-  display.fillRect(x + 3, y + 3, width, BAT_THICK, SSD1306_WHITE);
-}
-
-// Two boxes, discharge fills the left one, charge the right one, scaled to +-max_percent per hour
-void drawChargingIndicator(int x, int y, int width, int height, float percent_per_hour, float max_percent) {
-  display.drawRect(x, y, width, height, SSD1306_WHITE);
-  display.drawRect(x + width + 1, y, width, height, SSD1306_WHITE);
-  const float rate = isfinite(percent_per_hour) ? percent_per_hour : 0.0f;
-  int inner = (int)roundf((width - 2) * (fabsf(rate) / max_percent));
-  if (inner > width - 2) inner = width - 2;
-  if (inner == 0 && fabsf(rate) > 0.05f) inner = 1;   // small rates stay visible
-  if (rate < 0.0f) display.fillRect(x + width - inner, y + 2, inner, height - 4, SSD1306_WHITE);
-  else             display.fillRect(x + width + 2, y + 2, inner, height - 4, SSD1306_WHITE);
-}
-
 void drawStatusScreen() {
   display.clearDisplay();
   display.setTextSize(1);
-  display.setCursor(0, 0);
-  switch (boot_report.wake_reason) {
-    case ESP_SLEEP_WAKEUP_UNDEFINED: display.print("Boot status"); break;
-    case ESP_SLEEP_WAKEUP_EXT0:
-    case ESP_SLEEP_WAKEUP_GPIO:      display.print("Wake: button"); break;
-    default:
-      display.print("Wake cause: ");
-      display.print(static_cast<int>(boot_report.wake_reason));
-      break;
+  char lines[4][22]{};
+  char mode[8];
+  snprintf(mode, sizeof mode, "m%u", static_cast<unsigned>(settings.mode));
+  const bool adcFault = TemperatureAdc::driverDiagnostics().fault_active;
+  const bool batteryFresh = batterySampleState(micros()) == BatterySampleState::Fresh && cell_voltage > 2.5f;
+  const int64_t age_us = esp_timer_get_time() - TemperatureAdc::statistics().last_bin_us;
+  const char* run = settings.mode == MODE_OFF ? "OFF" : adcFault ? "ERR" :
+                    !measurement_running ? "PAUSE" : !last_value_count ? "WAIT" :
+                    age_us > cachedBinMaxAgeUs() ? "STALE" : "RUN";
+  MediBrickPanel::statusHeader(lines[0], mode, run, batteryFresh, cell_percent);
+  MediBrickPanel::statusLinks(lines[1], usb_host_ready, ble.isSubscribed() ? "LINK" :
+                             ble_on ? ble.isConnected() ? "CONN" : "ADV" : settings.ble_en ? "ERR" : "OFF");
+  snprintf(lines[2], sizeof lines[2], "ADC %s", run);
+  if (batteryFresh && cell_percent < BATTERY_LOW_PERCENT) snprintf(lines[3], sizeof lines[3], "LOW BAT");
+  else if (measurement_running && last_value_count) {
+    snprintf(lines[3], sizeof lines[3], "ADC age %lu ms", static_cast<unsigned long>(age_us / 1000));
   }
-
-  display.setCursor(0, 8);
-  display.print("ADC: ");
-  if (TemperatureAdc::driverDiagnostics().fault_active) display.print("fault");
-  else if (measurement_running) {
-    display.print(last_value_count ? "running m" : "waiting m");
-    display.print(settings.mode);
-  } else display.print("stopped");
-
-  display.setCursor(0, 16);
-  display.print("BLE: ");
-  if (!ble_on) display.print(settings.ble_en ? "unavailable" : "off");
-  else if (ble.isSubscribed()) display.print("subscribed");
-  else display.print(ble.isConnected() ? "connected" : "advertising");
-
-  display.setCursor(0, 24);
-  switch (batterySampleState(micros())) {
-    case BatterySampleState::Missing: display.print("Gauge: missing"); break;
-    case BatterySampleState::Stale:   display.print("Gauge: stale"); break;
-    case BatterySampleState::Fresh:
-      if (cell_voltage <= 2.5f) display.print("Battery: absent");
-      else {
-        display.print("Battery: ");
-        display.print(cell_percent, 0);
-        display.print("%");
-      }
-      break;
+  for (uint8_t row = 0; row < 4; ++row) {
+    display.setCursor(0, row * 8);
+    display.print(lines[row]);
   }
 }
 
@@ -2855,20 +2785,11 @@ void drawBatteryScreen() {
   display.clearDisplay();
   display.setTextSize(1);
   const auto state = batterySampleState(micros());
-  if (state != BatterySampleState::Fresh || cell_voltage <= 2.5f) {
-    display.setCursor(0, 0);
-    display.print(state == BatterySampleState::Stale ? "Gauge stale" :
-                  state == BatterySampleState::Missing ? "Gauge missing" : "No battery");
-    return;
-  }
-  drawBatteryIndicator(BAT_X, BAT_Y, cell_percent);
-  drawChargingIndicator(CHRG_X, CHRG_Y, BAT_W / 2, BAT_H - 2, charge_rate_percent_per_hour, 10.0f);
-  display.setCursor(BAT_X + BAT_W + 4, CHRG_Y + 3);
-  if (isfinite(charge_rate_percent_per_hour)) { display.print(charge_rate_percent_per_hour, 1); display.print("%/hr"); }
-  else                                        { display.print("rate n/a"); }
-  display.setCursor(BAT_X + BAT_W + 4, BAT_Y + 4);
-  if (isfinite(cell_percent)) { display.print(cell_percent, 0); display.print("%"); }
-  else                        { display.print("bat n/a"); }
+  const char* unavailable = state == BatterySampleState::Stale ? "Battery stale" :
+                            state == BatterySampleState::Missing ? battery_available ? "No valid reading" : "Gauge unavailable" :
+                            cell_voltage <= 2.5f ? "No battery" : nullptr;
+  MediBrickPanel::drawBatteryPage(display, MediBrickPanel::batteryPage(
+      cell_percent, cell_voltage, charge_rate_percent_per_hour, unavailable));
 }
 
 // Run state and unit in the top row, then the latest value of every thermistor (3 rows, a second column for more than 3 values)
@@ -2959,8 +2880,7 @@ void enterDeepSleep(const char* reason, bool low_battery) {
     display.print("Sleeping...");
     display.setCursor(0, 8);
     display.print(reason);
-    oled_offset = 0;
-    oled_frame_known = false; // The notice can replace a partially sent frame.
+    oled_transfer.queue();
   }
 }
 
@@ -3207,7 +3127,7 @@ void serviceBatteryAndDisplay(uint32_t now) {
   if (!shutdownPending() && (serviceBattery(now) || serviceGaugeStartup(now) ||
                              serviceOledPowerOff(now) || serviceOledStartup(now))) return;
   if (!display_available) { display_update_requested = false; return; }
-  if (oled_offset != OLED_FRAME_BYTES) {
+  if (oled_transfer.pending()) {
     sendOledChunk();
     return;
   }
@@ -3222,7 +3142,7 @@ void serviceBatteryAndDisplay(uint32_t now) {
       case DISPLAY_DATA:    drawMeasurementScreen(); break;
     }
     max_screen_render_us = std::max(max_screen_render_us, esp_timer_get_time() - started_us);
-    oled_offset = 0;
+    oled_transfer.queue();
   }
 }
 
@@ -3281,7 +3201,6 @@ void setup() {
   setDefaults(settings);
   boot_report.profile = readSettings(settings, boot_profile_migration);
   boot_report.wake_reason = esp_sleep_get_wakeup_cause();
-  if (boot_report.wake_reason != ESP_SLEEP_WAKEUP_UNDEFINED) display_mode = DISPLAY_STATUS;
   boot_report.autostart = settings.autostart;
   boot_report.mode_off = settings.mode == MODE_OFF;
   boot_report.ble_requested = settings.ble_en;
@@ -3438,7 +3357,7 @@ bool canWaitAfterAdcRead() {
   if (i2c_started) {
     if (battery_read_phase || (!battery_available && gauge_startup != GaugeStartup::Probe) || oled_needs_enable) return false;
     if (battery_available && now_us - last_battery_us >= BATTERY_UPDATE_INTERVAL_US - ADC_WAIT_TICK_US) return false;
-    if (display_available && (oled_offset != OLED_FRAME_BYTES || display_update_requested ||
+    if (display_available && (oled_transfer.pending() || display_update_requested ||
                               now_us - last_display_us >= displayIntervalUs() - ADC_WAIT_TICK_US)) return false;
   }
   return true;

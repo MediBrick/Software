@@ -27,9 +27,11 @@
 #include <cstdarg>
 #include <cmath>
 #include <cstring>
+#include <optional>
 
 #include "../ActivityBrickV2Board.h"
 #include "ActivityPanel.h"
+#include "../../../Common/PanelPages.h"
 #include "CalibrationCapture.h"
 #include "CalibrationSite.h"
 #include "GnssReceiver.h"
@@ -465,6 +467,20 @@ struct I2cProbe {
   uint8_t status[sizeof(kI2cProbeAddresses)]{};
 };
 I2cProbe lastI2cFailureProbe;
+struct I2cRecovery {
+  uint32_t attempts = 0;
+  uint32_t clockHz = 0;
+  bool reopened = false;
+  bool motionRequested = false;
+  bool motionReady = false;
+  bool barometerRequested = false;
+  bool barometerReady = false;
+  SetupFailure motionFailure{};
+  SetupFailure barometerFailure{};
+};
+I2cRecovery lastI2cRecovery;
+SetupFailure lastRejectedChange;
+SetupFailure lastRollbackFailure;
 unsigned probeI2c(I2cProbe &probe, const char *operation);
 void printI2cProbe(Print &output, const I2cProbe &probe);
 
@@ -474,6 +490,9 @@ struct BootReport {
   SetupFailure rejectedProfile{};
   SetupFailure motionSetup{};
   SetupFailure barometerSetup{};
+  SetupFailure savedBarometerFailure{};
+  bool motionDefaultsApplied = false;
+  bool barometerDefaultsApplied = false;
   bool wokeFromButton = false;
   bool gnssRequested = false;
   bool measurementRunning = false;
@@ -496,6 +515,7 @@ struct SensorHealth {
   uint32_t lastSampleMs = 0;
   uint32_t rateStartedMs = 0;
   uint32_t rateStartSamples = 0;
+  uint32_t rateWindowMs = 0;
   uint32_t lastIssueMs = 0;
   uint32_t lastWarningMs = 0;
   float observedHz = 0;
@@ -545,7 +565,7 @@ BarometerReadout barometerReadout(float pressurePa) {
 GnssReceiver gnss;
 
 // Queue the bordered menu on the issuing link, even when CSV is enabled.
-constexpr char kFirmwareVersion[] = "v0.1.0";
+constexpr char kFirmwareVersion[] = "v0.1.1";
 constexpr char kHelpBorder[] = "===================================================================================";
 constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "| GENERAL COMMANDS                       | DATA AND START/STOP                    |",
@@ -592,23 +612,23 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "|========================================|========================================|",
     "| ENGINEERING: FUSION (acc,gyr,[mag])    | Fgr<m/s^2>: local gravity reference    |",
     "|----------------------------------------| Fs: show Fusion settings               |",
-    "| F: Euler + residual NED acceleration   | Fao/Fas<x,y,z>: accel offset, scale    |",
-    "| Fm / FM: magnetic feedback off / on    | Fgo/Fgs<x,y,z>: gyro offset, scale     |",
-    "| Fc / FC: calibration off / on          | Fmo/Fms<x,y,z>: mag offset, scale      |",
-    "| Fmr<3x3>: mag alignment rotation       | Fmm<3x3>: soft iron                    |",
+    "| F: Euler + residual NED acceleration   . Fao/Fas<x,y,z>: accel offset, scale    |",
+    "| Fm / FM: magnetic feedback off / on    . Fgo/Fgs<x,y,z>: gyro offset, scale     |",
+    "| Fc / FC: calibration off / on          . Fmo/Fms<x,y,z>: mag offset, scale      |",
+    "| Fmr<3x3>: mag alignment rotation       . Fmm<3x3>: soft iron                    |",
     "|========================================|========================================|",
     "| ENGINEERING: MOTION (detects stillness, attempts velocity and postion)          |",
     "|----------------------------------------|----------------------------------------|",
-    "| T: show pose and motion state          | Tz: zero velocity and position         |",
-    "|  shows NED accel, gyro, vel., position |  uses the current orientation          |",
-    "| T0 / T1: motion output off / on        | Ts<g>,<deg/s>,<ms>: stillness          |",
-    "|  adds NED velocity/position to Fusion  | Ts: show thresholds                    |",
+    "| T: show pose and motion state          . Tz: zero velocity and position         |",
+    "|  shows NED accel, gyro, vel., position .  uses the current orientation          |",
+    "| T0 / T1: motion output off / on        . Ts<g>,<deg/s>,<ms>: stillness          |",
+    "|  adds NED velocity/position to Fusion  . Ts: show thresholds                    |",
     "|========================================|========================================|",
     "| ENGINEERING: CALIBRATION  (uses WMM2025 for mag and WGS-84 for gravity)         |",
     "|----------------------------------------|----------------------------------------|",
-    "| C1: capture accel/mag for 2 minutes    | C: capture status, C0: discard RAM     |",
-    "| Cl[<lat>,<lon>[,<h>[,<year>]]]         | Cl: show site, Cl0 clears it           |",
-    "| Ce: export calibration CSV over USB    | Cw: retry saving RAM capture           |",
+    "| C1: capture accel/mag for 2 minutes    . C: capture status, C0: discard RAM     |",
+    "| Cl[<lat>,<lon>[,<h>[,<year>]]]         . Cl: show site, Cl0 clears it           |",
+    "| Ce: export calibration CSV over USB    . Cw: retry saving RAM capture           |",
     "|========================================|========================================|",
     "| ENGINEERING: OLED                      | LINK: I2C                              |",
     "|----------------------------------------|----------------------------------------|",
@@ -617,21 +637,21 @@ constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "|========================================|========================================|",
     "| LINK: USB                              |                                        |",
     "|----------------------------------------| Lsa / Lsa<n>: decimation 1..255        |",
-    "| Ls<baud>: 9600..2000000, at boot       | Lsu / Lsu<bytes/s>: throughput est.    |",
-    "|  ignored by native USB CDC             | Lss: transport status                  |",
-    "| Lsu / Lbu: 500..4000000 bytes/s        | Lsr: show nominal row rates            |",
+    "| Ls<baud>: 9600..2000000, at boot       . Lsu / Lsu<bytes/s>: throughput est.    |",
+    "|  ignored by native USB CDC             . Lss: transport status                  |",
+    "| Lsu / Lbu: 500..4000000 bytes/s        . Lsr: show nominal row rates            |",
     "|========================================|========================================|",
     "| LINK: BLUETOOTH                        | Lbm<0-3>: BLE link mode, restarts rad  |",
     "|----------------------------------------|  0 Fast, 1 LowPower,                   |",
-    "| Lb / LB: BLE stop / start (default off)|  2 LongRange, 3 Balanced (default)     |",
-    "| Lbn<name>: 1-21 ASCII, next radio start| Lba / Lba<n>: decimation 1..255        |",
-    "| Lbp<dBm>: TX power, -24..+9 dBm        | Lbu / Lbu<bytes/s>: throughput est.    |",
-    "| Lbpd: restore mode power, restarts rad |  500..4000000 bytes/s                  |",
-    "| Lbs: transport status                  | Lbr: show nominal row rates            |",
+    "| Lb / LB: BLE stop / start (default off).  2 LongRange, 3 Balanced (default)     |",
+    "| Lbn<name>: 1-21 ASCII, next radio start. Lba / Lba<n>: decimation 1..255        |",
+    "| Lbp<dBm>: TX power, -24..+9 dBm        . Lbu / Lbu<bytes/s>: throughput est.    |",
+    "| Lbpd: restore mode power, restarts rad .  500..4000000 bytes/s                  |",
+    "| Lbs: transport status                  . Lbr: show nominal row rates            |",
     "|========================================|========================================|",
     "| DEBUGGING                              | Lq / Lq0 / Lq1: sensor wait policy     |",
     "|----------------------------------------| Lw<0-2>: panel timeout default/1/2 ms  |",
-    "| Lp / Lp0 / Lp1: OLED I2C service       | Lqd: restore mode default sensor wait  |",
+    "| Lp / Lp0 / Lp1: OLED I2C service       . Lqd: restore mode default sensor wait  |",
     "===================================================================================",
     "| Save settings with Ps to restore them at boot.                                  |",
 };
@@ -650,6 +670,16 @@ constexpr size_t kUsbWriteBytesPerPass = 256;
 using OutputQueue = RingBuffer<char, kUsbQueueBytes>;
 OutputQueue usbOutput;
 OutputQueue bleOutput;
+constexpr uint32_t kUsbDetachMs = 100;
+bool usbBusPresent = false;
+bool usbHostReady = false;
+bool usbSessionActive = false;
+bool usbDetachPending = false;
+uint32_t usbDetachStartedMs = 0;
+uint32_t usbQueueResets = 0;
+uint32_t usbReplyDrops = 0;
+uint32_t bleReplyDrops = 0;
+uint32_t telemetryFormatErrors = 0;
 BLESerial ble;
 bool bleOn = false;
 bool bleSubscribed = false;
@@ -671,6 +701,16 @@ uint32_t blePeerAttemptMs = 0;
 bool bleShutdownIncomplete = false;
 const char *bleLastFailure = nullptr;
 int8_t bleActivePower = kBlePowerAuto;
+char bleActiveName[kStoredBleNameMax + 1]{};
+struct LiveProfile {
+  Settings settings;
+  bool running;
+  bool reporting;
+  bool gnssOn;
+  LinkSettings radio;
+};
+std::optional<LiveProfile> pendingProfileRollback;
+std::optional<LinkSettings> bleRestoreTarget;
 uint32_t bleRowsDropped = 0;
 uint32_t bleGnssDropped = 0;
 uint32_t bleStallDisconnects = 0;
@@ -705,7 +745,7 @@ bool bleDataEnabled() {
 }
 
 uint8_t reportingLinks() {
-  return (usbDataEnabled() ? kDataUsb : 0) | (bleDataEnabled() ? kDataBle : 0);
+  return (usbSessionActive && usbDataEnabled() ? kDataUsb : 0) | (bleDataEnabled() ? kDataBle : 0);
 }
 
 size_t outputRoom(const OutputQueue &queue);
@@ -717,15 +757,19 @@ size_t outputRoom(const OutputQueue &queue) {
 void queueTelemetry(const char *row, size_t bufferSize, int length, uint8_t links,
                     uint32_t &usbDropped, uint32_t &bleDropped) {
   const size_t bytes = length > 0 ? static_cast<size_t>(length) : 0;
+  if (bytes == 0 || bytes >= bufferSize) {
+    ++telemetryFormatErrors;
+    return;
+  }
   if (links & kDataUsb) {
-    if (bytes == 0 || bytes >= bufferSize || outputRoom(usbOutput) < kUsbReplyBytes + bytes) {
+    if (outputRoom(usbOutput) < kUsbReplyBytes + bytes) {
       ++usbDropped;
     } else {
       usbOutput.push(row, bytes);
     }
   }
   if (links & kDataBle) {
-    if (bytes == 0 || bytes >= bufferSize || outputRoom(bleOutput) < kUsbReplyBytes + bytes) {
+    if (outputRoom(bleOutput) < kUsbReplyBytes + bytes) {
       ++bleDropped;
     } else {
       bleOutput.push(row, bytes);
@@ -897,12 +941,16 @@ void printTelemetryHeaders(Print &output) {
               modeHasBarometer(settings.mode) ? kBarometerCsvFields : "",
               fused && settings.fusion.motionOutput ? kMotionCsvFields : "");
   }
-  if (settings.gnssEnabled) replyLine(output, kReplyText, "%s", kGnssHeader);
-  if (!hasSensors && !settings.gnssEnabled) replyLine(output, kReplyText, "No telemetry fields in the current configuration.");
+  const bool hasGnss = settings.mode == MeasurementMode::Off ? gnss.requestedOn() : settings.gnssEnabled;
+  if (hasGnss) replyLine(output, kReplyText, "%s", kGnssHeader);
+  if (!hasSensors && !hasGnss) replyLine(output, kReplyText, "No telemetry fields in the current configuration.");
 }
 
+bool recoverSharedI2c(const Settings &motion, bool wantMotion, bool wantBarometer,
+                      Print &output, bool reportReleasedPins);
+
 // Restart the sensors after a profile change and reinitialize Fusion when requested.
-bool startMotion(const Settings &requested, Print &output) {
+bool startMotion(const Settings &requested, Print &output, bool allowBusRecovery = true) {
   acquisition.stop();
   imuHealth = {};
   magHealth = {};
@@ -932,26 +980,23 @@ bool startMotion(const Settings &requested, Print &output) {
   };
   const SensorCalibration calibration = requested.fusion.useCalibration ?
                                         requested.fusion.calibration : SensorCalibration{};
-  if (!acquisition.begin(Wire, calibration, sampling)) {
-    const int8_t status = acquisition.failedStatus();
-    if (status != BMI3_E_COM_FAIL && status != BMM350_E_COM_FAIL) return false;
+  bool ready = acquisition.begin(Wire, calibration, sampling);
+  if (!ready && allowBusRecovery &&
+      (acquisition.failedStatus() == BMI3_E_COM_FAIL || acquisition.failedStatus() == BMM350_E_COM_FAIL)) {
     const char *operation = acquisition.failedOperation();
     const bool anyAck = probeI2c(lastI2cFailureProbe, operation) != 0;
-    replyLine(output, LOG_LEVEL_WARN, "Motion setup failed at %s (status %d). Retrying once%s.", operation, status,
-         anyAck ? "" : " after restarting I2C");
+    replyLine(output, LOG_LEVEL_WARN, "Motion setup failed at %s (status %d). Retrying once%s.", operation,
+              acquisition.failedStatus(), anyAck ? "" : " after restarting I2C");
     delay(kMotionSetupRetryMs);
-    if (!anyAck && !acquisition.restartBus(Wire)) {
-      replyLine(output, LOG_LEVEL_ERROR, "I2C controller restart failed.");
-      return false;
-    }
-    if (!acquisition.begin(Wire, calibration, sampling)) {
-      probeI2c(lastI2cFailureProbe, acquisition.failedOperation());
-      return false;
-    }
-    replyLine(output, LOG_LEVEL_INFO, "BMI323/BMM350 setup recovered on retry.");
+    if (!anyAck) return recoverSharedI2c(requested, true, acquisition.isBarometerReady(), output, false);
+    acquisition.stop();
+    ready = acquisition.begin(Wire, calibration, sampling);
+    if (ready) replyLine(output, LOG_LEVEL_INFO, "BMI323/BMM350 setup recovered on retry.");
+    else probeI2c(lastI2cFailureProbe, acquisition.failedOperation());
   }
-
-  return !modeRunsFusion(requested.mode) || startFusion(requested);
+  const bool wantFusion = modeRunsFusion(requested.mode);
+  if (wantFusion && acquisition.isImuReady()) startFusion(requested);
+  return ready && (!wantFusion || fusionReady);
 }
 
 // Preserve the previous profile and try to restore acquisition if a hardware
@@ -964,18 +1009,23 @@ bool applySettings(const Settings &requested, Print &output, SetupFailure *rejec
   const uint32_t previousClock = i2cClockHz(settings);
   if (!acquisition.setBusClock(Wire, i2cClockHz(requested))) {
     if (rejected) *rejected = {"I2C clock change", 0};
+    lastRejectedChange = {"I2C clock change", 0};
+    if (!acquisition.isBusClockConfirmed()) lastRollbackFailure = {"restore I2C clock", 0};
     replyLine(output, LOG_LEVEL_ERROR, "I2C clock change failed. Send i for status.");
     return false;
   }
   if (measurementRunning && modeHasMotionSensors(requested.mode) && !startMotion(requested, output)) {
     const char *operation = acquisition.isReady() ? "Fusion initialization" : acquisition.failedOperation();
     if (rejected) *rejected = {operation, acquisition.failedStatus()};
+    lastRejectedChange = {operation, acquisition.failedStatus()};
     replyLine(output, LOG_LEVEL_ERROR, "Settings rejected at %s (status %d).", operation, acquisition.failedStatus());
     if (!acquisition.setBusClock(Wire, previousClock)) {
-      settings.fastI2c = requested.fastI2c;
+      lastRollbackFailure = {"restore I2C clock", 0};
       replyLine(output, LOG_LEVEL_ERROR, "Previous I2C clock could not be restored. Send i for status.");
     }
     if (!startMotion(settings, output)) {
+      lastRollbackFailure = {acquisition.isReady() ? "restore Fusion" : acquisition.failedOperation(),
+                             acquisition.failedStatus()};
       replyLine(output, LOG_LEVEL_ERROR, "Previous profile could not be restarted. Send i for status.");
     } else {
       replyLine(output, LOG_LEVEL_INFO, "Previous settings restored.");
@@ -1038,9 +1088,52 @@ bool applyLocalMeasurement(Print &output, bool startMissingSensors) {
     acquisition.stopBarometer();
     if (const char *operation = acquisition.failedBarometerOperation()) {
       replyLine(output, LOG_LEVEL_ERROR, "BMP581 failed to %s (status %d).", operation, acquisition.barometerSetupStatus());
+      return false;
     }
   }
   return !measurementRunning || localMeasurementReady(settings.mode);
+}
+
+bool recoverSharedI2c(const Settings &motion, bool wantMotion, bool wantBarometer,
+                      Print &output, bool reportReleasedPins) {
+  auto &result = lastI2cRecovery;
+  const uint32_t attempts = result.attempts + 1;
+  result = {};
+  result.attempts = attempts;
+  result.motionRequested = wantMotion;
+  result.barometerRequested = wantBarometer;
+  acquisition.stop();
+  acquisition.stopBarometer();
+  fusionReady = false;
+  panel.resetBusState();
+  SensorAcquisition::ReleasedBusLevels released;
+  result.reopened = acquisition.restartBus(Wire, reportReleasedPins ? &released : nullptr);
+  if (released.sampled) {
+    replyLine(output, LOG_LEVEL_INFO, "I2C with controller released: SDA=%u SCL=%u",
+              static_cast<unsigned>(released.sda), static_cast<unsigned>(released.scl));
+  }
+  if (!result.reopened) {
+    replyLine(output, LOG_LEVEL_ERROR, "I2C controller restart failed. Send i for status.");
+    return false;
+  }
+  result.clockHz = Wire.getClock();
+  if (wantMotion) {
+    result.motionReady = startMotion(motion, output, false);
+    if (!result.motionReady) {
+      result.motionFailure = {acquisition.isReady() ? "Fusion initialization" : acquisition.failedOperation(),
+                              acquisition.failedStatus()};
+    }
+  }
+  if (wantBarometer) {
+    result.barometerReady = startBarometer(settings.barometerPreset, output);
+    if (!result.barometerReady)
+      result.barometerFailure = {acquisition.failedBarometerOperation(), acquisition.barometerSetupStatus()};
+  }
+  panel.beginBattery();
+  panel.beginDisplay(result.clockHz);
+  replyLine(output, LOG_LEVEL_INFO, "I2C controller reopened at %lu Hz. Send i for peripheral results.",
+            static_cast<unsigned long>(result.clockHz));
+  return wantMotion ? result.motionReady : !wantBarometer || result.barometerReady;
 }
 
 bool setMeasurementGnss(bool on, Print &output) {
@@ -1104,9 +1197,23 @@ CommandReader bleReader;
 bool rebootPending = false;
 uint32_t rebootRequestedMs = 0;
 bool reportingBeforeReboot = false;
+bool gnssBeforeReboot = false;
 bool sleepPending = false;
 bool sleepPeripheralsPrepared = false;
 bool lowBatterySleep = false;
+struct PeripheralSleepReport {
+  bool attempted;
+  SensorAcquisition::SleepStatus sensors;
+  bool gaugeFailed;
+  bool oledFailed;
+  int oledError;
+  bool busReleaseFailed;
+  bool railHoldFailed;
+  bool gnssTimedOut;
+  bool bleTimedOut;
+};
+RTC_DATA_ATTR PeripheralSleepReport lastPeripheralSleep{};
+const char *lastSleepCancellation = nullptr;
 bool batteryStartupBlocked = false;
 RTC_DATA_ATTR bool lowBatteryWakeLock = false;
 uint32_t sleepRequestedMs = 0;
@@ -1148,11 +1255,13 @@ public:
     }
 
     void enqueue(OutputQueue &queue) {
+      auto &drops = &queue == &usbOutput ? usbReplyDrops : bleReplyDrops;
       if (overflow) {
+        ++drops;
         clear();
         replyLine(*this, LOG_LEVEL_ERROR, "Command reply too long.");
       }
-      if (used) queue.push(buffer, used);
+      if (used && (outputRoom(queue) < used || queue.push(buffer, used) != used)) ++drops;
     }
 
 private:
@@ -1222,6 +1331,14 @@ public:
       }
     }
 
+    void resetSession() {
+      portENTER_CRITICAL(&lock);
+      lines.clear();
+      used = 0;
+      discard = false;
+      portEXIT_CRITICAL(&lock);
+    }
+
 private:
     struct Line {
       char text[300];
@@ -1261,6 +1378,7 @@ void checkSensorHealth(SensorHealth &health, const char *name, SensorCounts coun
     health.rateStartedMs = now;
     health.rateStartSamples = counts.samples;
     health.rateMeasured = true;
+    health.rateWindowMs = rateWindowMs;
   }
 
   const uint32_t fourPeriodsMs = (4 * periodUs + 999) / 1000;
@@ -1289,11 +1407,11 @@ void checkSensorHealth(SensorHealth &health, const char *name, SensorCounts coun
     health.fault = nullptr;
     health.warningSent = false;
   } else if (logGetLevel() <= LOG_LEVEL_WARN && Serial && firmwareDiagnostics.hasRoom() &&
-             (!health.warningSent || now - health.lastWarningMs >= kDiagnosticWarningIntervalMs)) {
+             (health.lastWarningMs == 0 || now - health.lastWarningMs >= kDiagnosticWarningIntervalMs)) {
     LOGW("%s %s, %lu missed, %lu read errors (last %d)", name, health.fault,
          static_cast<unsigned long>(counts.missed), static_cast<unsigned long>(counts.errors), lastError);
     health.warningSent = true;
-    health.lastWarningMs = now;
+    health.lastWarningMs = now ? now : 1;
   }
 }
 
@@ -1301,9 +1419,12 @@ void checkSensorHealth(SensorHealth &health, const char *name, SensorCounts coun
 void serviceSensorDiagnostics() {
   const uint32_t now = millis();
   const auto &stats = acquisition.stats();
-  if (measurementRunning && modeHasMotionSensors(settings.mode) && acquisition.isReady()) {
+  const bool motion = measurementRunning && modeHasMotionSensors(settings.mode);
+  if (motion && acquisition.isImuReady()) {
     checkSensorHealth(imuHealth, "BMI323", imuCounts(stats), stats.lastImuError,
                       1000000UL / imuRateHz(settings), now);
+  }
+  if (motion && acquisition.isMagnetometerReady()) {
     checkSensorHealth(magHealth, "BMM350", magCounts(stats), stats.lastMagError, magPeriodUs(settings), now);
   }
   if (acquisition.isBarometerReady()) {
@@ -1331,11 +1452,11 @@ bool applyBlePower(int8_t power) {
   return true;
 }
 
-void startBle() {
-  if (bleOn) return;
+bool startBle(const LinkSettings *radio = nullptr) {
+  if (bleOn) return true;
   if (bleShutdownIncomplete) {
     recordBleFailure("BLE shutdown incomplete. Reboot before starting BLE.");
-    return;
+    return false;
   }
   static constexpr BLESerial::Mode modes[] = {BLESerial::Mode::Fast, BLESerial::Mode::LowPower,
                                              BLESerial::Mode::LongRange, BLESerial::Mode::Balanced};
@@ -1347,16 +1468,18 @@ void startBle() {
     ++bleSessionChanges;
   });
   ble.setOnSubscribeChanged([](bool subscribed) { if (!subscribed) ++bleSessionChanges; });
-  bleOn = ble.begin(modes[settings.links.bleMode], settings.links.bleName, BLESerial::Security::None);
+  const auto &target = radio ? *radio : settings.links;
+  bleOn = ble.begin(modes[target.bleMode], target.bleName, BLESerial::Security::None);
   if (!bleOn) {
     // BLESerial releases partial initialization before returning failure.
     bleShutdownIncomplete = NimBLEDevice::isInitialized();
     recordBleFailure("BLE start failed. USB is available.");
-    return;
+    return false;
   }
   bleActivePower = kBlePowerAuto;
-  if (settings.links.blePower != kBlePowerAuto) applyBlePower(settings.links.blePower);
-  LOGI("BLE advertising as %s.", settings.links.bleName);
+  memcpy(bleActiveName, target.bleName, sizeof(bleActiveName));
+  LOGI("BLE advertising as %s.", bleActiveName);
+  return target.blePower == kBlePowerAuto || applyBlePower(target.blePower);
 }
 
 void clearBleSession() {
@@ -1424,11 +1547,17 @@ void scheduleBleChange(CommandSource source) {
 }
 
 void cancelSleep(const char *message);
+void rollbackPendingProfile();
 
 void cancelBleChange(const char *message) {
   recordBleFailure(message);
   bleChange = BleChange::Idle;
-  if (bleOn && !lowBatterySleep) {
+  if (pendingProfileRollback) {
+    rollbackPendingProfile();
+  } else if (bleRestoreTarget) {
+    lastRollbackFailure = {"restore prior BLE radio", 0};
+    bleRestoreTarget.reset();
+  } else if (bleOn && !lowBatterySleep) {
     settings.links.bleEnabled = true;
     settings.links.bleMode = static_cast<uint8_t>(ble.getMode());
     settings.links.blePower = bleActivePower;
@@ -1436,6 +1565,7 @@ void cancelBleChange(const char *message) {
   if (rebootPending) {
     rebootPending = false;
     dataReporting = reportingBeforeReboot;
+    if (gnssBeforeReboot && !gnss.requestPower(true)) LOGE("Could not restore GNSS after canceled reboot.");
   }
   if (sleepPending && !lowBatterySleep) cancelSleep(message);
 }
@@ -1483,13 +1613,28 @@ void serviceBleChange() {
   }
   bleChange = BleChange::Idle;
   if (rebootPending) {
+    rebootRequestedMs = millis();
     if (!gnss.requestPower(false)) {
       cancelBleChange("Reboot canceled. GNSS shutdown request failed.");
       if (settings.links.bleEnabled) startBle();
     }
-  } else if (!sleepPending && settings.links.bleEnabled) {
-    startBle();
+  } else if (!sleepPending) {
+    if (bleRestoreTarget) {
+      if (bleRestoreTarget->bleEnabled && !startBle(&*bleRestoreTarget))
+        lastRollbackFailure = {"restore prior BLE radio", 0};
+      bleRestoreTarget.reset();
+    } else if (settings.links.bleEnabled && !startBle() && pendingProfileRollback) {
+      const LinkSettings previousRadio = pendingProfileRollback->radio;
+      rollbackPendingProfile();
+      if (bleOn) {
+        bleRestoreTarget = previousRadio;
+        scheduleBleChange(CommandSource::Usb);
+      } else if (previousRadio.bleEnabled && !startBle(&previousRadio)) {
+        lastRollbackFailure = {"restore prior BLE radio", 0};
+      }
+    }
   }
+  pendingProfileRollback.reset();
 }
 
 void checkBleProgress() {
@@ -1521,19 +1666,11 @@ void checkBleProgress() {
   watchedSession = handledBleSessionChanges;
 }
 
-// Apply link changes separately from sensor calibration and sampling.
-void applyLinkSettings(const LinkSettings &previous, CommandSource source) {
-  auto &next = settings.links;
-  logSetLevel(next.logLevel);
-  if (next.dataLinks == 0) dataReporting = false;
-  const bool restart = bleOn && (next.bleMode != static_cast<uint8_t>(ble.getMode()) ||
-                                strcmp(next.bleName, previous.bleName) != 0 ||
-                                (next.blePower == kBlePowerAuto && bleActivePower != kBlePowerAuto));
-  if (restart || bleOn != static_cast<bool>(next.bleEnabled)) {
-    scheduleBleChange(source);
-  } else if (bleOn && next.blePower != bleActivePower && !applyBlePower(next.blePower)) {
-    next.blePower = bleActivePower;
-  }
+bool profileNeedsBleTransition(const LinkSettings &next) {
+  return bleOn != static_cast<bool>(next.bleEnabled) ||
+         (bleOn && (next.bleMode != static_cast<uint8_t>(ble.getMode()) ||
+                    strcmp(next.bleName, bleActiveName) != 0 ||
+                    (next.blePower == kBlePowerAuto && bleActivePower != kBlePowerAuto)));
 }
 
 void printHelp(Print &output) {
@@ -1725,34 +1862,165 @@ bool editEngineeringSettings(const char *command, Settings &next) {
   return true;
 }
 
-// Loading a stored profile also applies its link settings when an I2C device
-// cannot be configured. USB and BLE remain available for diagnosis.
-bool applyProfile(const Settings &next, Print &output, CommandSource source,
-                  SetupFailure *rejected = nullptr, bool atBoot = false) {
-  const LinkSettings previous = settings.links;
-  const bool start = atBoot ? next.autostart != 0 : measurementRunning || gnss.requestedOn();
-  measurementRunning = start && modeHasMotionSensors(next.mode);
-  const BarometerPreset previousBarometerPreset = settings.barometerPreset;
-  const bool sensorsApplied = applySettings(next, output, rejected);
-  if (settings.barometerPreset != previousBarometerPreset) acquisition.stopBarometer();
-  settings.mode = next.mode;
-  settings.autostart = next.autostart;
-  settings.links = next.links;
-  settings.bleDecimation = next.bleDecimation;
-  settings.usbPayloadBps = next.usbPayloadBps;
-  settings.blePayloadBps = next.blePayloadBps;
-  settings.hostSerialBaud = next.hostSerialBaud;
-  settings.gnssRateHz = next.gnssRateHz;
-  settings.gnssEnabled = next.gnssEnabled;
-  settings.oledContrast = next.oledContrast;
+LiveProfile liveProfile();
+SetupFailure currentLocalFailure();
+void restoreLiveProfile(const LiveProfile &previous, Print &output);
+
+LiveProfile liveProfile() {
+  LinkSettings radio = settings.links;
+  radio.bleEnabled = bleOn;
+  if (bleOn) {
+    radio.bleMode = static_cast<uint8_t>(ble.getMode());
+    radio.blePower = bleActivePower;
+    memcpy(radio.bleName, bleActiveName, sizeof(radio.bleName));
+  }
+  return {settings, measurementRunning, dataReporting, gnss.requestedOn(), radio};
+}
+
+SetupFailure currentLocalFailure() {
+  if (modeHasMotionSensors(settings.mode) && !acquisition.isReady())
+    return {acquisition.failedOperation(), acquisition.failedStatus()};
+  if (modeRunsFusion(settings.mode) && !fusionReady) return {"Fusion initialization", 0};
+  return {acquisition.failedBarometerOperation(), acquisition.barometerSetupStatus()};
+}
+
+void restoreLiveProfile(const LiveProfile &previous, Print &output) {
+  lastRollbackFailure = {};
+  settings = previous.settings;
+  measurementRunning = previous.running;
+  dataReporting = previous.reporting;
+  logSetLevel(settings.links.logLevel);
   panel.setContrast(settings.oledContrast);
   gnss.requestRate(settings.gnssRateHz);
-  applyLocalMeasurement(output, false);
-  const bool gnssApplied = setMeasurementGnss(start && settings.gnssEnabled, output);
+  acquisition.stop();
+  acquisition.stopBarometer();
+  if (!acquisition.setBusClock(Wire, i2cClockHz(settings)))
+    lastRollbackFailure = {"restore I2C clock", 0};
+  if (!applyLocalMeasurement(output, true) && !lastRollbackFailure.operation)
+    lastRollbackFailure = currentLocalFailure();
+  if (!setMeasurementGnss(previous.gnssOn, output) && !lastRollbackFailure.operation)
+    lastRollbackFailure = {"restore GNSS power request", 0};
+  if (lastRollbackFailure.operation)
+    replyLine(output, LOG_LEVEL_ERROR, "Profile rollback failed at %s (status %d). Send i for status.",
+              lastRollbackFailure.operation, lastRollbackFailure.status);
+}
+
+void rollbackPendingProfile() {
+  const auto previous = *pendingProfileRollback;
+  pendingProfileRollback.reset();
+  lastRejectedChange = {bleLastFailure, 0};
+  restoreLiveProfile(previous, firmwareDiagnostics);
+  if (bleShutdownIncomplete) lastRollbackFailure = {"restore BLE radio after incomplete shutdown", 0};
+}
+
+void useDefaultMotionSampling(Settings &profile) {
+  if (!acquisition.isImuReady()) {
+    profile.imuOdr = kDefaultSettings.imuOdr;
+    profile.accelRange = kDefaultSettings.accelRange;
+    profile.gyroRange = kDefaultSettings.gyroRange;
+    profile.accelAverage = kDefaultSettings.accelAverage;
+    profile.gyroAverage = kDefaultSettings.gyroAverage;
+    profile.accelMode = kDefaultSettings.accelMode;
+    profile.gyroMode = kDefaultSettings.gyroMode;
+    profile.accelBandwidth = kDefaultSettings.accelBandwidth;
+    profile.gyroBandwidth = kDefaultSettings.gyroBandwidth;
+  }
+  if (!acquisition.isMagnetometerReady()) {
+    profile.magOdr = kDefaultSettings.magOdr;
+    profile.magAverage = kDefaultSettings.magAverage;
+  }
+}
+
+bool applyProfile(const Settings &next, Print &output, CommandSource source, bool atBoot = false) {
+  const auto previous = liveProfile();
+  const bool start = next.mode != MeasurementMode::Off &&
+                     (atBoot ? next.autostart != 0 : previous.running || previous.gnssOn);
+  const bool wantGnss = start && next.gnssEnabled;
+  const bool transition = profileNeedsBleTransition(next.links);
+  if (!atBoot && (bleChange != BleChange::Idle || (next.links.bleEnabled && bleShutdownIncomplete))) {
+    replyLine(output, LOG_LEVEL_ERROR, "BLE is busy or requires a reboot. Send i for status.");
+    return false;
+  }
+
+  if (!acquisition.setBusClock(Wire, i2cClockHz(next))) {
+    lastRejectedChange = {"I2C clock change", 0};
+    replyLine(output, LOG_LEVEL_ERROR, "Profile I2C clock change failed. Send i for status.");
+    if (!atBoot) {
+      if (!acquisition.isBusClockConfirmed()) lastRollbackFailure = {"restore I2C clock", 0};
+      return false;
+    }
+    bootReport.rejectedProfile = lastRejectedChange;
+  }
+  settings = next;
+  if (atBoot && bootReport.rejectedProfile.operation) {
+    settings.fastI2c = kDefaultSettings.fastI2c;
+    if (!acquisition.setBusClock(Wire, i2cClockHz(settings))) lastRollbackFailure = {"default I2C clock", 0};
+  }
+  measurementRunning = start && (modeHasMotionSensors(settings.mode) || settings.mode == MeasurementMode::Gnss);
+  acquisition.stop();
+  const bool barometerWasReady = acquisition.isBarometerReady();
+  acquisition.stopBarometer();
+  if (!atBoot && barometerWasReady && acquisition.failedBarometerOperation()) {
+    lastRejectedChange = {acquisition.failedBarometerOperation(), acquisition.barometerSetupStatus()};
+    replyLine(output, LOG_LEVEL_ERROR, "Could not stop BMP581 for profile change (status %d).",
+              lastRejectedChange.status);
+    restoreLiveProfile(previous, output);
+    return false;
+  }
+  const bool localReady = applyLocalMeasurement(output, true);
+  if (atBoot && !localReady) {
+    if (modeHasMotionSensors(settings.mode) && (!acquisition.isReady() ||
+        (modeRunsFusion(settings.mode) && !fusionReady))) {
+      const bool motionReady = acquisition.isReady();
+      bootReport.rejectedProfile = motionReady ? SetupFailure{"Fusion initialization", 0} :
+                                                  SetupFailure{acquisition.failedOperation(), acquisition.failedStatus()};
+      if (!motionReady) useDefaultMotionSampling(settings);
+      else {
+        settings.fusion = kDefaultSettings.fusion;
+        settings.gravityMps2 = kDefaultSettings.gravityMps2;
+      }
+      const bool usedImuDefaults = !acquisition.isImuReady();
+      const bool usedMagDefaults = !acquisition.isMagnetometerReady();
+      startMotion(settings, output);
+      bootReport.motionDefaultsApplied = (usedImuDefaults && acquisition.isImuReady()) ||
+                                         (usedMagDefaults && acquisition.isMagnetometerReady()) ||
+                                         (motionReady && fusionReady);
+    }
+    if (modeHasBarometer(settings.mode) && !acquisition.isBarometerReady()) {
+      bootReport.savedBarometerFailure = {acquisition.failedBarometerOperation(), acquisition.barometerSetupStatus()};
+      settings.barometerPreset = kDefaultSettings.barometerPreset;
+      bootReport.barometerDefaultsApplied = startBarometer(settings.barometerPreset, output);
+    }
+  }
+
+  if (!atBoot && !localReady) {
+    lastRejectedChange = currentLocalFailure();
+    restoreLiveProfile(previous, output);
+    return false;
+  }
+  gnss.requestRate(settings.gnssRateHz);
+  const bool gnssApplied = setMeasurementGnss(wantGnss, output);
+  if (!atBoot && !gnssApplied) {
+    lastRejectedChange = {"GNSS power request", 0};
+    restoreLiveProfile(previous, output);
+    return false;
+  }
   if (settings.mode == MeasurementMode::Gnss) measurementRunning = gnss.requestedOn();
-  applyLinkSettings(previous, source);
-  if (!sensorsApplied) replyLine(output, LOG_LEVEL_WARN, "Link settings applied. Sensor profile was rejected.");
-  return sensorsApplied && gnssApplied;
+  if (!transition && bleOn && settings.links.blePower != bleActivePower &&
+      !applyBlePower(settings.links.blePower)) {
+    lastRejectedChange = {"BLE transmit power change", 0};
+    restoreLiveProfile(previous, output);
+    if (previous.radio.blePower != kBlePowerAuto && !applyBlePower(previous.radio.blePower))
+      lastRollbackFailure = {"restore BLE transmit power", 0};
+    return false;
+  }
+  panel.setContrast(settings.oledContrast);
+  if (settings.links.dataLinks == 0) dataReporting = false;
+  if (transition) {
+    if (!atBoot) pendingProfileRollback = previous;
+    scheduleBleChange(source);
+  }
+  return gnssApplied;
 }
 
 void handlePersistenceCommand(const char *command, Print &output, CommandSource source) {
@@ -1763,9 +2031,11 @@ void handlePersistenceCommand(const char *command, Print &output, CommandSource 
     if (clearSettings()) replyLine(output, LOG_LEVEL_INFO, "Saved settings cleared.");
     else replyLine(output, LOG_LEVEL_ERROR, "Clearing saved settings failed.");
   } else if (strcmp(command, "Pr") == 0) {
-    const bool reportSuccess = logGetLevel() <= LOG_LEVEL_INFO;
-    if (applyProfile(kDefaultSettings, output, source) && reportSuccess) {
-      replyLine(output, LOG_LEVEL_INFO, "Default settings applied. Send s to review.");
+    if (applyProfile(kDefaultSettings, output, source)) {
+      replyLine(output, LOG_LEVEL_INFO, pendingProfileRollback
+                ? "Default settings applied locally. BLE transition pending. Send i for status."
+                : "Default settings applied. Send s to review.");
+      logSetLevel(settings.links.logLevel);
     }
   } else if (strcmp(command, "Pd") == 0 || strcmp(command, "Pl") == 0) {
     Settings saved;
@@ -1778,9 +2048,11 @@ void handlePersistenceCommand(const char *command, Print &output, CommandSource 
       output.println("[#] Saved settings.");
       printSettings(saved, output);
     } else {
-      const bool reportSuccess = logGetLevel() <= LOG_LEVEL_INFO;
-      if (applyProfile(saved, output, source) && reportSuccess) {
-        replyLine(output, LOG_LEVEL_INFO, "Saved settings loaded. Send s to review.");
+      if (applyProfile(saved, output, source)) {
+        replyLine(output, LOG_LEVEL_INFO, pendingProfileRollback
+                  ? "Saved settings applied locally. BLE transition pending. Send i for status."
+                  : "Saved settings loaded. Send s to review.");
+        logSetLevel(settings.links.logLevel);
       }
     }
   } else {
@@ -1812,7 +2084,10 @@ void handleBarometerProfileCommand(const char *selection, Print &output) {
         (requested != settings.barometerPreset || !acquisition.isBarometerReady())) {
       acquisition.stopBarometer();
       if (!startBarometer(requested, output)) {
-        if (requested != settings.barometerPreset && startBarometer(settings.barometerPreset, output)) {
+        lastRejectedChange = {acquisition.failedBarometerOperation(), acquisition.barometerSetupStatus()};
+        if (!startBarometer(settings.barometerPreset, output)) {
+          lastRollbackFailure = {acquisition.failedBarometerOperation(), acquisition.barometerSetupStatus()};
+        } else {
           replyLine(output, LOG_LEVEL_INFO, "Previous BMP581 profile restored.");
         }
         return;
@@ -1889,8 +2164,8 @@ void printGnssStatus(Print &output, bool details) {
   }
   output.printf("[#] GNSS %s, %lu USB records dropped\n", message,
                 static_cast<unsigned long>(usbGnssDropped));
-  output.printf("[#] GNSS last receiver error: %s\n",
-                status.lastErrorOperation ? status.lastErrorOperation : "none");
+  output.printf("[#] GNSS receiver failures since boot %lu, last operation: %s\n",
+                static_cast<unsigned long>(status.failures), status.lastErrorOperation ? status.lastErrorOperation : "none");
   if (!details) return;
   output.printf("[#] GNSS power %s (requested %s)\n", status.state == State::Off ? "off" : "on",
                 gnss.requestedOn() ? "on" : "off");
@@ -2011,9 +2286,9 @@ void handleMeasurementCommand(const char *command, Print &output) {
   const bool active = measurementRunning || gnss.requestedOn();
   const bool start = selecting ? mode != MeasurementMode::Off : action == '>' || (action == '.' && !active);
   const bool gnssEnabled = selecting ? modeHasGnss(mode) : settings.gnssEnabled != 0;
-  const bool wantGnss = start && gnssEnabled;
+  const bool wantGnss = start && mode != MeasurementMode::Off && gnssEnabled;
   if (start && !modeHasMotionSensors(mode) && !wantGnss) {
-    replyLine(output, LOG_LEVEL_ERROR, "Nothing to start. Send G1 or select a sensor mode.");
+    replyLine(output, LOG_LEVEL_ERROR, "Nothing to start. Select a measurement mode first.");
     return;
   }
   if (!selecting && !start && !active) {
@@ -2026,18 +2301,23 @@ void handleMeasurementCommand(const char *command, Print &output) {
     replyLine(output, LOG_LEVEL_INFO, "Already running.");
     return;
   }
-  if (!setMeasurementGnss(wantGnss, output)) return;
+  const auto previous = liveProfile();
   settings.mode = mode;
   settings.gnssEnabled = gnssEnabled;
   measurementRunning = start && (modeHasMotionSensors(mode) || mode == MeasurementMode::Gnss);
   const bool localReady = applyLocalMeasurement(output, true);
-  if (!start || localReady) replyLine(output, LOG_LEVEL_INFO, start ? "Started %s." : "Stopped %s.",
-                                     measurementModeName(settings.mode));
+  if (!localReady || !setMeasurementGnss(wantGnss, output)) {
+    lastRejectedChange = localReady ? SetupFailure{"GNSS power request", 0} : currentLocalFailure();
+    restoreLiveProfile(previous, output);
+    return;
+  }
+  replyLine(output, LOG_LEVEL_INFO, start ? "Started %s." : "Stopped %s.", measurementModeName(settings.mode));
 }
 
 // Render the stored boot state even after a command changes the live profile.
 void printBootReport(Print &output) {
   const char *gnssState = bootReport.gnssRequested ? "start requested" :
+                          bootReport.profile.mode != MeasurementMode::Off &&
                           bootReport.profile.autostart && bootReport.profile.gnssEnabled ? "start failed" : "off";
   output.printf("[#] Boot %s, settings %s, GNSS %s, BLE %s\n",
                 bootReport.wokeFromButton ? "D12 wake" : "startup", bootReport.profileSource, gnssState,
@@ -2051,6 +2331,12 @@ void printBootReport(Print &output) {
   if (bootReport.rejectedProfile.operation) {
     output.printf("[#] Boot saved profile failed at %s (status %d)\n",
                   bootReport.rejectedProfile.operation, bootReport.rejectedProfile.status);
+    if (bootReport.motionDefaultsApplied) output.println("[#] Boot motion or Fusion defaults applied.");
+  }
+  if (bootReport.savedBarometerFailure.operation) {
+    replyLine(output, kReplyText, "Boot saved BMP581 setup failed at %s (status %d); default preset %s",
+              bootReport.savedBarometerFailure.operation, bootReport.savedBarometerFailure.status,
+              bootReport.barometerDefaultsApplied ? "applied" : "failed");
   }
   const bool motionSensorsExpected = bootReport.measurementRunning && modeHasMotionSensors(bootReport.profile.mode);
   const bool barometerExpected = bootReport.measurementRunning && modeHasBarometer(bootReport.profile.mode);
@@ -2091,8 +2377,10 @@ void printSensorStatus(Print &output, const char *name, const SensorHealth &heal
 void printSensorStatus(Print &output, const char *name, const SensorHealth &health, SensorCounts counts,
                        double requestedHz, const char *operation, int8_t lastError) {
   output.printf("[#] %s %.6g Hz requested", name, requestedHz);
-  if (health.rateMeasured) output.printf(", %.2f Hz observed", static_cast<double>(health.observedHz));
-  if (health.haveSample) output.printf(", last sample %lu ms ago", static_cast<unsigned long>(millis() - health.lastSampleMs));
+  if (health.rateMeasured) output.printf(", %.2f Hz observed across %lu ms",
+                                         static_cast<double>(health.observedHz), static_cast<unsigned long>(health.rateWindowMs));
+  if (health.haveSample) output.printf(", last accepted read %lu ms ago",
+                                       static_cast<unsigned long>(millis() - health.lastSampleMs));
   else output.print(", no valid sample yet");
   if (health.fault) output.printf(", %s", health.fault);
   output.printf("\n[#] %s %lu edges, %lu samples, %lu missed, %lu read errors", name,
@@ -2248,6 +2536,11 @@ void printUsbTransportStatus(Print &output) {
   output.printf("[#] USB telemetry %s, %zu/%zu firmware bytes queued, %lu sensor rows and %lu GNSS records dropped\n",
                 usbDataEnabled() ? "on" : "off", usbOutput.available(), usbOutput.capacity(),
                 static_cast<unsigned long>(usbRowsDropped), static_cast<unsigned long>(usbGnssDropped));
+  output.printf("[#] USB bus %s, host %s, %lu detach queue resets, %lu replies dropped\n",
+                usbBusPresent ? "present" : "absent", usbHostReady ? "ready" : "not ready",
+                static_cast<unsigned long>(usbQueueResets), static_cast<unsigned long>(usbReplyDrops));
+  output.printf("[#] Telemetry formatting failures before enqueue (both links): %lu\n",
+                static_cast<unsigned long>(telemetryFormatErrors));
   output.printf("[#] USB diagnostic lines dropped, firmware %lu, BLE library %lu\n",
                 static_cast<unsigned long>(firmwareDiagnostics.droppedLines()),
                 static_cast<unsigned long>(bleDiagnostics.droppedLines()));
@@ -2263,6 +2556,10 @@ void printBleTransportStatus(Print &output) {
                 static_cast<unsigned long>(bleRowsDropped), static_cast<unsigned long>(bleGnssDropped),
                 static_cast<unsigned long>(bleStallDisconnects));
   if (bleLastFailure) output.printf("[#] BLE last transition failure: %s\n", bleLastFailure);
+  if (bleOn) replyLine(output, kReplyText, "BLESerial notification bytes submitted: %lu",
+                       static_cast<unsigned long>(ble.getBytesTx()));
+  output.printf("[#] BLE replies dropped %lu, telemetry formatting failures before enqueue (both links) %lu\n",
+                static_cast<unsigned long>(bleReplyDrops), static_cast<unsigned long>(telemetryFormatErrors));
 }
 
 // Report the retained boot result and the live state of each subsystem.
@@ -2281,12 +2578,31 @@ void printSystemInfo(Print &output) {
     output.printf("[#] I2C probe after %s failure: ", probe.operation);
     printI2cProbe(output, probe);
   }
-  replyLine(output, LOG_LEVEL_INFO, "Host serial setting for next boot %lu baud",
+  replyLine(output, kReplyText, "Host serial setting for next boot Ls%lu baud (native USB CDC ignores it)",
                 static_cast<unsigned long>(settings.hostSerialBaud));
   printBootReport(output);
   printMeasurementState(output);
   printUsbTransportStatus(output);
   printBleTransportStatus(output);
+  if (lastRejectedChange.operation)
+    replyLine(output, kReplyText, "Last rejected change: %s (status %d)", lastRejectedChange.operation, lastRejectedChange.status);
+  if (lastRollbackFailure.operation)
+    replyLine(output, kReplyText, "Last rollback failure: %s (status %d)", lastRollbackFailure.operation, lastRollbackFailure.status);
+  if (lastI2cRecovery.attempts) {
+    const auto &recovery = lastI2cRecovery;
+    replyLine(output, kReplyText, "I2C recovery %lu: %s, %lu Hz",
+              static_cast<unsigned long>(recovery.attempts), recovery.reopened ? "controller reopened" : "controller failed",
+              static_cast<unsigned long>(recovery.clockHz));
+    if (recovery.reopened) {
+      replyLine(output, kReplyText, "After I2C restart: BMI323/BMM350 %s, BMP581 %s. See live OLED/gauge state below.",
+                !recovery.motionRequested ? "idle" : recovery.motionReady ? "ready" : "setup failed",
+                !recovery.barometerRequested ? "idle" : recovery.barometerReady ? "ready" : "setup failed");
+      if (recovery.motionFailure.operation)
+        replyLine(output, kReplyText, "Recovery failed at %s (status %d)", recovery.motionFailure.operation, recovery.motionFailure.status);
+      if (recovery.barometerFailure.operation)
+        replyLine(output, kReplyText, "BMP581 recovery failed at %s (status %d)", recovery.barometerFailure.operation, recovery.barometerFailure.status);
+    }
+  }
   printGnssStatus(output, false);
   const auto &stats = acquisition.stats();
   if (!measurementRunning || !modeHasBarometer(settings.mode)) output.println("[#] BMP581 idle");
@@ -2296,9 +2612,13 @@ void printSystemInfo(Print &output) {
   const bool motionSensorsExpected = measurementRunning && modeHasMotionSensors(settings.mode);
   if (!motionSensorsExpected) {
     output.println("[#] BMI323/BMM350 idle");
-  } else if (!acquisition.isReady()) {
-    output.printf("[#] BMI323/BMM350 setup failed at %s (status %d)\n",
-                  acquisition.failedOperation(), acquisition.failedStatus());
+  } else {
+    replyLine(output, kReplyText, "BMI323 %s, BMM350 %s",
+              acquisition.isImuReady() ? "ready" : "unavailable",
+              acquisition.isMagnetometerReady() ? "ready" : "unavailable");
+  }
+  for (const auto &error : {acquisition.lastImuSetupError(), acquisition.lastMagnetometerSetupError()}) {
+    if (error.operation) replyLine(output, kReplyText, "Last setup error at %s (status %d)", error.operation, error.status);
   }
   printSensorStatus(output, "BMI323", imuHealth, imuCounts(stats), imuRateHz(settings),
                     "readSample", stats.lastImuError);
@@ -2321,18 +2641,37 @@ void printSystemInfo(Print &output) {
     output.printf("[#] Battery %.0f%%, %.2f V, %+.1f%%/h\n",
                   battery.percent, battery.voltage, battery.changePerHour);
   } else {
-    output.printf("[#] Battery %s\n", panel.hasGauge() ? "reading unavailable" : "MAX17048 unavailable");
+    output.printf("[#] Battery %s\n", panel.gaugeReady() ? "reading unavailable" :
+                  panel.hasGauge() ? "MAX17048 wake pending" : "MAX17048 unavailable");
   }
   output.printf("[#] Battery shutdown %.2f V, restart %.2f V, USB power %s\n",
                 Board::Power::kShutdownVoltage, Board::Power::kRestartVoltage,
                 Board::Power::kUsbSense < 0 ? "unsensed" : externalPowerPresent() ? "present" : "absent");
   output.printf("[#] OLED requested %s, device %s, %lu display and %lu battery I2C errors, max panel service %lu us\n",
-                oledEnabled ? "on" : "off", panel.hasDisplay() ? "ready" : "unavailable",
+                oledEnabled ? "on" : "off", panel.hasDisplay() ? "ready" :
+                panel.displayInitializing() ? "initializing" : "unavailable",
                 static_cast<unsigned long>(panel.displayErrors()),
                 static_cast<unsigned long>(panel.batteryErrors()),
                 static_cast<unsigned long>(panel.maxServiceUs()));
+  output.printf("[#] OLED frame I2C bytes sent since boot: %lu\n", static_cast<unsigned long>(panel.displayFrameBytes()));
   output.printf("[#] OLED 0x%02X probe failures %lu, last probe Wire status %u\n", Board::Panel::kOledAddress,
                 static_cast<unsigned long>(panel.displayProbeFailures()), panel.displayProbeStatus());
+  const auto &displayFailure = panel.displayFailure();
+  if (displayFailure.operation)
+    replyLine(output, kReplyText, "Last OLED error: %s (%d)", displayFailure.operation, displayFailure.detail);
+  const auto &gaugeFailure = panel.gaugeFailure();
+  if (gaugeFailure.operation)
+    replyLine(output, kReplyText, "Last MAX17048 error: %s (%d)", gaugeFailure.operation, gaugeFailure.detail);
+  if (lastPeripheralSleep.attempted) {
+    const auto &report = lastPeripheralSleep;
+    replyLine(output, kReplyText, "Last sleep preparation: BMI323 %d, BMM350 %d, BMP581 %d, gauge failure %u, OLED failure %u (%d)",
+              report.sensors.imu, report.sensors.magnetometer, report.sensors.barometer,
+              static_cast<unsigned>(report.gaugeFailed), static_cast<unsigned>(report.oledFailed), report.oledError);
+    replyLine(output, kReplyText, "Last sleep preparation: I2C release failure %u, rail hold failure %u, GNSS/BLE timeouts %u/%u",
+              static_cast<unsigned>(report.busReleaseFailed), static_cast<unsigned>(report.railHoldFailed),
+              static_cast<unsigned>(report.gnssTimedOut), static_cast<unsigned>(report.bleTimedOut));
+  }
+  if (lastSleepCancellation) replyLine(output, kReplyText, "Last canceled sleep: %s", lastSleepCancellation);
   output.printf("[#] OLED brightness %u (%s)\n", static_cast<unsigned>(settings.oledContrast),
                 panel.contrastApplied() ? "applied" : "pending");
   output.printf("[#] Panel/gauge I2C timeout %u ms (%s)\n", useShortPanelTimeout() ? 1U : 2U,
@@ -2505,25 +2844,8 @@ void handleLinkCommand(const char *command, CommandReply &output, CommandSource 
                 acquisitionWaitState(),
                   acquisitionWait == AcquisitionWait::ModeDefault ? "mode default" : "bench override");
   } else if (strcmp(command, "Lir") == 0) {
-    SensorAcquisition::ReleasedBusLevels released;
-    const bool restarted = acquisition.restartBus(Wire, &released);
-    if (released.sampled) {
-      replyLine(output, LOG_LEVEL_INFO, "I2C with controller released: SDA=%u SCL=%u",
-                    static_cast<unsigned>(released.sda), static_cast<unsigned>(released.scl));
-    }
-    if (restarted) {
-      I2cProbe probe;
-      const unsigned acknowledged = probeI2c(probe, nullptr);
-      replyLine(output, acknowledged == 0 ? LOG_LEVEL_WARN : LOG_LEVEL_INFO,
-                "I2C controller reopened, %u/%u addresses acknowledged.",
-                acknowledged, static_cast<unsigned>(sizeof(kI2cProbeAddresses)));
-      if (logGetLevel() <= LOG_LEVEL_INFO) {
-        output.print("[#] I2C probe after restart: ");
-        printI2cProbe(output, probe);
-      }
-    } else {
-      replyLine(output, LOG_LEVEL_ERROR, "I2C controller restart failed.");
-    }
+    recoverSharedI2c(settings, measurementRunning && modeHasMotionSensors(settings.mode),
+                     measurementRunning && modeHasBarometer(settings.mode), output, true);
   } else if (strcmp(command, "Lp") == 0 || strcmp(command, "Lp0") == 0 || strcmp(command, "Lp1") == 0) {
     if (command[2]) panelServiceEnabled = command[2] == '1';
     replyLine(output, command[2] ? LOG_LEVEL_INFO : kReplyText, "OLED I2C service %s. Battery polling remains active.",
@@ -2584,7 +2906,7 @@ void handleDataCommand(const char *command, Print &output) {
 }
 
 bool haveRecentImuSample() {
-  return acquisition.isReady() && imuHealth.haveSample &&
+  return acquisition.isImuReady() && imuHealth.haveSample &&
          millis() - imuHealth.lastSampleMs < kMinimumSampleTimeoutMs;
 }
 
@@ -2940,10 +3262,7 @@ void serviceCalibrationCapture() {
     }
   }
   if (!calibrationCapture.exporting()) return;
-  if (!Serial) {
-    calibrationCapture.endExport();
-    return;
-  }
+  if (!usbHostReady) return;
   constexpr size_t kExportChunk = 256;
   if (outputRoom(usbOutput) < kUsbReplyBytes + kExportChunk) return;
   char chunk[kExportChunk];
@@ -2968,7 +3287,7 @@ void processCommand(const char *input, CommandReply &output, CommandSource sourc
       case '?': printHelp(output); return;
       case 'H': printTelemetryHeaders(output); return;
       case 'i': printSystemInfo(output); return;
-      case 's': printSettings(settings, output); return;
+      case 's': printMeasurementState(output); printSettings(settings, output); return;
       case 'I': printImuSample(output); return;
       case 'M': printMagneticSample(output); return;
       case 'F': printEulerSample(output); return;
@@ -2983,6 +3302,7 @@ void processCommand(const char *input, CommandReply &output, CommandSource sourc
       case '<': handleMeasurementCommand(input, output); return;
       case 'x':
         reportingBeforeReboot = dataReporting;
+        gnssBeforeReboot = gnss.requestedOn();
         dataReporting = false;
         rebootPending = true;
         scheduleBleChange(source);
@@ -3094,6 +3414,37 @@ void serviceCommands(Stream &stream, CommandReader &reader, OutputQueue &queue, 
   commandReply.enqueue(queue);
 }
 
+void refreshUsbSession() {
+  usbHostReady = Serial;
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+  usbBusPresent = usbHostReady || Serial.isPlugged();
+#else
+  usbBusPresent = usbHostReady;
+#endif
+  if (usbBusPresent) {
+    usbDetachPending = false;
+    usbSessionActive = true;
+  } else if (usbSessionActive) {
+    const uint32_t now = millis();
+    if (!usbDetachPending) {
+      usbDetachPending = true;
+      usbDetachStartedMs = now;
+    } else if (now - usbDetachStartedMs >= kUsbDetachMs) {
+      usbSessionActive = false;
+      usbReader.reset();
+      usbOutput.clear();
+      calibrationCapture.endExport();
+      firmwareDiagnostics.resetSession();
+      bleDiagnostics.resetSession();
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+      Serial.flush(); // With HWCDC detached, discard its pending transmit bytes.
+      for (int pending = Serial.available(); pending > 0; --pending) Serial.read();
+#endif
+      ++usbQueueResets;
+    }
+  }
+}
+
 // Hand off only the bytes USB has room for. A short write leaves the suffix queued.
 void drainUsbOutput() {
   if (usbOutput.available() == 0 || !Serial) return;
@@ -3149,7 +3500,8 @@ const char *panelSensorState(bool expected, bool ready, const SensorHealth &heal
 const char *panelSensorState(bool expected, bool ready, const SensorHealth &health) {
   if (!expected) return "OFF";
   if (!ready || health.fault) return "ERR";
-  return health.haveSample ? "RUN" : "WAIT";
+  if (!health.haveSample) return "WAIT";
+  return millis() - health.lastSampleMs < kMinimumSampleTimeoutMs ? "RUN" : "STALE";
 }
 
 const char *panelGnssState(const GnssReceiver::Status &status, uint32_t now) {
@@ -3301,23 +3653,18 @@ void renderMagneticPage(ActivityPanelText &text, uint32_t nowUs) {
   }
 }
 
-void renderBatteryPage(ActivityPanelText &text) {
-  auto &lines = text.lines;
+void renderBatteryPage(ActivityPanelText &text, uint32_t now) {
   const auto &battery = panel.battery();
-  if (!battery.valid) {
-    snprintf(lines[0], sizeof(lines[0]), "Battery");
-    snprintf(lines[1], sizeof(lines[1]), "%s", panel.hasGauge() ? "No valid reading" : "Gauge unavailable");
-    return;
+  const bool fresh = battery.valid && now - panel.batterySampleMs() < 2 * ActivityPanel::kBatteryIntervalMs;
+  const char* unavailable = fresh ? nullptr : !panel.hasGauge() ? "Gauge unavailable" :
+                            panel.batterySampleMs() ? "Battery stale" : "No valid reading";
+  const auto page = MediBrickPanel::batteryPage(battery.percent, battery.voltage, battery.changePerHour, unavailable);
+  memcpy(text.lines, page.lines, sizeof text.lines);
+  if (page.fill >= 0) {
+    text.layout = ActivityPanelText::Layout::Battery;
+    text.batteryFill = static_cast<uint8_t>(page.fill);
+    text.chargeBarPixels = static_cast<int8_t>(page.rateFill);
   }
-  text.layout = ActivityPanelText::Layout::Battery;
-  text.batteryPercent = static_cast<uint8_t>(std::lround(std::fmin(100.0f, std::fmax(0.0f, battery.percent))));
-  const float rate = battery.changePerHour;
-  const float magnitude = std::fabs(rate);
-  const long pixels = std::lround(std::fmin(magnitude, 10.0f) * 3.0f);
-  text.chargeBarPixels = static_cast<int8_t>((rate < 0 ? -1 : 1) *
-                          (pixels == 0 && magnitude > 0.05f ? 1 : pixels));
-  snprintf(lines[0], sizeof(lines[0]), "%+.1f%%/h", rate);
-  snprintf(lines[1], sizeof(lines[1]), "%u%% %.2fV", static_cast<unsigned>(text.batteryPercent), battery.voltage);
 }
 
 // Build the 128x32 screen from cached state so drawing never performs sensor reads.
@@ -3349,7 +3696,7 @@ void refreshPanelText(uint32_t now, bool sleepPrompt) {
   } else if (panelPage == PanelPage::GnssClock) {
     renderGnssClockPage(text, now);
   } else if (panelPage == PanelPage::Battery) {
-    renderBatteryPage(text);
+    renderBatteryPage(text, now);
   } else if (panelPage == PanelPage::Acceleration || panelPage == PanelPage::Gyroscope) {
     renderImuVectorPage(text, panelPage == PanelPage::Gyroscope);
   } else if (panelPage == PanelPage::Magnetometer) {
@@ -3357,25 +3704,24 @@ void refreshPanelText(uint32_t now, bool sleepPrompt) {
   } else {
     const bool motionSensorsExpected = measurementRunning && modeHasMotionSensors(settings.mode);
     const bool barometerExpected = measurementRunning && modeHasBarometer(settings.mode);
-    const char *run = measurementRunning || gnss.requestedOn() ? "RUN" : "STOP";
-    if (battery.valid) {
-      snprintf(lines[0], sizeof(lines[0]), "m%u %-4s  BAT %3.0f%%",
-               static_cast<unsigned>(settings.mode), run, battery.percent);
-    } else {
-      snprintf(lines[0], sizeof(lines[0]), "m%u %-4s  BAT --", static_cast<unsigned>(settings.mode), run);
-    }
-    snprintf(lines[1], sizeof(lines[1]), "IMU %-4s MAG %-4s",
-             panelSensorState(motionSensorsExpected, acquisition.isReady(), imuHealth),
-             panelSensorState(motionSensorsExpected, acquisition.isReady(), magHealth));
-    snprintf(lines[2], sizeof(lines[2]), "BMP %-4s GNSS %s",
-             panelSensorState(barometerExpected, acquisition.isBarometerReady(), baroHealth),
-             panelGnssState(gnss.status(), now));
-    if (battery.valid && battery.percent < kLowBatteryPercent) {
-      snprintf(lines[3], sizeof(lines[3]), "LOW BATTERY");
-    } else {
-      snprintf(lines[3], sizeof(lines[3]), "BLE %s",
-               bleSubscribed ? "LINK" : bleOn ? "READY" : "OFF");
-    }
+    const bool batteryFresh = battery.valid && now - panel.batterySampleMs() < 2 * ActivityPanel::kBatteryIntervalMs;
+    const char* imu = panelSensorState(motionSensorsExpected, acquisition.isImuReady(), imuHealth);
+    const char* mag = panelSensorState(motionSensorsExpected, acquisition.isMagnetometerReady(), magHealth);
+    const char* baro = panelSensorState(barometerExpected, acquisition.isBarometerReady(), baroHealth);
+    const char* gps = panelGnssState(gnss.status(), now);
+    const bool running = !strcmp(imu, "RUN") || !strcmp(baro, "RUN") || !strcmp(gps, "FIX");
+    const bool fault = !strcmp(imu, "ERR") || !strcmp(baro, "ERR") || !strcmp(gps, "ERR");
+    const bool stale = !strcmp(imu, "STALE") || !strcmp(baro, "STALE");
+    const char* run = settings.mode == MeasurementMode::Off ? "OFF" :
+                      !measurementRunning && !gnss.requestedOn() ? "PAUSE" :
+                      running ? "RUN" : fault ? "ERR" : stale ? "STALE" : "WAIT";
+    char mode[8];
+    snprintf(mode, sizeof mode, "m%u", static_cast<unsigned>(settings.mode));
+    MediBrickPanel::statusHeader(lines[0], mode, run, batteryFresh, battery.percent);
+    MediBrickPanel::statusLinks(lines[1], usbHostReady, bleSubscribed ? "LINK" : bleOn ? ble.isConnected() ? "CONN" : "ADV" : "OFF");
+    snprintf(lines[2], sizeof lines[2], "IMU %-5s MAG %s", imu, mag);
+    if (batteryFresh && battery.percent < kLowBatteryPercent) snprintf(lines[3], sizeof lines[3], "LOW BAT");
+    else snprintf(lines[3], sizeof lines[3], "BMP %-5s GNSS %s", baro, gps);
   }
   panel.show(text);
 }
@@ -3383,7 +3729,7 @@ void refreshPanelText(uint32_t now, bool sleepPrompt) {
 // Leave room for a bounded panel operation before the next IMU sample.
 // Allow the panel to report faults even when fresh IMU samples stop arriving.
 bool panelHasBusWindow(uint32_t now, uint32_t budgetUs) {
-  if (sleepPending || !acquisition.isReady() || now - imuHealth.lastSampleMs >= kMinimumSampleTimeoutMs) return true;
+  if (sleepPending || !acquisition.isImuReady() || now - imuHealth.lastSampleMs >= kMinimumSampleTimeoutMs) return true;
   if (!imuHealth.haveSample) return false;
   const uint32_t imuPeriod = 1000000UL / imuRateHz(settings);
   const uint32_t age = micros() - acquisition.lastImuSample().timestampUs;
@@ -3457,13 +3803,22 @@ bool batteryStartupAllowed() {
 
 void requestSleep(bool forLowBattery) {
   if (bleShutdownIncomplete && !forLowBattery) {
-    LOGE("Sleep canceled. Reboot to recover the BLE host.");
+    lastSleepCancellation = "BLE host shutdown incomplete. Use x over USB.";
+    LOGE("%s", lastSleepCancellation);
     return;
   }
   gnssBeforeSleep = gnss.requestedOn();
   if (!gnss.requestPower(false)) {
     LOGE("GNSS shutdown request failed.");
-    if (!forLowBattery) return;
+    if (!forLowBattery) {
+      lastSleepCancellation = "GNSS shutdown request failed.";
+      return;
+    }
+  }
+  if (forLowBattery) {
+    pendingProfileRollback.reset();
+    bleRestoreTarget.reset();
+    rebootPending = false;
   }
   lowBatterySleep = forLowBattery;
   sleepPending = true;
@@ -3545,7 +3900,38 @@ bool armDeepSleepPins(bool wakeOnRelease) {
          rtc_gpio_hold_en(kRtcGnssEnable) == ESP_OK;
 }
 
+constexpr auto kRtcStemmaPower = static_cast<gpio_num_t>(PIN_I2C_POWER);
+constexpr auto kRtcPixelPower = static_cast<gpio_num_t>(NEOPIXEL_POWER);
+constexpr auto kRtcSda = static_cast<gpio_num_t>(Board::I2c::kSda);
+constexpr auto kRtcScl = static_cast<gpio_num_t>(Board::I2c::kScl);
+
+bool holdRailOff(gpio_num_t pin) {
+  return rtc_gpio_init(pin) == ESP_OK && rtc_gpio_set_level(pin, 0) == ESP_OK &&
+         rtc_gpio_set_direction(pin, RTC_GPIO_MODE_OUTPUT_ONLY) == ESP_OK &&
+         rtc_gpio_hold_en(pin) == ESP_OK;
+}
+
+void restoreDigitalPin(gpio_num_t pin) {
+  rtc_gpio_hold_dis(pin);
+  rtc_gpio_deinit(pin);
+}
+
+void restoreFeatherRails() {
+  gpio_set_level(kRtcStemmaPower, 1);
+  gpio_set_level(kRtcPixelPower, 1);
+  restoreDigitalPin(kRtcStemmaPower);
+  restoreDigitalPin(kRtcPixelPower);
+  pinMode(PIN_I2C_POWER, OUTPUT);
+  digitalWrite(PIN_I2C_POWER, HIGH);
+  pinMode(NEOPIXEL_POWER, OUTPUT);
+  digitalWrite(NEOPIXEL_POWER, HIGH);
+  delay(20);
+  restoreDigitalPin(kRtcSda);
+  restoreDigitalPin(kRtcScl);
+}
+
 void cancelSleep(const char *message) {
+  lastSleepCancellation = message;
   sleepPending = false;
   lowBatterySleep = false;
   batteryLowTracking = false;
@@ -3555,8 +3941,12 @@ void cancelSleep(const char *message) {
   if (gnssBeforeSleep && !gnss.requestPower(true)) LOGE("GNSS could not resume after canceled sleep.");
   if (sleepPeripheralsPrepared) {
     sleepPeripheralsPrepared = false;
-    panel.setBatterySleep(false);
-    panel.setDisplayPower(oledEnabled);
+    if (acquisition.startBus(Wire)) {
+      panel.beginBattery();
+      panel.beginDisplay(i2cClockHz(settings));
+    } else {
+      LOGE("Could not restore I2C after canceled sleep.");
+    }
     commandReply.clear();
     applyLocalMeasurement(commandReply, true);
     commandReply.enqueue(usbOutput);
@@ -3585,6 +3975,10 @@ void serviceSleepShutdown() {
       (!lowBatterySleep && (buttonPressed || buttonRawPressed))) return;
 
   if (!sleepPeripheralsPrepared) {
+    lastPeripheralSleep = {};
+    lastPeripheralSleep.attempted = true;
+    lastPeripheralSleep.gnssTimedOut = !gnss.powerIsOff();
+    lastPeripheralSleep.bleTimedOut = transportsBusy;
     if (lowBatterySleep && !batteryStartupBlocked) {
       if (!gnss.powerIsOff()) LOGW("GNSS shutdown timed out. Holding D10 low in sleep.");
       if (transportsBusy) LOGW("BLE shutdown timed out. Entering deep sleep.");
@@ -3592,12 +3986,18 @@ void serviceSleepShutdown() {
     const uint16_t previousTimeout = Wire.getTimeOut();
     Wire.setTimeOut(kI2cDiagnosticTimeoutMs);
     const auto status = acquisition.prepareForDeepSleep(Wire);
+    lastPeripheralSleep.sensors = status;
     Wire.setTimeOut(previousTimeout);
     if (status.imu != BMI3_OK) LOGW("BMI323 suspend failed (status %d).", status.imu);
     if (status.magnetometer != BMM350_OK) LOGW("BMM350 suspend failed (status %d).", status.magnetometer);
     if (status.barometer != BMP5_OK) LOGW("BMP581 deep standby failed (status %d).", status.barometer);
-    if (!panel.setBatterySleep(true)) LOGW("MAX17048 sleep failed.");
-    panel.setDisplayPower(false);
+    lastPeripheralSleep.gaugeFailed = !panel.setBatterySleep(true);
+    if (lastPeripheralSleep.gaugeFailed) LOGW("MAX17048 sleep failed.");
+    lastPeripheralSleep.oledFailed = !panel.prepareDisplaySleep();
+    if (lastPeripheralSleep.oledFailed) {
+      lastPeripheralSleep.oledError = panel.displayFailure().detail;
+      LOGW("SSD1306 display and charge pump shutdown failed (%d).", lastPeripheralSleep.oledError);
+    }
     fusionReady = false;
     fusionMoving = false;
     sleepPeripheralsPrepared = true;
@@ -3611,12 +4011,23 @@ void serviceSleepShutdown() {
   const bool wakeAsserted = armed && rtc_gpio_get_level(kRtcButton) == (wakeOnRelease ? 1 : 0);
   // This only returns if sleep is rejected.
   if (armed && !wakeAsserted) {
-    if (lowBatterySleep) lowBatteryWakeLock = true;
-    esp_deep_sleep_try_to_start();
+    panel.resetBusState();
+    const bool busStopped = acquisition.stopBus(Wire);
+    const bool busReleased = busStopped && rtc_gpio_isolate(kRtcSda) == ESP_OK &&
+                             rtc_gpio_isolate(kRtcScl) == ESP_OK;
+    lastPeripheralSleep.busReleaseFailed = !busReleased;
+    const bool stemmaOff = busReleased && holdRailOff(kRtcStemmaPower);
+    const bool pixelOff = holdRailOff(kRtcPixelPower);
+    lastPeripheralSleep.railHoldFailed = (busReleased && !stemmaOff) || !pixelOff;
+    if (rtc_gpio_get_level(kRtcButton) != (wakeOnRelease ? 1 : 0)) {
+      if (lowBatterySleep) lowBatteryWakeLock = true;
+      esp_deep_sleep_try_to_start();
+    }
+    restoreFeatherRails();
   }
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
   restoreAwakePins();
-  if (!wakeAsserted && !lowBatterySleep) cancelSleep("Could not enter deep sleep.");
+  if (!lowBatterySleep) cancelSleep("Could not enter deep sleep.");
 }
 
 // Give the operator time to open USB Serial before sensor initialization.
@@ -3661,6 +4072,7 @@ void setup() {
 #if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
   Serial.setTxTimeoutMs(0);
 #endif
+  restoreFeatherRails();
   // Read the gauge before a saved profile can start high-current loads.
   const uint32_t bootClockHz = i2cClockHz(status == SettingsRead::Loaded ? saved : settings);
   acquisition.setBusClock(Wire, bootClockHz);
@@ -3681,8 +4093,9 @@ void setup() {
   commandReply.enqueue(usbOutput);
   commandReply.clear();
   if (status == SettingsRead::Loaded) {
-    const bool applied = applyProfile(saved, commandReply, CommandSource::Usb, &bootReport.rejectedProfile, true);
-    bootReport.profileSource = bootReport.rejectedProfile.operation ? "defaults after saved sensor profile failed" : "saved profile";
+    const bool applied = applyProfile(saved, commandReply, CommandSource::Usb, true);
+    bootReport.profileSource = "saved profile";
+    logSetLevel(settings.links.logLevel);
     if (applied) LOGI("Loaded saved settings.");
   } else {
     if (status == SettingsRead::Invalid) {
@@ -3734,6 +4147,7 @@ void setup() {
 
 // Service sensors first. Each link drains independently of the other.
 void loop() {
+  refreshUsbSession();
   if (batteryStartupBlocked) {
     firmwareDiagnostics.drain();
     drainUsbOutput();
@@ -3768,7 +4182,8 @@ void loop() {
     if (links) queueSensorOutput(links);
   }
   serviceGnssOutput();
-  if (!rebootPending && !sleepPending && !calibrationCapture.exporting()) {
+  if (!rebootPending && !sleepPending && !pendingProfileRollback && !bleRestoreTarget &&
+      usbSessionActive && !calibrationCapture.exporting()) {
     serviceCommands(Serial, usbReader, usbOutput, CommandSource::Usb);
   }
   if (!rebootPending && !sleepPending && bleChange == BleChange::Idle && bleSessionReady()) {
@@ -3786,13 +4201,17 @@ void loop() {
   serviceBleChange();
   serviceSleepShutdown();
   sampleSystemResources();
-  if (rebootPending && !bleOn && bleChange == BleChange::Idle &&
-      millis() - rebootRequestedMs >= 250 && gnss.powerIsOff()) {
-    ESP.restart();
+  if (rebootPending && !bleOn && bleChange == BleChange::Idle) {
+    const uint32_t elapsed = millis() - rebootRequestedMs;
+    if (elapsed >= 250 && gnss.powerIsOff()) ESP.restart();
+    if (elapsed >= kGnssSleepTimeoutMs) {
+      cancelBleChange("Reboot canceled. GNSS shutdown timed out.");
+      if (settings.links.bleEnabled) startBle();
+    }
   }
   // GNSS UART service runs in its own task. The foreground can wait for a
   // tick when there is no local acquisition and the links have no traffic.
-  const bool idleMode = settings.mode == MeasurementMode::Off && !measuring;
+  const bool idleMode = !measuring;
   const bool gnssOnlyMode = settings.mode == MeasurementMode::Gnss &&
                             !acquisition.isReady() && !acquisition.isBarometerReady();
   if ((idleMode || gnssOnlyMode) && !rebootPending && !sleepPending && !calibrationCapture.exporting() &&

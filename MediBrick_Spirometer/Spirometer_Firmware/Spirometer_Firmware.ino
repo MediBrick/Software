@@ -38,6 +38,7 @@
 #include "SpirometerFlow.h"
 #include "SpirometerBatteryPolicy.h"
 #include "SpirometerPanel.h"
+#include "../../Common/PanelPages.h"
 #include "SpirometerPressure.h"
 #include "SpirometerVolume.h"
 
@@ -361,7 +362,7 @@ bool clearSettings() {
 // The help text determines how much space each output queue reserves for replies.
 // ============================================================================
 
-constexpr char kFirmwareVersion[] = "v0.1.0-rc.1";
+constexpr char kFirmwareVersion[] = "v0.1.0-rc.2";
 constexpr char kHelpBorder[] = "===================================================================================";
 constexpr char kHelpRows[][sizeof(kHelpBorder)] = {
     "| GENERAL COMMANDS                       | DATA AND START/STOP                    |",
@@ -1398,6 +1399,7 @@ void printSystemInfo(Print &output) {
                 panel.displayRequested() ? "on" : "off", static_cast<unsigned>(settings.oledContrast));
   const auto &gaugeTiming = panel.gaugeTiming();
   const auto &displayTiming = panel.displayTiming();
+  output.printf("[#] OLED frame I2C bytes sent since boot: %lu.\n", static_cast<unsigned long>(panel.displayFrameBytes()));
   output.printf("[#] Panel errors battery %lu, OLED %lu, max I2C service %lu us.\n",
                 static_cast<unsigned long>(panel.batteryErrors()),
                 static_cast<unsigned long>(panel.displayErrors()),
@@ -2346,8 +2348,8 @@ bool panelTextDirty = true;
 uint32_t panelRefreshMs = 0;
 
 void refreshPanelText(uint32_t now) {
-  SpirometerPanelText text{};
-  auto &lines = text.lines;
+  SpirometerPanelFrame frame{};
+  auto &lines = frame.lines;
   const auto &battery = panel.battery();
   if (sleepPending) {
     snprintf(lines[0], sizeof(lines[0]), "Going to sleep");
@@ -2357,27 +2359,33 @@ void refreshPanelText(uint32_t now) {
     snprintf(lines[0], sizeof(lines[0]), "Release button");
     snprintf(lines[1], sizeof(lines[1]), "to go to sleep");
   } else if (panelPage == PanelPage::Status) {
-    snprintf(lines[0], sizeof(lines[0]), "Status  %s", bootReport.wokeFromButton ? "D9 wake" : "Boot");
-    snprintf(lines[1], sizeof(lines[1]), "m%u  %-7s CSV %s", static_cast<unsigned>(settings.mode),
-             settings.mode == MeasurementMode::Off ? "OFF" : measurementRequested ? "RUN" : "PAUSED",
-             dataReporting ? "ON" : "OFF");
-    const char *link = bleSessionReady() ? "LINK" : bleOn ? "READY" : "OFF";
-    snprintf(lines[2], sizeof(lines[2]), "USB %-5s BLE %s", usbHostReady ? "READY" : "WAIT", link);
-    if (battery.valid) {
-      snprintf(lines[3], sizeof(lines[3]), "BAT %3.0f%% %5.2f V", battery.percent, battery.voltage);
-    } else {
-      snprintf(lines[3], sizeof(lines[3]), "%s", panel.hasGauge() ? "BAT --" : "Gauge unavailable");
-    }
+    const uint32_t nowUs = micros();
+    const bool flowExpected = hasFlow(settings.mode) && flowPowerEnabled && measurementRequested;
+    const bool pressureExpected = hasPressure(settings.mode) && measurementRequested;
+    const auto* flow = flowExpected ? flowSensor.freshSample(nowUs) : nullptr;
+    const auto* pressure = pressureExpected ? pressureSensor.freshSample(nowUs) : nullptr;
+    const bool flowFault = flowExpected && (!flowSensor.running() || flowSensor.readBackoff());
+    const bool pressureFault = pressureExpected && (!pressureSensor.running() || pressureSensor.readBackoff());
+    const bool flowStale = flowExpected && !flow && flowSensor.stats().samples;
+    const bool pressureStale = pressureExpected && !pressure && pressureSensor.stats().samples;
+    const char* run = settings.mode == MeasurementMode::Off ? "OFF" : !measurementRequested ? "PAUSE" :
+                      flow || pressure ? "RUN" : flowFault || pressureFault ? "ERR" :
+                      flowStale || pressureStale ? "STALE" : "WAIT";
+    char mode[8];
+    snprintf(mode, sizeof mode, "m%u", static_cast<unsigned>(settings.mode));
+    MediBrickPanel::statusHeader(lines[0], mode, run, battery.valid, battery.percent);
+    MediBrickPanel::statusLinks(lines[1], usbHostReady, bleSessionReady() ? "LINK" : bleOn ? ble.isConnected() ? "CONN" : "ADV" : "OFF");
+    snprintf(lines[2], sizeof lines[2], "Flow %s P %s",
+             !flowExpected ? "OFF" : flowFault ? "ERR" : flow ? "RUN" : flowStale ? "STALE" : "WAIT",
+             !pressureExpected ? "OFF" : pressureFault ? "ERR" : pressure ? "RUN" : pressureStale ? "STALE" : "WAIT");
+    if (battery.valid && battery.percent < 10.0f) snprintf(lines[3], sizeof lines[3], "LOW BAT");
+    else if (flow) snprintf(lines[3], sizeof lines[3], "Flow %+7.1f slm", flow->slm);
+    else if (pressure) snprintf(lines[3], sizeof lines[3], "P %+8.1f mbar", pressureSensor.pressureMbar(*pressure));
+    else if (hasFlow(settings.mode) && !flowPowerEnabled) snprintf(lines[3], sizeof lines[3], "Flow power off");
+    else snprintf(lines[3], sizeof lines[3], "CSV %s", dataReporting ? "ON" : "OFF");
   } else if (panelPage == PanelPage::Battery) {
-    snprintf(lines[0], sizeof(lines[0]), "Battery");
-    if (battery.valid) {
-      snprintf(lines[1], sizeof(lines[1]), "%3.0f%%   %5.2f V", battery.percent, battery.voltage);
-      snprintf(lines[2], sizeof(lines[2]), "%+7.1f %%/h", battery.changePerHour);
-      snprintf(lines[3], sizeof(lines[3]), "%s", battery.percent < 10.0f ? "LOW BATTERY" :
-               battery.changePerHour > 0 ? "Charging" : battery.changePerHour < 0 ? "Discharging" : "Steady");
-    } else {
-      snprintf(lines[1], sizeof(lines[1]), "%s", panel.hasGauge() ? "No valid reading" : "Gauge unavailable");
-    }
+    panel.showBattery();
+    return;
   } else if (hasFlow(settings.mode) && (settings.volumeEnabled || volumeCapture.state() != SpirometerVolume::State::Idle)) {
     const auto volume = volumeCapture.liters(settings.volumeFactor);
     snprintf(lines[0], sizeof(lines[0]), "Volume %s", volumeStateName());
@@ -2409,7 +2417,7 @@ void refreshPanelText(uint32_t now) {
       snprintf(lines[3], sizeof(lines[3]), "BAT --  BLE %s", link);
     }
   }
-  panel.show(text);
+  panel.show(frame);
 }
 
 void servicePanel(uint32_t now) {

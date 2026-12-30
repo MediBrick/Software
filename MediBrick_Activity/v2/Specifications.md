@@ -1,6 +1,6 @@
 # Activity Brick v2 specifications
 
-Review draft for the Adafruit Feather ESP32-S3. See the [hardware design](https://github.com/MediBrick/IMU_Brick/blob/main/v2/Activity%20Brick%20V2%20Design.md) and [development tasks](TaskList.md).
+Review draft for the Adafruit Feather ESP32-S3. See the [hardware design](https://github.com/MediBrick/IMU_Brick/blob/main/v2/Activity%20Brick%20V2%20Design.md) and [development tasks](Activity_Firmware/TaskList.md).
 
 ## Board pins
 

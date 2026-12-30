@@ -174,3 +174,12 @@ For each run, record the exact build and dependency versions, board and populate
 
 - [x] Updated the [firmware guide](Spirometer_Firmware.md) with startup power and retries, the flow-gap histogram, temporary development profile migration, the battery policy's activation prerequisite, and the desktop check command.
 - [ ] Update the firmware guide with the final hardware qualification results, including the replacement OLED and live battery protection.
+
+## Shared OLED panel harmonization
+
+- [x] Implemented the common Status rows and retained the graphical Battery and flow/volume views.
+- [x] Implemented changed-region transfers with 6-byte data bursts during 100 kHz volume capture and up to 12 bytes otherwise.
+- [x] Offline verification. Both Feather ESP32-S3 Hardware CDC builds and the No-PSRAM TinyUSB build passed. The host suite with development profiles passed, including partial writes, page replacement, sparse updates, and full refresh recovery in the [shared OLED transfer test](../tests/panel_transfer_test.cpp).
+- [ ] Bench-test repeated page changes and OLED recovery during a reference-volume capture. Compare flow gaps, integrated volume, OLED traffic, and button response with the baseline.
+  - Pass when reference-volume capture stays within the established flow-gap and volume acceptance limits while the operator changes pages, with no additional interruptions attributable to the OLED.
+  - Record matched off, steady-page, repeated-page-change, and OLED recovery runs. Use the OLED frame I²C byte counter in `i` and record the longest service time and button-to-visible delay. A steady frame should produce no frame writes. A small field change should send fewer bytes than a full refresh.

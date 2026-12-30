@@ -1,5 +1,6 @@
 // OLED and battery service adapted from Activity v2 ActivityPanel.
 #include "SpirometerPanel.h"
+#include "../../Common/PanelPages.h"
 
 #include <algorithm>
 #include <cstring>
@@ -21,10 +22,8 @@ constexpr uint8_t kGaugeHibernate = 0x0a;
 constexpr uint8_t kGaugeConfig = 0x0c;
 constexpr uint16_t kGaugeSleepBit = 0x0080;
 constexpr uint8_t kDisplayCommands = 0x00;
-constexpr uint8_t kDisplayData = 0x40;
 constexpr size_t kDisplayChunkBytes = 12;
 constexpr size_t kCaptureDisplayChunkBytes = 6;
-constexpr size_t kDisplayBytes = kWidth * (kHeight / 8);
 }
 
 SpirometerPanel::SpirometerPanel(TwoWire& wire) : wire_(wire)
@@ -60,7 +59,6 @@ void SpirometerPanel::begin(uint32_t clockHz)
             display_->setTextWrap(false);
             display_->setTextColor(SSD1306_WHITE);
             display_->clearDisplay();
-            windowPending_ = true;
             if (!setDisplayPower(displayRequested_)) display_.reset();
         }
         else
@@ -90,24 +88,40 @@ void SpirometerPanel::invalidateBus()
     display_.reset();
     displayOn_ = false;
     displayPowerKnown_ = false;
-    windowPending_ = false;
-    displayOffset_ = 0;
+    frameTransfer_.invalidate();
     displayRetry_ = false;
-    lastText_ = {};
+    lastFrame_ = {};
 }
 
-void SpirometerPanel::show(const SpirometerPanelText& text)
+void SpirometerPanel::show(const SpirometerPanelFrame& frame)
 {
-    if (!display_ || std::memcmp(lastText_.lines, text.lines, sizeof(text.lines)) == 0) return;
-    lastText_ = text;
+    if (!display_ || (lastFrame_.batteryFill == frame.batteryFill &&
+                     lastFrame_.rateFill == frame.rateFill &&
+                     std::memcmp(lastFrame_.lines, frame.lines, sizeof(frame.lines)) == 0)) return;
+    lastFrame_ = frame;
     display_->clearDisplay();
+    const bool batteryGraphics = frame.batteryFill >= 0;
+    if (batteryGraphics) MediBrickPanel::drawBatteryBars(*display_, frame.batteryFill, frame.rateFill);
     for (uint8_t row = 0; row < 4; ++row)
     {
-        display_->setCursor(0, row * 8);
-        display_->print(text.lines[row]);
+        display_->setCursor(batteryGraphics ? 68 : 0, row * 8);
+        display_->print(frame.lines[row]);
     }
-    windowPending_ = true;
-    displayOffset_ = 0;
+    frameTransfer_.queue();
+}
+
+void SpirometerPanel::showBattery()
+{
+    if (!display_) return;
+    SpirometerPanelFrame frame{};
+    const char* unavailable = battery_.valid ? nullptr : !gaugeFound_ ? "Gauge unavailable" :
+                              battery_.updatedMs ? "Battery stale" : "No valid reading";
+    const auto batteryPage = MediBrickPanel::batteryPage(
+        battery_.percent, battery_.voltage, battery_.changePerHour, unavailable);
+    std::memcpy(frame.lines, batteryPage.lines, sizeof frame.lines);
+    frame.batteryFill = batteryPage.fill;
+    frame.rateFill = batteryPage.rateFill;
+    show(frame);
 }
 
 void SpirometerPanel::service(uint32_t nowMs, bool fastBus, bool volumeCaptureActive)
@@ -154,8 +168,7 @@ bool SpirometerPanel::setDisplayPower(bool on)
     displayOn_ = ok && on;
     if (displayOn_)
     {
-        windowPending_ = true;
-        displayOffset_ = 0;
+        frameTransfer_.queue();
     }
     return ok;
 }
@@ -184,8 +197,7 @@ bool SpirometerPanel::setContrast(uint8_t contrast)
 bool SpirometerPanel::prepareDisplaySleep()
 {
     if (!display_) return false;
-    windowPending_ = false;
-    displayOffset_ = kDisplayBytes;
+    frameTransfer_.invalidate();
     constexpr uint8_t commands[] = {SSD1306_DISPLAYOFF, SSD1306_CHARGEPUMP, 0x10};
     const uint16_t previousTimeout = wire_.getTimeOut();
     wire_.setTimeOut(kTransferTimeoutMs);
@@ -331,35 +343,22 @@ bool SpirometerPanel::sendDisplayBytes(uint8_t control, const uint8_t* bytes, si
     return ok;
 }
 
-// Set the address window once per changed frame, then send one short burst per
-// service call. The foreground can poll the sensors between bursts.
+// One transfer per foreground pass, including address commands and capture.
 bool SpirometerPanel::serviceDisplay(uint32_t nowMs, size_t chunkBytes)
 {
-    if (!displayOn_ || (!windowPending_ && displayOffset_ == kDisplayBytes)) return false;
+    if (!displayOn_ || !frameTransfer_.pending()) return false;
     if (displayRetry_ && nowMs - displayFailedMs_ < kDisplayRetryMs) return false;
-    bool ok;
-    if (windowPending_)
-    {
-        constexpr uint8_t window[] = {
-            SSD1306_COLUMNADDR, 0, kWidth - 1, SSD1306_PAGEADDR, 0, kHeight / 8 - 1
-        };
-        ok = sendDisplayBytes(kDisplayCommands, window, sizeof(window));
-        windowPending_ = !ok;
-    }
-    else
-    {
-        const size_t remaining = kDisplayBytes - displayOffset_;
-        const size_t count = std::min(remaining, chunkBytes);
-        ok = sendDisplayBytes(kDisplayData, display_->getBuffer() + displayOffset_, count);
-        if (ok) displayOffset_ += count;
-    }
-    displayRetry_ = !ok;
-    if (!ok)
+    using Step = MediBrickPanel::OledFrameTransfer::Step;
+    const auto step = frameTransfer_.service(display_->getBuffer(), chunkBytes,
+        [this](uint8_t control, const uint8_t* bytes, size_t count) {
+            return sendDisplayBytes(control, bytes, count);
+        });
+    displayRetry_ = step == Step::Failed;
+    if (displayRetry_)
     {
         ++displayErrors_;
         displayFailedMs_ = nowMs;
-        displayOffset_ = 0;
-        windowPending_ = true;
+        frameTransfer_.queue();
     }
-    return true;
+    return step != Step::Idle;
 }

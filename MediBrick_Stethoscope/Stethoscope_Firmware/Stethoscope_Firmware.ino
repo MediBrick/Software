@@ -22,6 +22,8 @@ Anthropic Claude assisted development
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include "../../Common/OledFrameTransfer.h"
+#include "../../Common/PanelPages.h"
 #include <MPR.h>                                // UUtzinger_MPR, github.com/uutzinger/Arduino_MPR
 #include <driver/gpio.h>
 #include <driver/rtc_io.h>
@@ -41,7 +43,7 @@ Anthropic Claude assisted development
 #include <Linereader.h>
 #include <RingBuffer.h>
 
-#define APP_VERSION 1.6
+#define APP_VERSION 1.7
 #define BAUDRATE 500000                        // baud rate of the USB serial port (ignored by native USB)
 #define BLE_NAME "MediBrickStethoscope"        // default BLE device name
 constexpr size_t BLE_NAME_MAX = 21;
@@ -136,7 +138,6 @@ static const int MY_ES8388ADDR =        0x10; // Address of ES8388 I2C port
 constexpr uint32_t OLED_RETRY_MS = 5000;
 constexpr uint16_t OLED_I2C_TIMEOUT_MS = 3;
 constexpr size_t OLED_CHUNK_BYTES = 12;
-constexpr size_t OLED_FRAME_BYTES = OLED_SCREEN_WIDTH * (OLED_SCREEN_HEIGHT / 8);
 constexpr uint32_t OLED_SLEEP_NOTICE_MS = 180;
 #define BATTERY_INTERVAL_MS             5000
 #define BATTERY_LOW_PERCENT             10.0f       // warning on the status screen below this level
@@ -155,14 +156,6 @@ constexpr int VBUS_SENSE_PIN = STETHOSCOPE_VBUS_SENSE_PIN;
 #define BUTTON_DEBOUNCE_US            50000UL
 #define BUTTON_LONG_PRESS_US        2000000UL       // hold the button this long and release it to go to sleep
 #define AUTO_SHUTOFF_MS            16200000UL       // 4.5 hours
-#define BAT_X 0                                     // battery screen: battery icon and charge boxes
-#define BAT_Y 16
-#define BAT_W 64
-#define BAT_H 16
-#define BAT_FULL (BAT_W - 9)
-#define BAT_THICK 10
-#define CHRG_X 1
-#define CHRG_Y 1
 
 class SharedBusOLED : public Adafruit_SSD1306 {
  public:
@@ -458,21 +451,19 @@ unsigned long lastOledMs     =               0;
 unsigned long lastBatteryMs  =               0;
 
 // ===================== DISPLAY STATE =====================
-bool  updateOLED    =                    false;
 float pressure_mmHg =                        0.0f;
 float batteryPercent =                      -1.0f;
 float batteryVoltage =                       NAN;
 float batteryChargeRate =                    NAN;       // percent per hour, positive while charging
 
 // Display and button
-enum ScreenMode { SCREEN_STATUS, SCREEN_BATTERY };
+enum ScreenMode { SCREEN_STATUS, SCREEN_PRESSURE, SCREEN_BATTERY };
 ScreenMode screenMode = SCREEN_STATUS;              // short button press switches
-uint8_t   displayContent = 0;                       // what is on the display: 0 a message or unknown, 1 status screen, 2 battery screen
+uint8_t   displayContent = 0;                       // what is on the display: 0 message or unknown, 1 status, 2 battery, 3 cuff pressure
 bool      oledEnabled = true;
 bool      oledReady = false;
 uint32_t  oledAttemptMs = 0;
-size_t    oledFrameOffset = OLED_FRAME_BYTES;
-bool      oledWindowPending = false;
+MediBrickPanel::OledFrameTransfer oledTransfer;
 uint32_t  oledFailures = 0;
 int       lastOledError = 0;
 const char *lastOledOperation = nullptr;
@@ -1506,7 +1497,6 @@ void invalidateBatterySample() {
   batteryLowTracking = false;
   batteryPercent = -1.0f;
   batteryVoltage = batteryChargeRate = NAN;
-  updateOLED = true;
 }
 
 bool setGaugeSleep(bool sleep) {
@@ -1614,25 +1604,6 @@ bool pressureSampleFresh() {
 // Pages are rendered from cached values. Send changed frames in short I²C
 // bursts so pressure acquisition and the link queues can run between bursts.
 
-const unsigned char BATTERY_BITMAP[] PROGMEM = {
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000
-  0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0,  // 00111111, 11111111, 11111111, 11111111, 01111111, 11111111, 11111111, 11110000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00010000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011110
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011010
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011010
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011010
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011010
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011110
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,  // 01000000, 00000000, 00000000, 00010000, 00000000, 00000000, 00000000, 00010000
-  0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0,  // 00111111, 11111111, 11111111, 11111111, 11111111, 11111111, 11111111, 11110000
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00   // 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000
-};
-
 void recordOledFailure(const char *operation, int status) {
   if (oledReady) LOGW("OLED %s failed (%d), retrying in the background", operation, status);
   ++oledFailures;
@@ -1640,8 +1611,7 @@ void recordOledFailure(const char *operation, int status) {
   lastOledError = status;
   oledReady = false;
   oledAttemptMs = millis();
-  oledWindowPending = false;
-  oledFrameOffset = OLED_FRAME_BYTES;
+  oledTransfer.invalidate();
 }
 
 bool sendOledBytes(const char *operation, uint8_t control, const uint8_t *bytes, size_t length) {
@@ -1660,21 +1630,15 @@ bool sendOledBytes(const char *operation, uint8_t control, const uint8_t *bytes,
 }
 
 void queueOledFrame() {
-  oledFrameOffset = 0;
-  oledWindowPending = true;
+  oledTransfer.queue();
 }
 
 void serviceOledFrame() {
   if (!oledReady || !oledEnabled) return;
-  if (oledWindowPending) {
-    constexpr uint8_t window[] = {
-      SSD1306_COLUMNADDR, 0, OLED_SCREEN_WIDTH - 1, SSD1306_PAGEADDR, 0, OLED_SCREEN_HEIGHT / 8 - 1
-    };
-    if (sendOledBytes("address window", 0x00, window, sizeof(window))) oledWindowPending = false;
-  } else if (oledFrameOffset < OLED_FRAME_BYTES) {
-    const size_t count = min(OLED_CHUNK_BYTES, OLED_FRAME_BYTES - oledFrameOffset);
-    if (sendOledBytes("frame data", 0x40, display.getBuffer() + oledFrameOffset, count)) oledFrameOffset += count;
-  }
+  oledTransfer.service(display.getBuffer(), OLED_CHUNK_BYTES,
+      [](uint8_t control, const uint8_t *bytes, size_t count) {
+        return sendOledBytes(control == 0x00 ? "address window" : "frame data", control, bytes, count);
+      });
 }
 
 void applyOledContrast() {
@@ -1688,8 +1652,7 @@ bool writeOledPower(bool on) {
     return sendOledBytes("display and charge pump on", 0x00, commands, sizeof(commands));
   }
 
-  oledWindowPending = false;
-  oledFrameOffset = OLED_FRAME_BYTES;
+  oledTransfer.invalidate();
   constexpr uint8_t commands[] = {SSD1306_DISPLAYOFF, SSD1306_CHARGEPUMP, 0x10};
   return sendOledBytes("display and charge pump off", 0x00, commands, sizeof(commands));
 }
@@ -1701,8 +1664,7 @@ void setOledPower(Print &output, bool on) {
     if (on) applyOledContrast();
     if (oledReady && writeOledPower(on) && on) {
       displayContent = 0;
-      if (screenMode == SCREEN_BATTERY) drawBatteryScreen();
-      else drawStatusScreen();
+      drawSelectedOledPage();
     }
   }
   if (!oledReady) {
@@ -1726,12 +1688,12 @@ bool initOLED() {
   }
 
   display.setRotation(2);
+  oledTransfer.invalidate();
   const uint8_t commands[] = {SSD1306_MEMORYMODE, 0, SSD1306_SETCONTRAST, settings.oled_contrast};
   if (!sendOledBytes("display setup", 0x00, commands, sizeof(commands))) return false;
   if (!oledEnabled && !writeOledPower(false)) return false;
   display.clearDisplay();
   displayContent = 0;
-  updateOLED = true;
   return true;
 }
 
@@ -1775,7 +1737,7 @@ void oledMessage(const String &line1,
 // Preserve the notice during an existing setup or calibration pause.
 void holdOledMessage(uint32_t durationMs) {
   const uint32_t startMs = millis();
-  while (oledReady && oledEnabled && oledFrameOffset < OLED_FRAME_BYTES) {
+  while (oledReady && oledEnabled && oledTransfer.pending()) {
     if (millis() - startMs >= durationMs) return;
     serviceOledFrame();
     delay(1);
@@ -1784,115 +1746,85 @@ void holdOledMessage(uint32_t durationMs) {
   if (elapsedMs < durationMs) delay(durationMs - elapsedMs);
 }
 
-void drawBatteryIndicator(int x, int y, float percent) {
-  display.drawBitmap(x, y, BATTERY_BITMAP, BAT_W, BAT_H, SSD1306_WHITE);
-  float pct = isfinite(percent) ? percent : 0.0f;
-  if (pct < 0.0f) pct = 0.0f;
-  if (pct > 100.0f) pct = 100.0f;
-  int width = (int)roundf((pct / 100.0f) * BAT_FULL);
-  display.fillRect(x + 3, y + 3, width, BAT_THICK, SSD1306_WHITE);
-}
-
-// Two boxes, discharge fills the left one, charge the right one, scaled to +-max_percent per hour
-void drawChargingIndicator(int x, int y, int width, int height, float percent_per_hour, float max_percent) {
-  display.drawRect(x, y, width, height, SSD1306_WHITE);
-  display.drawRect(x + width + 1, y, width, height, SSD1306_WHITE);
-  const float rate = isfinite(percent_per_hour) ? percent_per_hour : 0.0f;
-  int inner = (int)roundf((width - 2) * (fabsf(rate) / max_percent));
-  if (inner > width - 2) inner = width - 2;
-  if (inner == 0 && fabsf(rate) > 0.05f) inner = 1;   // small rates stay visible
-  if (rate < 0.0f) display.fillRect(x + width - inner, y + 2, inner, height - 4, SSD1306_WHITE);
-  else             display.fillRect(x + width + 2, y + 2, inner, height - 4, SSD1306_WHITE);
-}
-
-// Battery screen: charge boxes (discharge left, charge right), rate, battery icon, percent and voltage
 void drawBatteryScreen() {
-  static int lastPct = -2, lastVolt = -2, lastRate = -9999;
+  static MediBrickPanel::BatteryPage previous{};
   const bool fresh = batteryDisplayFresh();
-  const int pct  = fresh ? (int)(batteryPercent + 0.5f) : batterySampleValid ? -2 : -1;
-  const int volt = fresh ? (int)(batteryVoltage * 100.0f + 0.5f) : -1;
-  const int rate = fresh ? (int)roundf(batteryChargeRate * 10.0f) : -9999;
-  if (displayContent == 2 && pct == lastPct && volt == lastVolt && rate == lastRate) return;   // nothing new to show
-  lastPct = pct; lastVolt = volt; lastRate = rate;
+  const char* unavailable = fresh ? nullptr : !batteryGaugeInitialized ? "Gauge unavailable" :
+                            batterySampleValid ? "Battery stale" : "No valid reading";
+  const auto page = MediBrickPanel::batteryPage(batteryPercent, batteryVoltage, batteryChargeRate, unavailable);
+  if (displayContent == 2 && previous.fill == page.fill && previous.rateFill == page.rateFill &&
+      memcmp(previous.lines, page.lines, sizeof page.lines) == 0) return;
+  previous = page;
   displayContent = 2;
   display.clearDisplay();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
-  drawBatteryIndicator(BAT_X, BAT_Y, fresh ? batteryPercent : 0.0f);
-  drawChargingIndicator(CHRG_X, CHRG_Y, BAT_W / 2, BAT_H - 2, fresh ? batteryChargeRate : 0.0f, 10.0f);
-  display.setCursor(BAT_X + BAT_W + 4, CHRG_Y + 3);
-  if (rate != -9999) { display.print(batteryChargeRate, 1); display.print("%/hr"); }
-  else               { display.print("rate n/a"); }
-  display.setCursor(BAT_X + BAT_W + 4, BAT_Y + 4);
-  if (pct >= 0) { display.print(pct); display.print("% "); }
-  if (volt >= 0) { display.print(batteryVoltage, 2); display.print("V"); }
-  if (!fresh) display.print(batterySampleValid ? "bat stale" : "bat n/a");
+  MediBrickPanel::drawBatteryPage(display, page);
   queueOledFrame();
 }
 
-// Status screen (128 x 32, text size 1 is 21 characters wide):
-//   mode, run state and battery percent in the first row, the audio route in the second row, then either the data and
-//   Bluetooth state (rows 3 and 4) or, while the pressure is measured, the pressure in large digits (rows 3 and 4).
-struct StatusFrame { char head[24]; char line1[24]; char line2[24]; char line3[24]; char big[16]; char pct[8]; };
-
 void drawStatusScreen() {
-  static StatusFrame last = {};
-  StatusFrame f = {};
-  const char *modeText = (appMode == APP_MODE_STETHOSCOPE) ? "Audio" : (appMode == APP_MODE_PRESSURE) ? "Pressure" :
-                         (appMode == APP_MODE_BOTH) ? "Both" : (appMode == APP_MODE_OFF) ? "Off" : "No sensors";
-  const bool active = (appMode != APP_MODE_OFF && appMode != APP_MODE_UNAVAILABLE);
-  snprintf(f.head, sizeof(f.head), "%s%s", modeText, !active ? "" : measurement_running ? " RUN" : " STOP");
-  if (batteryDisplayFresh()) snprintf(f.pct, sizeof(f.pct), "%d%%", (int)(batteryPercent + 0.5f));
-
-  if (appMode == APP_MODE_STETHOSCOPE || appMode == APP_MODE_BOTH)
-    snprintf(f.line1, sizeof(f.line1), "%s>L%u %ukHz N%u", inputName(settings.in_src), settings.out_line, settings.fs_khz, settings.nc_mode);
-  else if (appMode == APP_MODE_PRESSURE) snprintf(f.line1, sizeof(f.line1), "Low-pass %s", settings.p_lp_en ? "on" : "off");
-  else if (appMode == APP_MODE_OFF)      snprintf(f.line1, sizeof(f.line1), "Audio, pressure off");
-  else                                   snprintf(f.line1, sizeof(f.line1), "Check sensors");
-  if (pressureRunning && pressureErrActive && pressureEpisodeBad > 0) snprintf(f.line1, sizeof(f.line1), "Pressure sensor error");   // bad readings, details in the log and the i command
-
-  if (pressureRunning) {
-    const bool fresh = pressureSampleFresh();
-    if (fresh && !(pressureErrActive && pressureEpisodeBad > 0))
-      snprintf(f.big, sizeof(f.big), "%.1f mmHg", pressure_mmHg);
-    else
-      snprintf(f.line2, sizeof(f.line2), "%s", pressureSampleValid && !fresh
-               ? "Pressure stale" : "Pressure unavailable");
-  } else {
-    const bool dataUsb = data_reporting && (settings.data_out & DATA_OUT_USB), dataBle = data_reporting && ble_on && (settings.data_out & DATA_OUT_BLE);
-    snprintf(f.line2, sizeof(f.line2), "Data %s%s%s", (dataUsb || dataBle) ? "" : "off", dataUsb ? "USB " : "", dataBle ? "BLE" : "");
-    if (batteryDisplayFresh() && batteryPercent < BATTERY_LOW_PERCENT) snprintf(f.line3, sizeof(f.line3), "LOW BATTERY");
-    else snprintf(f.line3, sizeof(f.line3), "BLE %s", !ble_on ? "off" : ble_subscribed ? "streaming" : ble.isConnected() ? "connected" : "advertising");
-  }
-
-  if (displayContent == 1 && memcmp(&f, &last, sizeof(f)) == 0) return;      // nothing new to show
-  last = f;
+  static char previous[4][22]{};
+  char lines[4][22]{};
+  const char* mode = appMode == APP_MODE_PRESSURE ? "Press" : appMode == APP_MODE_STETHOSCOPE ? "Audio" :
+                     appMode == APP_MODE_BOTH ? "Both" : appMode == APP_MODE_OFF ? "Off" : "No dev";
+  const bool pressureFault = pressureRunning && pressureErrActive && pressureEpisodeBad > 0;
+  const bool pressureFresh = pressureRunning && pressureSampleFresh() && !pressureFault;
+  const bool batteryFresh = batteryDisplayFresh();
+  const char* run = appMode == APP_MODE_OFF ? "OFF" : appMode == APP_MODE_UNAVAILABLE ? "ERR" :
+                    !measurement_running ? "PAUSE" : audio_running || pressureFresh ? "RUN" :
+                    pressureFault ? "ERR" : pressureSampleValid ? "STALE" : "WAIT";
+  MediBrickPanel::statusHeader(lines[0], mode, run, batteryFresh, batteryPercent);
+  MediBrickPanel::statusLinks(lines[1], usbHostPolling, !ble_on ? "OFF" :
+                             ble_subscribed ? "LINK" : ble.isConnected() ? "CONN" : "ADV");
+  const char* pressure = pressureFault ? "ERR" : !pressureRunning ? "OFF" : pressureFresh ? "RUN" :
+                         pressureSampleValid ? "STALE" : "WAIT";
+  snprintf(lines[2], sizeof lines[2], "Audio %-3s P %s", audio_running ? "RUN" : "OFF", pressure);
+  if (batteryFresh && batteryPercent < BATTERY_LOW_PERCENT) snprintf(lines[3], sizeof lines[3], "LOW BAT");
+  else if (pressureFresh) snprintf(lines[3], sizeof lines[3], "P %7.1f mmHg", pressure_mmHg);
+  else if (appMode == APP_MODE_STETHOSCOPE || appMode == APP_MODE_BOTH)
+    snprintf(lines[3], sizeof lines[3], "%s>L%u %ukHz N%u", inputName(settings.in_src), settings.out_line, settings.fs_khz, settings.nc_mode);
+  if (displayContent == 1 && memcmp(previous, lines, sizeof lines) == 0) return;
+  memcpy(previous, lines, sizeof lines);
   displayContent = 1;
   display.clearDisplay();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
-  display.setCursor(0, 0);
-  display.print(f.head);
-  if (f.pct[0]) {
-    int16_t x1, y1;
-    uint16_t w, h;
-    display.getTextBounds(f.pct, 0, 0, &x1, &y1, &w, &h);
-    display.setCursor(OLED_SCREEN_WIDTH - w, 0);
-    display.print(f.pct);
-  }
-  display.setCursor(0, 8);
-  display.print(f.line1);
-  if (f.big[0]) {
-    display.setTextSize(2);
-    display.setCursor(0, 16);
-    display.print(f.big);
-  } else {
-    display.setCursor(0, 16);
-    display.print(f.line2);
-    display.setCursor(0, 24);
-    display.print(f.line3);
+  for (uint8_t row = 0; row < 4; ++row) {
+    display.setCursor(0, row * 8);
+    display.print(lines[row]);
   }
   queueOledFrame();
+}
+
+void drawPressureScreen() {
+  static char previous[22]{};
+  char value[22]{};
+  const bool fresh = pressureRunning && pressureSampleFresh() && !(pressureErrActive && pressureEpisodeBad > 0);
+  if (fresh) snprintf(value, sizeof value, "%.1f mmHg", pressure_mmHg);
+  else snprintf(value, sizeof value, "%s", !pressureRunning ? "Paused" :
+                pressureErrActive && pressureEpisodeBad > 0 ? "Sensor error" :
+                pressureSampleValid ? "Stale" : "Unavailable");
+  if (displayContent == 3 && strcmp(previous, value) == 0) return;
+  memcpy(previous, value, sizeof value);
+  displayContent = 3;
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print("Cuff pressure");
+  display.setCursor(0, 16);
+  if (fresh && strlen(value) <= 10) display.setTextSize(2);
+  display.print(value);
+  queueOledFrame();
+}
+
+void drawSelectedOledPage() {
+  switch (screenMode) {
+    case SCREEN_STATUS: drawStatusScreen(); break;
+    case SCREEN_PRESSURE: drawPressureScreen(); break;
+    case SCREEN_BATTERY: drawBatteryScreen(); break;
+  }
 }
 
 void serviceOled(uint32_t nowMs) {
@@ -1906,19 +1838,9 @@ void serviceOled(uint32_t nowMs) {
   }
   if (!oledEnabled) return;
   if (!sleeping && !(button_state == LOW && button_long_shown) &&
-      oledFrameOffset == OLED_FRAME_BYTES && nowMs - lastOledMs >= OLED_INTERVAL_MS) {
+      !oledTransfer.pending() && nowMs - lastOledMs >= OLED_INTERVAL_MS) {
     lastOledMs = nowMs;
-    static bool previousBatteryFresh = false;
-    static bool previousPressureFresh = false;
-    const bool batteryFresh = batteryDisplayFresh();
-    const bool pressureFresh = pressureSampleFresh();
-    if (updateOLED || batteryFresh != previousBatteryFresh || pressureFresh != previousPressureFresh) {
-      updateOLED = false;
-      if (screenMode == SCREEN_BATTERY) drawBatteryScreen();
-      else drawStatusScreen();
-    }
-    previousBatteryFresh = batteryFresh;
-    previousPressureFresh = pressureFresh;
+    drawSelectedOledPage();
   }
   serviceOledFrame();
 }
@@ -2871,9 +2793,9 @@ bool restartSharedI2c(bool automatic) {
   sharedI2cCheckPending = i2cRecovery.reopened;
   pressureSampleValid = pressureFilterValid = false;
   publishPressureTelemetry(0.0f, false, 0);
-  updateOLED = true;
   if (i2cRecovery.reopened) {
-    if (oledReady && oledFrameOffset < OLED_FRAME_BYTES) queueOledFrame();
+    oledTransfer.invalidate();
+    if (oledReady && oledEnabled) queueOledFrame();
   } else {
     ++i2cRecovery.controllerFailures;
     if (automatic && !previousFailure) LOGE("MPRLS shared I2C restart failed. Send i for status.");
@@ -2943,7 +2865,6 @@ void cancelDeepSleep(const char *reason) {
   sleepRetryDeferred = true;
   sleepRejectedMs = millis();
   if (sleepRestoreBle && !ble_on && !bleShutdownIncomplete) bleStart();
-  updateOLED = true;
   replyAction = ReplyAction::None;
 }
 
@@ -3107,7 +3028,7 @@ void finishDeepSleep() {
   cancelDeepSleep(armed ? "wake input active or deep sleep rejected" : "could not arm wake pin");
 }
 
-// Debounced button: a short press switches the screen (status, battery), holding it for BUTTON_LONG_PRESS_US shows
+// Debounced button: a short press switches the screen (Status, Cuff Pressure when applicable, Battery), holding it for BUTTON_LONG_PRESS_US shows
 // "Release button" and releasing it goes to deep sleep.
 void serviceButton(uint32_t nowUs) {
   const int reading = digitalRead(MY_BUTTON);
@@ -3122,8 +3043,11 @@ void serviceButton(uint32_t nowUs) {
     } else if (nowUs - button_pressed_us >= BUTTON_LONG_PRESS_US) {
       requestDeepSleep("Button", true);
     } else {
-      screenMode = (screenMode == SCREEN_STATUS) ? SCREEN_BATTERY : SCREEN_STATUS;
-      updateOLED = true;
+      if (screenMode == SCREEN_STATUS) {
+        screenMode = appMode == APP_MODE_PRESSURE || appMode == APP_MODE_BOTH ? SCREEN_PRESSURE : SCREEN_BATTERY;
+      } else {
+        screenMode = screenMode == SCREEN_PRESSURE ? SCREEN_BATTERY : SCREEN_STATUS;
+      }
       lastOledMs = 0;
     }
   }
@@ -3432,6 +3356,8 @@ void printSystemInfo(Print &output) {
                                       (unsigned)lastCodecRegister, lastCodecStatus);
   else if (lastCodecOperation >= 0) replyLine(output, REPLY_QUERY, "  Last ES8388 operation failure: %s",
       lastCodecOperation == CODEC_MUTE ? "mute" : lastCodecOperation == CODEC_VOLUME ? "output volume" : "input gain");
+  replyLine(output, REPLY_QUERY, "OLED frame I2C bytes sent since boot: %lu",
+            static_cast<unsigned long>(oledTransfer.transferredBytes()));
   replyLine(output, REPLY_QUERY, "Peak service time since boot: pressure %lu us, OLED %lu us",
             (unsigned long)pressureServiceMaxUs, (unsigned long)oledServiceMaxUs);
   switch (oledSleepResult) {
@@ -3511,7 +3437,7 @@ constexpr char HELP_ROWS[][sizeof(HELP_BORDER)] = {
   "|========================================|========================================|",
   "| ENGINEERING: AUDIO SAMPLING            | R<1|2|4|8|16|32|48>: sample rate, kHz  |",
   "|----------------------------------------|  codec 8 kHz at R1/R2/R4, frames kept  |",
-  "| AA: alias filter ON, Aa: OFF (aliases) | Bq<1-16>: quantizer bits, 16 = off     |",
+  "| AA: alias filter ON, Aa: OFF (aliases) . Bq<1-16>: quantizer bits, 16 = off     |",
   "|========================================|========================================|",
   "| ENGINEERING: AUDIO FILTERS             | ENGINEERING: L-R SUBTRACTION           |",
   "|----------------------------------------|----------------------------------------|",
@@ -3531,10 +3457,10 @@ constexpr char HELP_ROWS[][sizeof(HELP_BORDER)] = {
   "|========================================|========================================|",
   "| ENGINEERING: PRESSURE                  | Qr<1-100>: readings per second         |",
   "|----------------------------------------|  default 20, recommended 20-50         |",
-  "| Q / Qs: pressure reading / settings    | Qz: zero now, cuff open to air         |",
-  "| QF[Hz]: low-pass ON (+ set Hz)         | Qc<x>: calibration factor, 0.5 to 2    |",
-  "| Qf: OFF, Qf<Hz>: set Hz only           |  mmHg = (reading - zero) / Qc          |",
-  "|  first order, 0.1 to 0.4 x Qr          | Lp<1-255>: select every nth reading    |",
+  "| Q / Qs: pressure reading / settings    . Qz: zero now, cuff open to air         |",
+  "| QF[Hz]: low-pass ON (+ set Hz)         . Qc<x>: calibration factor, 0.5 to 2    |",
+  "| Qf: OFF, Qf<Hz>: set Hz only           .  mmHg = (reading - zero) / Qc          |",
+  "|  first order, 0.1 to 0.4 x Qr          . Lp<1-255>: select every nth reading    |",
   "|========================================|========================================|",
   "| ENGINEERING: OLED                      | ENGINEERING: AUDIO PLAYBACK            |",
   "|----------------------------------------|----------------------------------------|",
@@ -3542,23 +3468,24 @@ constexpr char HELP_ROWS[][sizeof(HELP_BORDER)] = {
   "| Oc / Oc<0-255>: show / set contrast    | Lh: audio playback at full rate        |",
   "|========================================|========================================|",
   "| LINK: I2C                              | Lir: restart the shared I2C bus        |",
-  "|----------------------------------------| Li / LI: I2C 100 / 400 kHz             |",
+  "|----------------------------------------. Li / LI: I2C 100 / 400 kHz             |",
   "|========================================|========================================|",
   "| LINK: USB                              | Lsa / Lsa<n>: decimation 1..255        |",
   "|----------------------------------------| Lsu / Lsu<bytes/s>: throughput est.    |",
-  "| Ls<baud>: 9600..2000000, at boot       |  500..4000000 bytes/s                  |",
-  "|  ignored by native USB CDC             | Lsr: nominal audio and pressure rates  |",
-  "| Lss: transport status                  |                                        |",
+  "| Ls<baud>: 9600..2000000, at boot       .  500..4000000 bytes/s                  |",
+  "|  ignored by native USB CDC             . Lsr: nominal audio and pressure rates  |",
+  "| Lss: transport status                  .                                        |",
   "|========================================|========================================|",
   "| LINK: BLUETOOTH                        | Lbm<0-3>: BLE link mode, restarts rad  |",
   "|----------------------------------------|  0 Fast, 1 LowPower,                   |",
-  "| Lb / LB: BLE stop / start (default off)|  2 LongRange, 3 Balanced (default)     |",
-  "| Lbn<name>: 1-21 ASCII, next radio start| Lba / Lba<n>: decimation 1..255        |",
-  "| Lbp<dBm>: TX power, -24..+9 dBm        | Lbu / Lbu<bytes/s>: throughput est.    |",
-  "| Lbpd: restore mode power, restarts rad |  500..4000000 bytes/s                  |",
-  "| Lbs: transport status                  | Lbr: show nominal row rates            |",
+  "| Lb / LB: BLE stop / start (default off).  2 LongRange, 3 Balanced (default)     |",
+  "| Lbn<name>: 1-21 ASCII, next radio start. Lba / Lba<n>: decimation 1..255        |",
+  "| Lbp<dBm>: TX power, -24..+9 dBm        . Lbu / Lbu<bytes/s>: throughput est.    |",
+  "| Lbpd: restore mode power, restarts rad .  500..4000000 bytes/s                  |",
+  "| Lbs: transport status                  . Lbr: show nominal row rates            |",
   "===================================================================================",
   "| Save settings with Ps to restore them at boot.                                  |",
+  "===================================================================================",
 };
 
 static_assert((sizeof(HELP_ROWS) / sizeof(HELP_ROWS[0]) + 3) * (sizeof(HELP_BORDER) + 5) <= REPLY_BYTES,
@@ -3620,7 +3547,6 @@ void setAppMode(int newMode) {
     applyPressureRunState();
   }
   lastOledMs = 0;
-  updateOLED = true;
 
   if (appMode != newMode) {
     LOGW("Requested mode unavailable; using available subsystem");
@@ -3751,7 +3677,6 @@ bool applyMeasurementSettings(Print &output, const Settings &next, int targetMod
     }
     lastSettingsFailure = failure;
     lastSettingsRollbackIncomplete = !restored;
-    updateOLED = true;
     replyLine(output, LOG_LEVEL_ERROR, "%s failed. %s", failure, restored
               ? "Previous settings and run state restored."
               : "Previous settings retained. Audio recovery incomplete.");
@@ -3769,7 +3694,6 @@ bool applyMeasurementSettings(Print &output, const Settings &next, int targetMod
     publishPressureTelemetry(0.0f, false, 0);
   }
   if (settings.oled_contrast != previous.oled_contrast && oledReady && oledEnabled) applyOledContrast();
-  updateOLED = true;
   return true;
 }
 
@@ -3884,7 +3808,6 @@ void applyProfileDevices(Settings next, bool run, bool atBoot) {
     publishPressureTelemetry(0.0f, false, 0);
   }
   lastOledMs = 0;
-  updateOLED = true;
 }
 
 bool readCodecRegister(uint8_t address, uint8_t &value) {
@@ -3980,7 +3903,6 @@ bool verifySharedI2c() {
   oledReady = initOLED();
   i2cRecovery.oled = oledReady ? (oledEnabled ? "restored" : "restored, off") : "retrying";
   Wire.setTimeOut(previousTimeout);
-  updateOLED = true;
   return pressureOk && codecOk && gaugeOk && oledReady;
 }
 
@@ -4003,7 +3925,6 @@ bool startMeasurement() {
     measurement_running = false;
     return false;
   }
-  updateOLED = true;
   return true;
 }
 
@@ -4011,7 +3932,6 @@ void stopMeasurement() {
   measurement_running = false;
   applyRunState();
   publishPressureTelemetry(0.0f, false, 0);
-  updateOLED = true;
 }
 
 // ===================== COMMANDS =====================
@@ -4033,7 +3953,7 @@ void serviceReplyAction() {
     if (now - actionStartedMs < REPLY_DRAIN_MS &&
         (waiting || (replyingOverBle && now - actionReplyBusyMs < settleMs))) return;
     if (sleeping && !sleepForLowBattery && oledReady && oledEnabled &&
-        oledFrameOffset < OLED_FRAME_BYTES && now - actionStartedMs < OLED_SLEEP_NOTICE_MS) return;
+        oledTransfer.pending() && now - actionStartedMs < OLED_SLEEP_NOTICE_MS) return;
     if (sleeping && sleepForLowBattery && !batteryStartupBlocked &&
         (!sampleBattery() || batteryVoltage > BATTERY_SHUTDOWN_VOLT || externalPowerPresent())) {
       batteryLowTracking = false;
@@ -4368,7 +4288,6 @@ void handlePressureCommand(const char *cmd, Print &output) {
     replyLine(output, REPLY_QUERY, "Zeroing, keep the cuff open to air");
     oledMessage("Zeroing...", "Open cuff to air");
     measurePressureZero(output);                         // takes half a second, reports the result, restarts the low-pass
-    updateOLED = true;
     return;
   } else if (cmd[1] == 'F' || cmd[1] == 'f') {
     if (cmd[2] == '\0') {
@@ -4855,7 +4774,6 @@ void loop() {
           }
         }
       }
-      updateOLED = true;
     }
 
     // Errors, reported like the ES8388 ones: logged when they appear, again every PRESSURE_REPORT_MS while they last, and
@@ -4884,13 +4802,11 @@ void loop() {
                            (unsigned long)mpr.minCounts(), (unsigned long)mpr.maxCounts());
           pressureReportMs = currentTime;
         }
-        if (!pressureErrActive) updateOLED = true;
         pressureErrActive = true;
       } else if (pressureErrActive) {
         LOGI("MPR: recovered after %lu bad readings", (unsigned long)pressureEpisodeBad);
         pressureErrActive = false;
         pressureEpisodeBad = 0;
-        updateOLED = true;
       }
     }
     pressureServiceMaxUs = max(pressureServiceMaxUs, (uint32_t)(micros() - pressureStartedUs));
@@ -4909,7 +4825,6 @@ void loop() {
   // ------------------------------------
   // Read battery level
   if (replyAction == ReplyAction::None && serviceBatteryGauge(millis())) {
-    updateOLED = true;                              // the screens only write the display when a value changed
     static bool lowLogged = false;
     const bool low = (batteryPercent >= 0.0f && batteryPercent < BATTERY_LOW_PERCENT);
     if (low && !lowLogged) LOGW("Low battery: %.0f %%", batteryPercent);
