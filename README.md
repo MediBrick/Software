@@ -35,54 +35,69 @@ MediBrick Firmware is optimized for ESP32 micro controllers.
 
 - ESP32 (basic hardware tests)
     - [📋 ESP32 Hardware Test](/ESP32/Adafruit_FeatherS3_test/Adafruit_FeatherS3_test.ino) Will report if PSRAM is available, LED, Battery, BLE works.
-    - [📋 I2C Scan](/ESP32/MediBrick_I2C_Scan/MediBrick_I2C_Scan.ino) Will scan i2c bus and identify devices typically connected to MediBricks.
+    - [📋 I2C Scan](/ESP32/MediBrick_I2C_Scan/MediBrick_I2C_Scan.ino) Identifies MediBrick I²C devices and can enable the boost converter on legacy Spirometer wiring.
+    - [📋 Display Test](/ESP32/MediBrick_Display_Test/MediBrick_Display_Test.ino) Tests the OLED and battery gauge.
     - [📋 Display, Battery & Deep Sleep Test](/ESP32/MediBrick_Display_DeepSleep_Test/MediBrick_Display_DeepSleep_Test.ino) Will test deep sleep and wake.
     - [📋 BlueTooth Low Energy Serial Test](/ESP32/BLESerial_comprehensive/BLESerial_comprehensive.ino) Will test maximum throughput.
-- ECG & BIOZ
-    - [🔌 Current Firmware with BLESerial, Display & Sleep](/MediBrick_ECG_BIOZ/MAX30001G_Firmware/MAX30001G_Firmware.ino)
+
+- ECG & BIOZ ☐
+    - [🔌 ECG & BIOZ Firmware](/MediBrick_ECG_BIOZ/MAX30001G_Firmware/MAX30001G_Firmware.ino)
     - [📖 Instructions for ECG & BIOZ Firmware](/MediBrick_ECG_BIOZ/MAX30001G_Firmware/MAX30001G_Firmware.md)
-- Spirometer
-    - [🔌 Current Firmware with BLESerial, display, and sleep](/MediBrick_Spirometer/Spirometer_Firmware/Spirometer_Firmware.ino)
+    - 📋 [Bench tests](/MediBrick_ECG_BIOZ/)
+        - [N.A.](/MediBrick_ECG_BIOZ/)
+
+- Spirometer ✓
+    - [🔌 Spirometer Firmware](/MediBrick_Spirometer/Spirometer_Firmware/Spirometer_Firmware.ino)
     - [📖 Instructions for Spirometer Firmware](/MediBrick_Spirometer/Spirometer_Firmware/Spirometer_Firmware.md)
     - 📋 [Bench tests](/MediBrick_Spirometer/)
-        - SFM3300-D test
-        - ELVH pressure test
-- Pulse Oximeter
-    - [🔌 Current Firmware with BLESerial, Display & Sleep](/MediBrick_SpO2/AFE44XX_Firmware/AFE44XX_Firmware.ino)
+        - [SFM3300-D test](/MediBrick_Spirometer/MediBrick_Spirometer_SFM3300D_Test/)
+        - [ELVH pressure test](/MediBrick_Spirometer/MediBrick_Spirometer_Pressure_Test/)
+
+- Pulse Oximeter ☐
+    - [🔌 Pulse Oximeter Firmware](/MediBrick_SpO2/AFE44XX_Firmware/AFE44XX_Firmware.ino)
     - [📖 Instructions for Pulse Oximeter Firmware](/MediBrick_SpO2/AFE44XX_Firmware/AFE44XX_Firmware.md)
-- Stethoscope
-    -  [🔌 Current Firmware with BLESerial, Display & Sleep](/MediBrick_Stethoscope/Stethoscope_Firmware/Stethoscope_Firmware.ino)
+    - 📋 [Bench tests](/MediBrick_SpO2/)
+        - [N.A.](/MediBrick_SpO2/)
+
+- Stethoscope ✓
+    -  [🔌 Stethoscope Firmware](/MediBrick_Stethoscope/Stethoscope_Firmware/Stethoscope_Firmware.ino)
     - [📖 Instructions for Stethoscope Firmware](/MediBrick_Stethoscope/Stethoscope_Firmware/Stethoscope_Firmware.md)
     - 📋 [Bench tests](/MediBrick_Stethoscope/)
         - MediBrick_Stethoscope_ES8388_to_CSV: Prints the two-channel audio signal to the serial port for visualization with SerialUI application.
         - MediBrick_Stethoscope_ES8388_TestSound: Creates test tone in left and right channels for headphones.
         - MediBrick_Stethoscope_ES8388_to_Headphone: Plays the recorded sound to the headphone.
         - MediBrick_Stethoscope_PressureTest: Test the arm cuff pressure sensor.
+
+- Activity ✓
+    - [🔌 Activity Firmware for Feather ESP32-S3](/MediBrick_Activity/v2/Activity_Firmware/Activity_Firmware.ino)
+    - [📖 Instructions for Activity Firmware](/MediBrick_Activity/v2/Activity_Firmware/Activity_Firmware.md)
+    - 📋 [Bench tests](/MediBrick_Activity/v2/)
+        - [BMI 323 test](/MediBrick_Activity/v2/MediBrick_Activity_BMI323_Test)
+        - [BMM 350 test](/MediBrick_Activity/v2/MediBrick_Activity_BMM350_Test)
+        - [BMP581 test](/MediBrick_Activity/v2/MediBrick_Activity_BMP581_Test)
+        - [GNSS MAX M10S test](/MediBrick_Activity/v2/MediBrick_Activity_MAX_M10S_Test)
+        - [Fusion test](/MediBrick_Activity/v2/MediBrick_Activity_Fusion_Test)
 - Activity (legacy)
     - 📋 Individual test programs for each sensor are in [folder](/MediBrick_Activity/v1/)
-- Activity v2
-    - [🔌 Activity Firmware for Feather ESP32-S3](/MediBrick_Activity/v2/Activity_Firmware/Activity_Firmware.ino)
-    - [📖 Instructions for Activity v2 Firmware](/MediBrick_Activity/v2/Activity_Firmware/Activity_Firmware.md)
-    - 📋 [Bench tests](/MediBrick_Activity/v2/)
-        - BMI 323 test
-        - BMM 350 test
-        - BMP581 test
-        - GNSS MAX M10S test
-        - Fusion test
-- Temperature
-    - [🔌 Current Firmware with BLESerial, Display & Sleep](/MediBrick_Temperature/Temperature_Firmware/Temperature_Firmware.ino)
+
+- Temperature ✓
+    - [🔌 Temperature Firmware for Thing Plus ESP32-C5](/MediBrick_Temperature/Temperature_Firmware/Temperature_Firmware.ino)
     - [📖 Instructions for Temperature Firmware](/MediBrick_Temperature/Temperature_Firmware/Temperature_Firmware.md)
-- Environment
+    - 📋 [Bench tests](/MediBrick_Temperature/)
+        - [N.A.](/MediBrick_Temperature/)
+
+- Environment ☐
+    - Integrated firmware pending
     - 📋 [Bench tests](/MediBrick_Environment/)
-        - CO2 SCD4x test
-        - Humidity SHT test
-        - PM Sen5X test
-        - eVOC, eNOx, SGP41 test
-        - CO, NOx, NH3, MiCS-6814 test
-        - Neopixel test
-        - MICS 1814 test (needs to be developed)
-- DC PowerBrick
-    - [🔌 Current Firmware](/MediBrick_Power/DRV8704_Firmware/DRV8704_Firmware.ino)
+        - [CO2 SCD4x test](/MediBrick_Environment/MediBrick_Env_CO2_SCD4x_Test)
+        - [Humidity SHT test](/MediBrick_Environment/MediBrick_Env_Humidity_SHT_Test)
+        - [PM Sen5X test](/MediBrick_Environment/MediBrick_Env_PM_SEN5x_Test)
+        - [eVOC, eNOx, SGP41 test](/MediBrick_Environment/MediBrick_Env_VOC_NOx_SGP41_Test)
+        - [CO, NOx, NH3, MiCS-6814 test](/MediBrick_Environment/)
+        - [Neopixel test](/MediBrick_Environment/MediBrick_Env_NeoPixel_Test)
+
+- DC PowerBrick ☐
+    - [🔌 DRV8704 Firmware](/MediBrick_Power/DRV8704_Firmware/DRV8704_Firmware.ino)
     - 📖 Instructions for DC Power Brick need to be written.
 
 ## 🧰 Libraries
@@ -91,10 +106,10 @@ You can find the libraries original repository listed below. Items listed in bol
 
 - General for all MediBrick Modules
     - [↗Git 📂 NimBLE-Arduino with the ESP32-C5 shutdown fix](https://github.com/uutzinger/NimBLE-Arduino/tree/medibrick-2.6.1-c5)
-    - [↗Git 📂 **BLESerial**](https://github.com/uutzinger/Arduino_BLESerial)
-    - [↗Git 📂 **RingBuffer**](https://github.com/uutzinger/Arduino_RingBuffer)
-    - [↗Git 📂 **Savitzky Golay**](https://github.com/uutzinger/SavitzkyGolayFilter)
-    - [↗Git 📂 **logger**](https://github.com/uutzinger/logger)
+    - [↗Git 📂 ✓**BLESerial**](https://github.com/uutzinger/Arduino_BLESerial)
+    - [↗Git 📂 ✓**RingBuffer**](https://github.com/uutzinger/Arduino_RingBuffer)
+    - [↗Git 📂 ✓**Savitzky Golay**](https://github.com/uutzinger/SavitzkyGolayFilter)
+    - [↗Git 📂 ✓**logger**](https://github.com/uutzinger/logger)
     - [↗Git 📂 Display SSD1306](https://github.com/adafruit/Adafruit_SSD1306)
     - [↗Git 📂 Display GFX](https://github.com/adafruit/Adafruit-GFX-Library)
     - [↗Git 📂 Adafruit BusIO](https://github.com/adafruit/Adafruit_BusIO)
@@ -116,10 +131,10 @@ You can find the libraries original repository listed below. Items listed in bol
     - [↗Git 📂 IMU ICM 20948](https://github.com/sparkfun/SparkFun_ICM-20948_ArduinoLibrary)
     - [↗Git 📂 **Barometric Pressure BMP581**](https://github.com/uutzinger/Arduino_BMP581)
 - Activity v2
-    - [↗Git 📂 IMU Fusion](https://github.com/uutzinger/UUtzinger_Fusion)
+    - [↗Git 📂 ✓ **IMU Fusion**](https://github.com/uutzinger/UUtzinger_Fusion)
     - [↗Git 📂 XYZgeomag WMM2025](https://github.com/nhz2/XYZgeomag)
-    - [↗Git 📂 **IMU Bosch Sensortec BMI 323**](https://github.com/uutzinger/UUtzinger_BMI323)
-    - [↗Git 📂 **Magnetometer Bosch Sensortec BMM350**](https://github.com/uutzinger/UUtzinger_BMM350)
+    - [↗Git 📂 ✓ **IMU Bosch Sensortec BMI 323**](https://github.com/uutzinger/UUtzinger_BMI323)
+    - [↗Git 📂 ✓ **Magnetometer Bosch Sensortec BMM350**](https://github.com/uutzinger/UUtzinger_BMM350)
     - [↗Git 📂 Barometric Pressure BMP581](https://github.com/uutzinger/Arduino_BMP581)
     - [↗Git 📂 SparkFun u-blox GNSS v3 for MAX-M10S and ZED-F9P](https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3)
 - Temperature
