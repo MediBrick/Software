@@ -24,7 +24,7 @@ The sketch selects the configuration for the board you compile for.
 | Bits per conversion | 12 | 12 | 12 |
 | USB | USB-UART bridge, the baud rate is the real line rate | native USB, the baud rate is ignored | native USB Serial/JTAG, the baud rate is ignored |
 
-The Feather ESP32-S3 is limited to two thermistors and four ADC channels. GPIO4 is the STEMMA QT clock (SCL) and stays reserved for I²C so the MAX17048 battery gauge remains available for low-voltage detection.
+The Feather ESP32-S3 is limited to two thermistors and four ADC channels. GPIO3 (SDA) and GPIO4 (SCL) stay reserved for STEMMA QT so the MAX17048 battery gauge remains available for low-voltage detection.
 
 Each thermistor needs two ADC channels for the A and B sides of its Wheatstone bridge. The full-bridge converter subtracts the second channel from the first, giving A − B in the firmware's channel order. The table maps the thermistor board's J1 pad names to each controller's GPIOs and ADC channels. [Thermistor board assembly](https://github.com/MediBrick/Thermistor_Brick/blob/main/assembly.md)
 
@@ -65,14 +65,16 @@ A sample in that configuration looks like this
 
 | Mode | Fields in order | Units and representation |
 |---|---|---|
-| `m1`, full bridge | `thermistor_1_ohm` through `thermistor_N_ohm` | Integer ohms. A bridge calculation that cannot produce a resistance uses the existing `0` sentinel. |
+| `m1`, full bridge | `thermistor_1_ohm` through `thermistor_N_ohm` | Integer ohms. An unusable resistance in a partially valid row uses the existing `0` sentinel. |
 | `m2`, full bridge | `thermistor_1_degC` through `thermistor_N_degC` | Degrees Celsius to two decimals. Invalid calculations and values outside −50 to 150 °C are `nan`. The default coefficients are intended for calibration over 0–50 °C. |
 | `m3`, full bridge | `bridge_diff_1_mV` through `bridge_diff_N_mV` | Signed integer millivolts, A − B in the firmware's channel order. |
 | `m4`, half bridge | `adc_1_mV` through `adc_N_mV` | Integer millivolts, one field per configured ADC input in the order shown in the board pin table. |
 
-A full bridge uses two ADC inputs per thermistor. Rows contain only new averaged samples. There is no on-wire timestamp or separate validity flag. The nominal interval between rows is the link’s decimation factor divided by `f`, in seconds. Queue drops can make the actual interval longer.
+A full bridge uses two ADC inputs per thermistor. Rows contain only new averaged samples. There is no on-wire timestamp or separate validity flag. The nominal interval between rows is the link’s decimation factor divided by `f`, in seconds. Queue drops and unusable bins can make the actual interval longer. When none of a bin's measurements are usable, or the running ADC stops delivering fresh bins, the selected streaming links get a rate-limited `[#]` notice outside the numeric stream. Off and a temporary pause produce no availability notices.
 
-When the nominal BLE rate exceeds 20 rows/s, the firmware batches BLE telemetry until 105 bytes are queued or the batching wait reaches 80 ms. A queued command reply bypasses that wait while preserving the order of bytes already in the queue.
+When the nominal BLE rate exceeds 20 rows/s, the firmware batches BLE telemetry until 105 bytes are queued or the batching wait reaches 80 ms. A queued command reply bypasses that wait while preserving FIFO order. Each link admits new telemetry only while its firmware queue stays within 512 bytes. The buffer reserves room for replies, and `Lss` and `Lbs` report queue depth and drops. The `Lbs` byte counter measures bytes accepted into the BLESerial TX queue. Use a host capture to measure delivery or reply latency.
+
+On native USB, terminal read readiness and bus presence are tracked separately. If an attached host stops reading, the firmware keeps queued bytes and resumes from the unsent suffix. A confirmed hardware CDC detach clears the old session after debounce. TinyUSB also resets the firmware queue and partial command on a new mount event. The Thing Plus C UART bridge exposes neither terminal readiness nor cable presence to the sketch. `Lss` reports the available signals and the number of firmware queue resets.
 
 Treat `[#]` lines and severity messages as text when plotting or reading numeric CSV. The field header's names describe the columns in order.
 Commands are accepted on both links, even when telemetry is off. The issuing link receives `[#]` query replies at every log level and command results with the usual `[INFO]`, `[WARN]`, or `[ERROR]` filtering. Background diagnostics go to USB. BLE command replies require a subscription to the TX characteristic.
@@ -105,7 +107,7 @@ Loop and CPU sampling runs about every 500 ms. The report uses intervals that en
 
 ### Battery, display and button
 
-Keep I²C active for the MAX17048 battery gauge. The optional 128×32 SSD1306 OLED at address `0x3C` shares the same STEMMA QT or Qwiic bus. The current sketch still accepts the legacy `w0` command, which stops battery monitoring. Its removal and the addition of panel-only power control are tracked in the [Temperature task list](../TaskList.md#acquisition-status-display-and-power).
+The MAX17048 battery gauge stays on the shared I²C bus whenever the firmware is awake, including when acquisition is stopped. The optional 128×32 SSD1306 OLED at address `0x3C` shares the STEMMA QT or Qwiic bus. `o` turns off the panel and its charge pump for the current session. `O` restores the current page and selected contrast. Gauge monitoring continues with either setting. The legacy bus toggles `w0` and `w1` are retired.
 
 * **Status** opens on deep-sleep wake. It shows the wake source, current ADC state and mode, BLE link state, and battery charge or gauge status.
 * **Battery** opens on cold boot and shows battery level, charge rate in %/hr, and a charge/discharge indicator.
@@ -117,21 +119,21 @@ Keep I²C active for the MAX17048 battery gauge. The optional 128×32 SSD1306 OL
 
 The foreground reads one MAX17048 register per pass and publishes voltage, charge, and charge rate together after a complete poll. The battery page shows **Gauge missing** until a sample is available, **Gauge stale** after a read failure or six seconds without a fresh sample, and **No battery** when the gauge reports 2.5 V or less. The low-battery warning starts below 10%.
 
-An unavailable gauge or OLED is retried every five seconds while I²C is on. Startup and wake steps use one checked Wire exchange per foreground pass, with a 5 ms Wire timeout. The OLED also gets a presence check after five seconds without a frame transfer. `i` shows which devices are online or retrying. The firmware logs a device fault once per outage and reports recovery when it responds again.
+An unavailable gauge or enabled OLED is retried every five seconds. Startup and awake recovery use checked Wire exchanges with a 5 ms timeout. Awake device checks run in foreground steps between ADC drains and link service. The enabled OLED also gets a presence check after five seconds without a frame transfer. `i` reports controller recovery, the gauge and OLED states, and each driver's last error. A successful controller restart can still leave a peripheral unavailable.
 
-Use `Li` for 100 kHz or `LI` for 400 kHz on the shared panel bus. `i` shows the active driver clock or the selected clock while I²C is off. Use `Oc` to inspect the selected and applied OLED contrast, and `Oc<0–255>` to set it. Commands entered with the panel off or the OLED absent set the value for the next applicable startup. Save the settings with `Ps`.
+Use `Li` for 100 kHz or `LI` for 400 kHz on the shared panel bus. `Lir` restarts the controller at its active clock, or the selected clock if the controller is unavailable. It discards any partial gauge sample and rechecks the gauge and enabled OLED. If the controller remains unavailable, the firmware retries the same recovery every five seconds. `i` shows the active or selected clock. Use `Oc` to inspect the selected and applied OLED contrast and `Oc<0–255>` to set it. Contrast takes effect when the OLED is available. Save clock and contrast with `Ps`. `O` and `o` apply until reboot or deep-sleep wake, including through `Lir`, `Pl`, and `Pr`.
 
 In `i`, **Panel timing maxima since boot** shows the longest single gauge register read, OLED region transfer, and screen render, in microseconds. OLED transfer timing includes the address and data writes for one changed region. Render timing covers drawing one frame into memory. Failed transactions count toward the maxima, and operations that have yet to run show `unavailable (no samples)`. These timings cover scheduled panel work after initialization and reset at reboot or deep-sleep wake.
 
-The sleep notice and reply drain use a timed transition. The C5 can enter button-requested sleep while the button is held. The ESP32 and ESP32-S3 wait for release for manual sleep. The firmware closes the BLE peer before stopping the radio, stops acquisition, and closes I²C before powering down a switched panel rail. If manual sleep is rejected, it attempts to restore the previous running peripherals and reports the result in `i`. Gauge initialization checks that the MAX17048 sleep bit is clear. The `x` command uses the bounded reply drain and peripheral teardown before restarting.
+The sleep notice and reply drain use a timed transition. The C5 can enter button-requested sleep while the button is held. The ESP32 and ESP32-S3 wait for release for manual sleep. The firmware closes the BLE peer before stopping the radio and stops acquisition. It requests MAX17048 standby and checks the sleep bit. With I²C still open, it cancels pending OLED transfers and sends display-off (`0xAE`) followed by charge-pump disable (`0x8D 0x10`) when the pump may be on. It allows 5 ms before closing I²C and switching off the panel rail. The Feather holds STEMMA QT and NeoPixel power low during sleep. On wake, the firmware restores the bus, clears the gauge sleep bit, and enables the OLED pump before turning on the Status page. The `i` report retains the preceding sleep results across wake. A rejected manual sleep attempts to restore the previous peripherals and display selection. The `x` command uses the bounded reply drain and peripheral teardown before restarting.
 
 #### Automatic low-battery shutdown
 
-With a working MAX17048, the firmware requests deep sleep after fresh readings stay at or below **3.30 V** for at least five seconds. Readings arrive about every two seconds. It rechecks voltage before stopping acquisition, the display, and BLE. The BLE peer gets a bounded disconnect grace period. If the MCU rejects low-battery sleep, the firmware retries with the loads stopped. The saved profile is retained.
+On stock board configurations, automatic low-battery shutdown is disabled because USB power is unsensed. Battery readings, the below-10% warning, and button-requested sleep are available. Both `i` and `s` report the cutoff policy. Use a protected LiPo pack.
 
-Startup checks the battery before enabling the OLED, BLE, or ADC when the gauge is available. A cold boot at or below **3.30 V** returns to sleep. After low-battery shutdown, a button wake requires a fresh reading of **3.50 V** or higher to resume on battery power. A held button cannot prevent low-battery shutdown. On ESP32 and ESP32-S3, releasing a held button can trigger the next voltage check. Profiles saved with the legacy bus-off setting need migration to keep battery monitoring active. The [Temperature task list](../TaskList.md#acquisition-status-display-and-power) tracks this change.
+For an assembly with a verified active-high 3.3 V external-power detector, configure the detector's dedicated `USB_POWER_SENSE_PIN`. With detection enabled and a working MAX17048, battery-only operation requests deep sleep after fresh readings remain at or below **3.30 V** for at least five seconds. The firmware confirms voltage and power before shutting down. If deep sleep is rejected, it retries with the loads stopped and preserves the saved profile.
 
-On stock boards, connect USB to charge and press the wake button once the battery reaches **3.50 V**. If the assembly has an active-high 3.3 V VBUS detector, set `USB_POWER_SENSE_PIN` to its dedicated GPIO. With verified external power, the firmware permits startup even while the cell is low. Press the wake button or reset if the board is already asleep. Use a protected LiPo pack. [SparkFun C5 charging](https://docs.sparkfun.com/SparkFun_Thing_Plus_ESP32-C5/hardware/hardware_assembly) · [Feather power management](https://learn.adafruit.com/adafruit-esp32-s3-feather/power-management) · [Shared firmware shutdown requirements](../../Frimware_Specifications.md#automatic-low-battery-shutdown)
+With power detection enabled, startup checks the battery before enabling the OLED, BLE, or ADC. A battery-only cold boot at or below **3.30 V** returns to sleep. After low-battery shutdown, a fresh reading of **3.50 V** or higher permits battery-only wake. Connecting external power also permits startup. If the board remains asleep when USB is connected, press the wake button or reset. Qualification of the detector, cutoff, and charging recovery is specific to the assembled board. [SparkFun C5 charging](https://docs.sparkfun.com/SparkFun_Thing_Plus_ESP32-C5/hardware/hardware_assembly) · [Feather power management](https://learn.adafruit.com/adafruit-esp32-s3-feather/power-management) · [Shared firmware shutdown requirements](../../Frimware_Specifications.md#automatic-low-battery-shutdown)
 
 ### Limitations
 
@@ -294,29 +296,33 @@ Send `s` to show all settings and `i` to show the system information and the lim
 Ps
 ```
 
-The board starts without waiting for a terminal. The factory profile starts acquisition in temperature mode (`A1`, `m2`). Use `A0` followed by `Ps` to start stopped on the next boot or deep-sleep wake. Send `>` to start the selected mode. The `i` report retains startup results.
+The board starts without waiting for a terminal. The factory profile starts acquisition in temperature mode (`A1`, `m2`). Use `A0` followed by `Ps` to start stopped on the next boot or deep-sleep wake. `m0` selects Off and can be saved with `Ps`. A saved Off mode keeps the ADC stopped even with `A1`. USB and BLE commands and the battery gauge remain available while awake. Select `m1`–`m4` before using `>` or `.` from Off. Telemetry starts off at boot and wake. The `i` report retains startup results.
 
 A valid legacy schema-2 profile is loaded when a new profile is absent. It retains calibration and maps legacy full-bridge voltage mode (`m0`) to `m3`. Use `Ps` to store the new profile. The original profile stays available to the legacy sketch. `Pc` clears the current profile and prevents importing the legacy profile again. `Pl` and `Pr` apply settings in RAM while preserving the live run state if the ADC accepts the settings. Loaded UART settings take effect at reboot. Live profile loads apply BLE radio options and can close an existing BLE connection.
 
-Schema-2 and schema-3 profiles retain calibration and other settings and default to factor 1 on both links. Schema 4 copies its shared factor to USB and BLE. Schema 5 keeps the two factors independently. Profiles from schemas 2–5 load with the previous panel defaults of 400 kHz and contrast 143. Half-bridge profiles from schemas 2–6 load as `m4`. The next `Ps` writes schema 7 with a single output mode and the current panel settings.
+Schema-2 and schema-3 profiles retain calibration and other settings and default to factor 1 on both links. Schema 4 copies its shared factor to USB and BLE. Schema 5 keeps the two factors independently. Profiles from schemas 2–5 load with the previous panel defaults of 400 kHz and contrast 143. Half-bridge profiles from schemas 2–6 load as `m4`. Schema 7 uses measurement modes `m1`–`m4`. `Ps` writes schema 8, which adds Off and keeps the rest of the record layout. The firmware checks the complete NVS record after writing before acknowledging a save.
+
+Profiles saved with I²C off load with the gauge bus enabled. A six-channel bus-off profile on the Feather ESP32-S3 loads with four ADC channels. Calibration, including the third bridge resistor values, is retained, and the bin size is adjusted only when required by the four-channel configuration. `Pd` previews the migration, `i` reports migration at boot or after `Pl`, and `Ps` stores the adjusted settings.
 
 ## Command reference
 
 | Command | Description |
 |---|---|
 | `?` | help screen |
-| `s` | show current settings and a copyable block of calibration and configuration commands |
+| `s` | show current settings and a copyable block of calibration and configuration commands. Replay BLE mode or power changes over USB if they would restart the live BLE link. |
 | `i` | show system information and limits for the current settings |
 | `T` / `Ts` | show cached full-bridge thermistor temperatures in °C / show cache status and freshness |
 | `.` | toggle start / stop |
 | `>` / `<` | start / stop |
 | `x` | reboot |
-| `m` / `m0` | show the selected mode and run state / stop acquisition while keeping the selected mode |
+| `m` / `m0` | show the selected mode and run state / select Off, stop acquisition, and keep the gauge available. Save the mode with `Ps`. |
 | `m1` / `m2` / `m3` | full-bridge resistance in ohms / temperature in °C / voltage difference in mV |
 | `m4` | half bridge, one voltage in mV per ADC input |
 | `A` / `A0` / `A1` | show / disable / enable acquisition autostart. Save with `Ps`. |
 | `c2`, `c4`, `c6` | Select two ADC channels per thermistor. Use `c2` or `c4` on the Feather ESP32-S3. |
 | `Li` / `LI` | select a 100 kHz / 400 kHz panel I²C clock. Save with `Ps`. |
+| `Lir` | restart the shared I²C controller at the active clock and recheck the gauge and enabled OLED. See `i` for results. |
+| `O` / `o` | turn the OLED on / off for the current session. The gauge stays available. |
 | `Oc` / `Oc<0–255>` | show or set OLED contrast. Save with `Ps`. |
 | `f<Hz>` | output rate per thermistor, subject to the board's ADC limits and a command maximum of 65535 Hz |
 | `n<bin>` | ADC samples averaged per output sample |
@@ -326,7 +332,7 @@ Schema-2 and schema-3 profiles retain calibration and other settings and default
 | `r<th>,<R1>,<R2>,<R3>` | bridge resistors of thermistor 1 to 3 in Ohm |
 | `h<A>,<B>,<C>` | Steinhart-Hart coefficients |
 | `z` | toggle continuous data display on / off |
-| `H` | show the configured data field header on the issuing link, even with acquisition or reporting stopped |
+| `H` | show the configured field header on the issuing link, even with acquisition or reporting stopped. In Off it reports that no records are configured. |
 | `zs` / `zb` / `za` | switch off the data output to USB / BLE / both |
 | `zS` / `zB` / `zA` | switch on the data output to USB / BLE / both (and turn the data display on) |
 | `Lsa` / `Lsa<1..255>`, `Lba` / `Lba<1..255>` | show or set the USB / BLE telemetry decimation factor independently. Save with `Ps`. |
@@ -345,9 +351,21 @@ Schema-2 and schema-3 profiles retain calibration and other settings and default
 | `Pc` | clear saved settings, the factory defaults apply after the next reboot |
 | `Pr` | load the factory defaults into the running settings now (use `Ps` to save them) |
 
-`Pl` and `Pr` preserve the live acquisition state. A failed hardware transition attempts to restore the previous configuration and records the result in `i`. Applying a profile with a radio change can close the BLE connection. Follow the result over USB or reconnect and check `i`. The serial baud remains a boot setting.
+`Pl` and `Pr` preserve the live acquisition state when the loaded mode supports it. Loading Off stops acquisition. Loading a measurement mode from Off leaves acquisition stopped until `>` or `.`. At startup, a failed device configuration is retried with factory settings for that device. If a live transition is rejected, the firmware first tries to restore the previous configuration, acquisition and reporting. If rollback fails, it attempts factory settings for the affected device and records the result in `i`. The saved profile remains available. Applying a profile with a radio change can close the BLE connection. Follow the result over USB or reconnect and check `i`. The serial baud remains a boot setting.
 
 `T` works with telemetry off and in any full-bridge reporting mode. It uses the latest completed ADC bin and reports stale or unavailable data explicitly. The freshness limit is the larger of one second or three nominal ADC read intervals, and `Ts` shows the active limit. With `m4`, use live mV telemetry to inspect individual ADC channels.
+
+### Updating older command scripts
+
+| Former command | Current command |
+|---|---|
+| `m0` used as a temporary stop | `<` |
+| `w0` / `w1` used to turn the OLED off/on | `o` / `O`. The shared gauge bus stays active. |
+| `La<n>` used for both telemetry factors | Set `Lsa<n>` and `Lba<n>` independently. |
+| `Lu<bytes/s>` / `Lr<bytes/s>` | `Lsu<bytes/s>` / `Lbu<bytes/s>` for payload estimates. Use `Lsa` or `Lba` to control the transmitted row rate. |
+| `Ln<name>` / `Lm<0-3>` | `Lbn<name>` / `Lbm<0-3>` |
+| `Lt<dBm>` / `Lta` | `Lbp<dBm>` / `Lbpd` |
+| `Lc<contrast>` | `Oc<contrast>` |
 
 ## Factory defaults
 
@@ -355,7 +373,7 @@ Schema-2 and schema-3 profiles retain calibration and other settings and default
 |---|---|
 | Output | temperature (`m2`) |
 | ADC channels | 6 (ESP32 and ESP32-C5), 4 (ESP32-S3) |
-| I2C | on |
+| I²C and OLED | shared bus active, OLED enabled for the new session |
 | Panel clock and contrast | 400 kHz (`LI`), 143 (`Oc143`) |
 | Output rate | 50 Hz |
 | Bin size | 168 |
@@ -383,23 +401,35 @@ The defaults are in the sketch (`DEFAULT_*`, `SYS`) and are used when nothing is
 
 In Arduino IDE, select SparkFun ESP32 Thing Plus C, Adafruit Feather ESP32-S3, or SparkFun ESP32-C5 Thing Plus from the Espressif ESP32 board package. For the ESP32-S3 and ESP32-C5, set **USB CDC On Boot** to **Enabled** to use native USB for commands and streaming.
 
-For SparkFun Thing Plus ESP32-C5 with Arduino ESP32 core 4.0.0, the Arduino CLI option for **Enabled** is `CDCOnBoot=default`. The C5 bench build uses NimBLE-Arduino 2.6.0 with the [host-task shutdown patch](../nimble-2.6.0-c5-shutdown.patch) and UUtzinger_BLESerial 2.2.0. The shared installers now use NimBLE-Arduino 2.6.0 as the minimum 2.x release. Use exactly 2.6.0 for the patch below. Run from the Software directory:
+For the SparkFun ESP32-C5 Thing Plus with Arduino ESP32 core 4.0.0, use `CDCOnBoot=default`. The C5 build requires the ESP32-C5 [NimBLE host-task shutdown patch](../nimble-2.6.0-c5-shutdown.patch). The Linux and PowerShell dependency installers pin the tested NimBLE-Arduino 2.6.1 commit in the [MediBrick fork](https://github.com/uutzinger/NimBLE-Arduino/tree/medibrick-2.6.1-c5). They verify the Git commit, since a stock install can report the same library version. From the Software directory, update only NimBLE and keep a backup of the old copy outside Arduino's library search path:
 
 ```bash
-nimble_source="$HOME/Arduino/libraries/NimBLE-Arduino"
-build_root="$(mktemp -d)"
-nimble_build="$build_root/NimBLE-Arduino"
-grep -qx 'version=2.6.0' "$nimble_source/library.properties" &&
-mkdir "$nimble_build" &&
-cp -a "$nimble_source/." "$nimble_build/" &&
-patch --batch --forward -d "$nimble_build" -p1 < MediBrick_Temperature/nimble-2.6.0-c5-shutdown.patch &&
-arduino-cli compile \
+./install_libraries.sh --nimble-only --force
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install_libraries.ps1 -NimBLEOnly -Force
+```
+
+Run the full dependency installer on a new sketchbook. For the tested Linux CLI configuration, select the installed fork and UUtzinger_BLESerial explicitly:
+
+```bash
+arduino-cli compile --verbose \
   --fqbn esp32:esp32:sparkfun_esp32c5_thing_plus:CDCOnBoot=default \
-  --build-path "$build_root/firmware" \
-  --library "$nimble_build" \
+  --library "$HOME/Arduino/libraries/NimBLE-Arduino" \
   --library "$HOME/Arduino/libraries/UUtzinger_BLESerial" \
   MediBrick_Temperature/Temperature_Firmware
 ```
+
+The verbose output should select NimBLE-Arduino 2.6.1 from the sketchbook path above. If you set `ARDUINO_LIBS`, use the corresponding installed paths in the compile command.
+
+#### NimBLE upgrade and qualification
+
+Both installers check the upstream [NimBLE-Arduino tags](https://github.com/h2zero/NimBLE-Arduino/tags) for a newer stable version, including in check-only mode. The upgrade notice is informational. The installers continue to use the pinned fork commit if a newer version is available or the upstream lookup fails. The force option backs up and replaces an existing copy with the configured pin.
+
+1. Start from the new upstream tag in the MediBrick fork. Verify that it includes the ESP32-C5 host-task shutdown fix and apply the patch if needed.
+2. Build and flash the Temperature Firmware on the ESP32-C5. Test BLE reconnect and notifications, radio mode changes, explicit radio stop and restart, and repeated sleep and wake cycles. Verify that the NimBLE host task shuts down without an abort and that advertising resumes after a restart or wake.
+3. Record the results in the [Temperature Firmware task list](../TaskList.md), tag the qualified fork commit, and update the qualified version, branch, and exact commit in both installers.
 
 The option `CDCOnBoot=cdc` selects **Disabled** on this board and core. The USB Serial/JTAG port can still enumerate in that configuration, so check that the compiler defines `ARDUINO_USB_CDC_ON_BOOT=1` when troubleshooting USB command access.
 
@@ -407,4 +437,8 @@ Libraries: AudioTools (arduino-audio-tools), NimBLE-Arduino, UUtzinger_logger, U
 
 Use UUtzinger_BLESerial 2.2.0 or a compatible newer build that provides `discardPendingTx()` and `disconnectClient()`. The explicit library path in the C5 compile command selects that copy when multiple BLESerial versions are installed. The sketch clears the old subscription's replies in polling mode. If bytes had already been handed to BLE, unsubscribing closes the peer connection and the client reconnects to resume. The transmit stall watchdog also closes the peer connection. In both cases the BLE radio stays running.
 
-The [Temperature Firmware task list](../TaskList.md#hardware-test-procedures) records board test procedures and bench results.
+### Board verification
+
+The ESP32-C5 Thing Plus has been exercised on USB and BLE, including native USB backpressure and unplug/replug on battery power, saved Off and active button wakes, and OLED and gauge recovery. The power bench measured battery-feed current with USB disconnected. Direct GPIO26 and Qwiic rail measurements were outside the bench scope. Automatic cutoff remains disabled on the stock build. The Feather ESP32-S3 and original ESP32 Thing Plus C builds passed compilation. Their hardware checks are deferred until those boards are available.
+
+For hardware validation, start with the [remaining-board bench procedures](../TaskList.md#remaining-board-pass-criteria). On the Feather, select **USB-OTG (TinyUSB)** with **USB CDC On Boot** enabled to exercise remount recovery. The Thing Plus C uses a USB–UART bridge at the selected baud rate and has no native USB session indication. For a suspected connection issue, compare `Lss` with `i` so you can see whether the transport changed while acquisition continued.

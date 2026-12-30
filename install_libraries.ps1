@@ -10,13 +10,15 @@
 #   local changes/diverged -> skipped with a warning
 #   not a git checkout     -> skipped (use -Force to replace it)
 #
-# Usage: powershell -ExecutionPolicy Bypass -File install_libraries.ps1 [-Force] [-Check]
-#   -Force  replace non-git installs (old copy is moved to <name>.bak)
+# Usage: powershell -ExecutionPolicy Bypass -File install_libraries.ps1 [-Force] [-Check] [-NimBLEOnly]
+#   -Force  replace non-git installs and mismatched fixed-commit installs (creates a backup)
 #   -Check  only report status, change nothing
+#   -NimBLEOnly  limit the operation to NimBLE-Arduino
 
 param(
     [switch]$Force,
-    [switch]$Check
+    [switch]$Check,
+    [switch]$NimBLEOnly
 )
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -66,15 +68,17 @@ function Get-ArduinoLibDir {
 $LibDir = Get-ArduinoLibDir
 
 # Keep in sync with README.md (duplicates removed).
-# Entries are "url" (folder = repository name), "url|folder", "url|folder|tag", or "url|folder||branch".
+# Entries are "url" (folder = repository name), "url|folder", "url|folder|tag", "url|folder||branch",
+# or "url|folder|qualified-version|branch|commit" for an exact source pin.
 # With a tag the library is pinned: that release or a newer release of the same major version is accepted (it is never
 # replaced by an older one), a clone or an update goes to the tag. This also accepts a copy from the Arduino Library
-# Manager (not a git checkout, possibly under an old folder name, see $Legacy). NimBLE-Arduino master is 3.0 with an
-# incompatible API, so only 2.x is accepted. Raise the tag when the firmware needs a newer release.
+# Manager (not a git checkout, possibly under an old folder name, see $Legacy).
+# Use latest-release in place of a tag to follow the newest stable version tag. NimBLE uses an exact
+# fork commit to make the ESP32-C5 shutdown patch mandatory.
 # Libraries developed by Urs Utzinger are installed as UUtzinger_<name>.
 $Repos = @(
-    "https://github.com/h2zero/NimBLE-Arduino|NimBLE-Arduino|2.6.0",
-    "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial|2.2.0",
+    "https://github.com/uutzinger/NimBLE-Arduino|NimBLE-Arduino|2.6.1|medibrick-2.6.1-c5|8e522705859c71e151db8eab592ef45c01fa2161",
+    "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial|latest-release",
     "https://github.com/uutzinger/Arduino_RingBuffer|UUtzinger_RingBuffer",
     "https://github.com/uutzinger/SavitzkyGolayFilter|UUtzinger_SavitzkyGolayFilter",
     "https://github.com/uutzinger/logger|UUtzinger_logger",
@@ -135,6 +139,24 @@ function Invoke-Git {
     if ($out) { return ($out -join "`n").Trim() } else { return "" }
 }
 
+function Get-LatestStableTag($url) {
+    $refs = Invoke-Git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=10 ls-remote --refs --tags $url
+    if (-not $script:GitOk) { return '' }
+    $tag = ''
+    $latestVersion = [version]'0.0.0'
+    foreach ($line in $refs -split '\r?\n') {
+        if ($line -cmatch '^[0-9a-fA-F]+\s+refs/tags/(v?([0-9]+\.[0-9]+\.[0-9]+))$') {
+            $releaseTag = $Matches[1]
+            $releaseVersion = [version]$Matches[2]
+            if ($releaseVersion -gt $latestVersion -or ($releaseVersion -eq $latestVersion -and $releaseTag -cgt $tag)) {
+                $tag = $releaseTag
+                $latestVersion = $releaseVersion
+            }
+        }
+    }
+    return $tag
+}
+
 # Version of an installed library (library.properties), $null if there is none.
 function Get-LibVersion($dir) {
     $m = Select-String -Path (Join-Path $dir "library.properties") -Pattern '^version=(.+)$' -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -148,12 +170,70 @@ function Install-Clone($url, $dir, $ref) {
     if ($script:GitOk) { $script:new++ } else { Write-Host "           clone failed"; $script:fail++ }
 }
 
-New-Item -ItemType Directory -Force -Path $LibDir | Out-Null
+function Install-FixedCommit($url, $name, $branch, $commit) {
+    $dir = Join-Path $LibDir $name
+    if (Test-Path -LiteralPath (Join-Path $dir '.git')) {
+        $installed = Invoke-Git -C $dir rev-parse HEAD
+        $origin = (Invoke-Git -C $dir remote get-url origin) -replace '\.git$', ''
+        $changes = Invoke-Git -C $dir status --porcelain
+        if ($script:GitOk -and -not $changes -and $installed -eq $commit -and $origin -eq $url) {
+            Write-Host "[OK]       $name at patched commit $commit"; $script:ok++; return
+        }
+    }
+    $exists = Test-Path -LiteralPath $dir
+    if ($Check -or ($exists -and -not $Force)) {
+        if ($exists) {
+            Write-Host "[OUTDATED] $name needs $commit from $url. Use -Force to back up and replace the current copy."
+            $script:fail++
+        } else {
+            Write-Host "[MISSING]  $name at patched commit $commit"; $script:new++
+        }
+        return
+    }
+
+    # Stage and verify the download before replacing anything. Keep backups outside Arduino's library search path.
+    $parent = (Get-Item -LiteralPath $LibDir).Parent.FullName
+    $staging = Join-Path $parent "$name-$([guid]::NewGuid().ToString('N'))"
+    $candidate = Join-Path $staging 'candidate'
+    $backup = Join-Path $staging 'previous'
+    try {
+        New-Item -ItemType Directory -Path $staging -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Host "[FAIL]     $name could not create a staging directory: $_"; $script:fail++; return
+    }
+    Invoke-Git clone --quiet --single-branch --branch $branch $url $candidate | Out-Null
+    if ($script:GitOk) { Invoke-Git -C $candidate checkout --quiet --detach $commit | Out-Null }
+    if (-not $script:GitOk -or (Invoke-Git -C $candidate rev-parse HEAD) -ne $commit) {
+        Write-Host "[FAIL]     $name could not install pinned commit $commit"
+        Remove-Item -LiteralPath $staging -Recurse -Force
+        $script:fail++; return
+    }
+    try {
+        if ($exists) { Move-Item -LiteralPath $dir -Destination $backup -ErrorAction Stop }
+        Move-Item -LiteralPath $candidate -Destination $dir -ErrorAction Stop
+    } catch {
+        if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $dir)) {
+            Move-Item -LiteralPath $backup -Destination $dir
+        }
+        Write-Host "[FAIL]     $name could not replace the installation: $_"
+        if (Test-Path -LiteralPath $backup) { Write-Host "[BACKUP]   Previous $name is at $backup" }
+        $script:fail++; return
+    }
+    if ($exists) {
+        Write-Host "[BACKUP]   Previous $name saved at $backup"; $script:upd++
+    } else {
+        Remove-Item -LiteralPath $staging
+        $script:new++
+    }
+    Write-Host "[INSTALL]  $name at patched commit $commit"
+}
+
+if (-not $Check) { New-Item -ItemType Directory -Force -Path $LibDir | Out-Null }
 Write-Host "Arduino libraries folder: $LibDir"
 if ($Check) { Write-Host "(check only, no changes will be made)" }
 Write-Host ""
 
-if (-not $Check) {
+if (-not $Check -and -not $NimBLEOnly) {
     foreach ($pair in $Legacy) {
         $old, $newName = $pair.Split(':')
         if ((Test-Path (Join-Path $LibDir "$old\.git")) -and -not (Test-Path (Join-Path $LibDir $newName))) {
@@ -167,8 +247,32 @@ foreach ($entry in $Repos) {
     $f    = $entry.Split('|')
     $url  = $f[0]
     $name = if ($f.Count -gt 1) { $f[1] } else { $url.TrimEnd('/').Split('/')[-1] }
+    if ($NimBLEOnly -and $name -ne 'NimBLE-Arduino') { continue }
     $tag  = if ($f.Count -gt 2) { $f[2] } else { "" }
     $branch = if ($f.Count -gt 3) { $f[3] } else { "" }
+    $commit = if ($f.Count -gt 4) { $f[4] } else { "" }
+    if ($commit) {
+        if ($name -eq 'NimBLE-Arduino') {
+            $upstreamTag = Get-LatestStableTag 'https://github.com/h2zero/NimBLE-Arduino'
+            if (-not $upstreamTag) {
+                Write-Host "[NOTICE]   $name could not check upstream releases. Using the configured $tag pin."
+            } elseif ([version]($upstreamTag -creplace '^v', '') -gt [version]$tag) {
+                Write-Host "[NOTICE]   $name $upstreamTag is available upstream. Upgrade skipped until the installer pin is updated after ESP32-C5 testing (currently $tag)."
+            }
+        }
+        Install-FixedCommit $url $name $branch $commit
+        continue
+    }
+    $latestRelease = $tag -eq 'latest-release'
+    $tagSource = 'origin'
+    if ($latestRelease) {
+        $tagSource = $url
+        $tag = Get-LatestStableTag $url
+        if (-not $tag) {
+            Write-Host "[FAIL]     $name could not find a stable version tag at $url"; $fail++; continue
+        }
+        Write-Host "[RELEASE]  $name latest stable tag is $tag"
+    }
     $ref = if ($tag) { $tag } else { $branch }
     $dir  = Join-Path $LibDir $name
 
@@ -179,10 +283,12 @@ foreach ($entry in $Repos) {
         $aliases = @($name) + @($Legacy | Where-Object { $_.Split(':')[1] -eq $name } | ForEach-Object { $_.Split(':')[0] })
         foreach ($cand in $aliases) {
             $v = Get-LibVersion (Join-Path $LibDir $cand)
-            if ($v -and $v.Major -eq $requiredVersion.Major -and $v -ge $requiredVersion) { $found = "$cand $v"; break }
+            if ($v -and ($latestRelease -or $v.Major -eq $requiredVersion.Major) -and $v -ge $requiredVersion) {
+                $found = "$cand $v"; break
+            }
         }
         if ($found) {
-            Write-Host "[OK]       $name is installed as $found (needs $requiredVersion or newer $($requiredVersion.Major).x)"; $ok++
+            Write-Host "[OK]       $name is installed as $found"; $ok++
             continue
         }
     }
@@ -321,12 +427,18 @@ foreach ($entry in $Repos) {
             Write-Host "[OK]       $name is at $tag"; $ok++
         } elseif ($Check) {
             Write-Host "[OUTDATED] $name is not at $tag"; $upd++
-        } elseif (Invoke-Git -C $dir status --porcelain) {
-            Write-Host "[SKIP]     $name is not at $tag but has local changes"; $skip++
         } else {
+            $changes = Invoke-Git -C $dir status --porcelain
+            if (-not $script:GitOk -or $changes) {
+                Write-Host "[SKIP]     $name is not at $tag but has local changes or unreadable status"; $skip++; continue
+            }
+            if ($latestRelease -and -not (Invoke-Git -C $dir symbolic-ref -q HEAD) -and
+                -not (Invoke-Git -C $dir tag --points-at HEAD)) {
+                Write-Host "[SKIP]     $name has an untagged detached HEAD"; $skip++; continue
+            }
             Write-Host "[UPDATE]   $name -> $tag"
-            Invoke-Git -C $dir fetch --quiet --depth 1 origin "refs/tags/${tag}:refs/tags/${tag}" | Out-Null
-            if ($script:GitOk) { Invoke-Git -C $dir checkout --quiet $tag | Out-Null }
+            Invoke-Git -C $dir fetch --quiet --depth 1 $tagSource "refs/tags/${tag}:refs/tags/${tag}" | Out-Null
+            if ($script:GitOk) { Invoke-Git -C $dir checkout --quiet --detach "refs/tags/$tag" | Out-Null }
             if ($script:GitOk) { $upd++ } else { Write-Host "           update failed"; $fail++ }
         }
         continue
@@ -364,11 +476,13 @@ foreach ($entry in $Repos) {
     }
 }
 
-foreach ($pair in $Legacy) {
-    $old, $newName = $pair.Split(':')
-    if ((Test-Path (Join-Path $LibDir $old)) -and (Test-Path (Join-Path $LibDir $newName))) {
-        Write-Host "[DUPLICATE] $old duplicates $newName, remove one of them (Arduino finds both)"
-        $skip++
+if (-not $NimBLEOnly) {
+    foreach ($pair in $Legacy) {
+        $old, $newName = $pair.Split(':')
+        if ((Test-Path (Join-Path $LibDir $old)) -and (Test-Path (Join-Path $LibDir $newName))) {
+            Write-Host "[DUPLICATE] $old duplicates $newName, remove one of them (Arduino finds both)"
+            $skip++
+        }
     }
 }
 

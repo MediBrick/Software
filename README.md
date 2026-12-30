@@ -27,6 +27,10 @@ MediBrick Firmware is optimized for ESP32 micro controllers.
 
     Linux / macOS (installs into `~/Arduino/libraries`), Windows (installs into `%USERPROFILE%\Arduino\libraries`)
 
+    Rerun the installer after publishing a new BLESerial version tag to GitHub. It selects the newest stable tag, such as `2.2.0` or `v2.2.0`, and updates older Git installs.
+
+    NimBLE-Arduino uses a tested commit from the MediBrick fork. The installers report newer stable upstream tags and keep using the tested pin. See [NimBLE upgrade and qualification](/MediBrick_Temperature/Temperature_Firmware/Temperature_Firmware.md#nimble-upgrade-and-qualification).
+
 ## 🔌 **Firmware** & 📋 **Test Software**
 
 - ESP32 (basic hardware tests)
@@ -86,7 +90,7 @@ MediBrick Firmware is optimized for ESP32 micro controllers.
 You can find the libraries original repository listed below. Items listed in bold are libraries created by the author. The installation scripts above will install them for you.
 
 - General for all MediBrick Modules
-    - [↗Git 📂 BlueTooth Driver](https://github.com/h2zero/NimBLE-Arduino)
+    - [↗Git 📂 NimBLE-Arduino with the ESP32-C5 shutdown fix](https://github.com/uutzinger/NimBLE-Arduino/tree/medibrick-2.6.1-c5)
     - [↗Git 📂 **BLESerial**](https://github.com/uutzinger/Arduino_BLESerial)
     - [↗Git 📂 **RingBuffer**](https://github.com/uutzinger/Arduino_RingBuffer)
     - [↗Git 📂 **Savitzky Golay**](https://github.com/uutzinger/SavitzkyGolayFilter)

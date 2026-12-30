@@ -29,8 +29,8 @@ with port:
     level = re.search(r"Log level\s*:\s*([0-5])", initial)
     autostart = re.search(r"Autostart\s*:\s*A([01])", initial)
     name = re.search(r"name (.*?) \(Lbn\), mode", initial)
-    assert level and autostart and name and "Continuous data display: OFF | USB: ON | BLE: OFF" in initial, initial
-    print("USB selected, telemetry off, decimation factors:",
+    assert level and autostart and name and "Continuous data display: OFF" in initial, initial
+    print("Telemetry off, decimation factors:",
           re.search(r"Telemetry\s*:\s*(Lsa\d+, Lba\d+)", initial)[1], flush=True)
     try:
         capture(b"l5")
@@ -42,6 +42,11 @@ with port:
                                 (b"Lbu", "[#] Lbu:"), (b"Lsa", "[#] Lsa"), (b"Lba", "[#] Lba")):
             response = capture(command)
             assert marker in response, (command, response)
+            assert not re.search(r"(?<!\r)\n", response), (command, response)
+            if command == b"?":
+                rows = response.splitlines()
+                assert len(rows) > 40 and all(row.startswith("[#] ") and len(row) == 87 for row in rows), response
+                assert rows[0] == rows[-1] == "[#] " + "=" * 83, response
         response = capture(b"T")
         assert re.search(r"^\[#\] T\d*:", response, re.M), response
         for severity in (2, 3):
@@ -52,6 +57,11 @@ with port:
             assert "[ERROR] Unknown command" in response, response
         print("USB PASS: queries at l5, setter silence and errors at l2/l3.", flush=True)
         capture(b"l1")
+        before = capture(b"s").split("Commands to reapply", 1)[1]
+        for command in (b"w0", b"w1", b"La2", b"Lu40000", b"Lr25000", b"Lnold", b"Lm1", b"Lt0", b"Lta", b"Lc128"):
+            assert "[ERROR] Unknown" in capture(command), command
+        assert capture(b"s").split("Commands to reapply", 1)[1] == before
+        print("USB PASS: retired commands rejected with settings unchanged.", flush=True)
         response = capture(b"Lbn12345678901234567890123456789")
         assert "[WARN] BLE name shortened to '123456789012345678901'" in response, response
         assert "name 123456789012345678901 (Lbn)" in capture(b"s")

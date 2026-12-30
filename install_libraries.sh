@@ -9,9 +9,10 @@
 #   local changes/diverged -> skipped with a warning
 #   not a git checkout     -> skipped (use --force to replace it)
 #
-# Usage: ./install_libraries.sh [--force] [--check]
-#   --force  replace non-git installs (old copy is moved to <name>.bak)
+# Usage: ./install_libraries.sh [--force] [--check] [--nimble-only]
+#   --force  replace non-git installs and mismatched fixed-commit installs (creates a backup)
 #   --check  only report status, change nothing
+#   --nimble-only  limit the operation to NimBLE-Arduino
 
 set -u
 export GIT_TERMINAL_PROMPT=0          # never wait for credentials
@@ -21,11 +22,13 @@ command -v timeout >/dev/null 2>&1 || timeout() { shift; "$@"; }
 LIBDIR="${ARDUINO_LIBS:-$HOME/Arduino/libraries}"
 FORCE=0
 CHECK=0
+NIMBLE_ONLY=0
 for arg in "$@"; do
     case "$arg" in
         --force) FORCE=1 ;;
         --check) CHECK=1 ;;
-        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+        --nimble-only) NIMBLE_ONLY=1 ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
         *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -51,15 +54,17 @@ fetch_with_retry() {
 }
 
 # Keep in sync with README.md (duplicates removed).
-# Entries are "url" (folder = repository name), "url|folder", "url|folder|tag", or "url|folder||branch".
+# Entries are "url" (folder = repository name), "url|folder", "url|folder|tag", "url|folder||branch",
+# or "url|folder|qualified-version|branch|commit" for an exact source pin.
 # With a tag the library is pinned: that release or a newer release of the same major version is accepted (it is never
 # replaced by an older one), a clone or an update goes to the tag. This also accepts a copy from the Arduino Library
-# Manager (not a git checkout, possibly under an old folder name, see LEGACY). NimBLE-Arduino master is 3.0 with an
-# incompatible API, so only 2.x is accepted. Raise the tag when the firmware needs a newer release.
+# Manager (not a git checkout, possibly under an old folder name, see LEGACY).
+# Use latest-release in place of a tag to follow the newest stable version tag. NimBLE uses an exact
+# fork commit to make the ESP32-C5 shutdown patch mandatory.
 # Libraries developed by Urs Utzinger are installed as UUtzinger_<name>.
 REPOS=(
-    "https://github.com/h2zero/NimBLE-Arduino|NimBLE-Arduino|2.6.0"
-    "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial|2.2.0"
+    "https://github.com/uutzinger/NimBLE-Arduino|NimBLE-Arduino|2.6.1|medibrick-2.6.1-c5|8e522705859c71e151db8eab592ef45c01fa2161"
+    "https://github.com/uutzinger/Arduino_BLESerial|UUtzinger_BLESerial|latest-release"
     "https://github.com/uutzinger/Arduino_RingBuffer|UUtzinger_RingBuffer"
     "https://github.com/uutzinger/SavitzkyGolayFilter|UUtzinger_SavitzkyGolayFilter"
     "https://github.com/uutzinger/logger|UUtzinger_logger"
@@ -116,14 +121,81 @@ lib_version() { sed -n 's/^version=//p' "$1/library.properties" 2>/dev/null | tr
 # True if version $1 is $2 or newer and has the same major version.
 version_ok() { [ -n "$1" ] && [ "${1%%.*}" = "${2%%.*}" ] && [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" = "$2" ]; }
 
+latest_stable_tag() {
+    local refs tag
+    refs="$(timeout 30 git ls-remote --refs --tags "$1")" || return 1
+    # Sort by numeric version after stripping the optional v prefix, keeping the original tag.
+    tag="$(printf '%s\n' "$refs" |
+        sed -nE 's/^[[:xdigit:]]+[[:space:]]+refs\/tags\/(v?([0-9]+\.[0-9]+\.[0-9]+))$/\2 \1/p' |
+        sort -k1,1V -k2,2 | tail -n 1 | cut -d ' ' -f2)"
+    [ -n "$tag" ] || return 2
+    printf '%s\n' "$tag"
+}
+
 n_new=0; n_ok=0; n_upd=0; n_skip=0; n_fail=0
 
-mkdir -p "$LIBDIR" || { echo "Cannot create $LIBDIR" >&2; exit 1; }
+install_fixed_commit() {
+    local url="$1" name="$2" branch="$3" commit="$4" dir="$LIBDIR/$2"
+    local installed origin changes staging
+    if [ -d "$dir/.git" ]; then
+        installed="$(git -C "$dir" rev-parse HEAD 2>/dev/null)"
+        origin="$(git -C "$dir" remote get-url origin 2>/dev/null)"
+        if changes="$(git -C "$dir" status --porcelain)" && [ -z "$changes" ] &&
+           [ "$installed" = "$commit" ] && [ "${origin%.git}" = "$url" ]; then
+            echo "[OK]       $name at patched commit $commit"
+            n_ok=$((n_ok+1)); return
+        fi
+    fi
+    if [ "$CHECK" -eq 1 ] || { [ -e "$dir" ] && [ "$FORCE" -eq 0 ]; }; then
+        if [ -e "$dir" ]; then
+            echo "[OUTDATED] $name needs $commit from $url. Use --force to back up and replace the current copy."
+            n_fail=$((n_fail+1))
+        else
+            echo "[MISSING]  $name at patched commit $commit"
+            n_new=$((n_new+1))
+        fi
+        return
+    fi
+
+    # Stage and verify the download before replacing anything. Keep backups outside Arduino's library search path.
+    if ! staging="$(mktemp -d "$(dirname "$LIBDIR")/$name-XXXXXX")"; then
+        n_fail=$((n_fail+1)); return
+    fi
+    if ! git clone --quiet --single-branch --branch "$branch" "$url" "$staging/candidate" ||
+       ! git -C "$staging/candidate" checkout --quiet --detach "$commit" ||
+       [ "$(git -C "$staging/candidate" rev-parse HEAD)" != "$commit" ]; then
+        echo "[FAIL]     $name could not install pinned commit $commit"
+        rm -rf -- "$staging"
+        n_fail=$((n_fail+1)); return
+    fi
+    if [ -e "$dir" ] && ! mv -- "$dir" "$staging/previous"; then
+        rm -rf -- "$staging"
+        n_fail=$((n_fail+1)); return
+    fi
+    if ! mv -- "$staging/candidate" "$dir"; then
+        if [ -e "$staging/previous" ]; then
+            mv -- "$staging/previous" "$dir" || echo "[BACKUP]   Previous $name is at $staging/previous"
+        fi
+        n_fail=$((n_fail+1)); return
+    fi
+    if [ -e "$staging/previous" ]; then
+        echo "[BACKUP]   Previous $name saved at $staging/previous"
+        n_upd=$((n_upd+1))
+    else
+        rmdir -- "$staging"
+        n_new=$((n_new+1))
+    fi
+    echo "[INSTALL]  $name at patched commit $commit"
+}
+
+if [ "$CHECK" -eq 0 ]; then
+    mkdir -p "$LIBDIR" || { echo "Cannot create $LIBDIR" >&2; exit 1; }
+fi
 echo "Arduino libraries folder: $LIBDIR"
 [ "$CHECK" -eq 1 ] && echo "(check only, no changes will be made)"
 echo
 
-if [ "$CHECK" -eq 0 ]; then
+if [ "$CHECK" -eq 0 ] && [ "$NIMBLE_ONLY" -eq 0 ]; then
     for pair in "${LEGACY[@]}"; do
         old="${pair%%:*}"; new="${pair##*:}"
         if [ -d "$LIBDIR/$old/.git" ] && [ ! -e "$LIBDIR/$new" ]; then
@@ -134,9 +206,35 @@ if [ "$CHECK" -eq 0 ]; then
 fi
 
 for entry in "${REPOS[@]}"; do
-    IFS='|' read -r url name tag branch <<< "$entry"
+    IFS='|' read -r url name tag branch commit <<< "$entry"
     [ -n "$name" ] || name="$(basename "$url")"
+    if [ "$NIMBLE_ONLY" -eq 1 ] && [ "$name" != NimBLE-Arduino ]; then continue; fi
+    if [ -n "$commit" ]; then
+        if [ "$name" = NimBLE-Arduino ]; then
+            if upstream_tag="$(latest_stable_tag https://github.com/h2zero/NimBLE-Arduino 2>/dev/null)"; then
+                upstream_version="${upstream_tag#v}"
+                if [ "$upstream_version" != "$tag" ] &&
+                   [ "$(printf '%s\n%s\n' "$tag" "$upstream_version" | sort -V | tail -n 1)" = "$upstream_version" ]; then
+                    echo "[NOTICE]   $name $upstream_tag is available upstream. Upgrade skipped until the installer pin is updated after ESP32-C5 testing (currently $tag)."
+                fi
+            else
+                echo "[NOTICE]   $name could not check upstream releases. Using the configured $tag pin."
+            fi
+        fi
+        install_fixed_commit "$url" "$name" "$branch" "$commit"
+        continue
+    fi
     dir="$LIBDIR/$name"
+    latest_release=0
+    tag_source=origin
+    if [ "$tag" = latest-release ]; then
+        latest_release=1
+        tag_source="$url"
+        if ! tag="$(latest_stable_tag "$url")"; then
+            echo "[FAIL]     $name could not find a stable version tag at $url"; n_fail=$((n_fail+1)); continue
+        fi
+        echo "[RELEASE]  $name latest stable tag is $tag"
+    fi
     ref="${tag:-$branch}"
     cl=(--depth 1); [ -n "$ref" ] && cl+=(--branch "$ref")
 
@@ -146,10 +244,17 @@ for entry in "${REPOS[@]}"; do
         found=""
         for cand in "$name" $(for pair in "${LEGACY[@]}"; do [ "${pair##*:}" = "$name" ] && echo "${pair%%:*}"; done); do
             v="$(lib_version "$LIBDIR/$cand")"
-            if version_ok "$v" "$required_version"; then found="$cand $v"; break; fi
+            if [ "$latest_release" -eq 1 ]; then
+                if [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+                   [ "$(printf '%s\n%s\n' "$required_version" "$v" | sort -V | head -n 1)" = "$required_version" ]; then
+                    found="$cand $v"; break
+                fi
+            elif version_ok "$v" "$required_version"; then
+                found="$cand $v"; break
+            fi
         done
         if [ -n "$found" ]; then
-            echo "[OK]       $name is installed as $found (needs $required_version or newer ${required_version%%.*}.x)"; n_ok=$((n_ok+1)); continue
+            echo "[OK]       $name is installed as $found"; n_ok=$((n_ok+1)); continue
         fi
     fi
 
@@ -287,11 +392,19 @@ for entry in "${REPOS[@]}"; do
             echo "[OK]       $name is at $tag"; n_ok=$((n_ok+1))
         elif [ "$CHECK" -eq 1 ]; then
             echo "[OUTDATED] $name is not at $tag"; n_upd=$((n_upd+1))
-        elif [ -n "$(git -C "$dir" status --porcelain)" ]; then
-            echo "[SKIP]     $name is not at $tag but has local changes"; n_skip=$((n_skip+1))
+        elif ! changes="$(git -C "$dir" status --porcelain)" || [ -n "$changes" ]; then
+            echo "[SKIP]     $name is not at $tag but has local changes or unreadable status"; n_skip=$((n_skip+1))
+        elif [ "$latest_release" -eq 1 ] && ! git -C "$dir" symbolic-ref -q HEAD >/dev/null &&
+             [ -z "$(git -C "$dir" tag --points-at HEAD)" ]; then
+            echo "[SKIP]     $name has an untagged detached HEAD"; n_skip=$((n_skip+1))
         else
             echo "[UPDATE]   $name -> $tag"
-            if fetch_with_retry "$name" -C "$dir" fetch --quiet --depth 1 origin "refs/tags/$tag:refs/tags/$tag" && git -C "$dir" checkout --quiet "$tag" 2>/dev/null; then n_upd=$((n_upd+1)); else echo "           update failed"; n_fail=$((n_fail+1)); fi
+            if fetch_with_retry "$name" -C "$dir" fetch --quiet --depth 1 "$tag_source" "refs/tags/$tag:refs/tags/$tag" &&
+               git -C "$dir" checkout --quiet --detach "refs/tags/$tag" 2>/dev/null; then
+                n_upd=$((n_upd+1))
+            else
+                echo "           update failed"; n_fail=$((n_fail+1))
+            fi
         fi
         continue
     fi
@@ -333,13 +446,15 @@ for entry in "${REPOS[@]}"; do
     fi
 done
 
-for pair in "${LEGACY[@]}"; do
-    old="${pair%%:*}"; new="${pair##*:}"
-    if [ -e "$LIBDIR/$old" ] && [ -e "$LIBDIR/$new" ]; then
-        echo "[DUPLICATE] $old duplicates $new, remove one of them (Arduino finds both)"
-        n_skip=$((n_skip+1))
-    fi
-done
+if [ "$NIMBLE_ONLY" -eq 0 ]; then
+    for pair in "${LEGACY[@]}"; do
+        old="${pair%%:*}"; new="${pair##*:}"
+        if [ -e "$LIBDIR/$old" ] && [ -e "$LIBDIR/$new" ]; then
+            echo "[DUPLICATE] $old duplicates $new, remove one of them (Arduino finds both)"
+            n_skip=$((n_skip+1))
+        fi
+    done
+fi
 
 echo
 echo "Installed/missing: $n_new  Current: $n_ok  Updated/outdated: $n_upd  Skipped: $n_skip  Failed: $n_fail"
