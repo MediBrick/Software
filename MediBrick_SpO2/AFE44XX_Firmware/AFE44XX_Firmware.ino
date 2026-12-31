@@ -35,18 +35,27 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <stdlib.h>
+#include <algorithm>
+#include <atomic>
+#include <SPI.h>
+#include <cerrno>
+#include "AfePanel.h"
+#include "AfeProtocol.h"
+#include "AfePulse.h"
+#include "../../Common/PanelPages.h"
 #include "afe44xx.h"
 #include "logger.h"
 #include "RingBuffer.h"
 #include <BLESerial.h>
 #include <Linereader.h>
 #include <Wire.h>
-#include <SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
 #include "driver/rtc_io.h"
 #include "driver/gpio.h"
 #include "esp_sleep.h"
+#include "esp_heap_caps.h"
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE == 0
+#include <USB.h>
+#endif
 
 /******************************************************************************************************/
 // Constants
@@ -57,61 +66,32 @@
 // LOG_LEVEL_ERROR, LOG_LEVEL_CRITICAL, LOG_LEVEL_NONE
 #define LOG_LEVEL LOG_LEVEL_INFO
 
-// Serial Communication
-//////////////////////////////////////////////////////////////////////////////////////////////
-constexpr unsigned long BAUDRATE         = 500'000UL;  // Up to 2,000,000 on ESP32, however more than 500 kBaud might be unreliable
-const size_t   SERIAL_OUTPUT_BUFFER_SIZE = 4096U;
-const size_t   SERIAL_LINE_BUFFER_SIZE   = 256U;
-const size_t   SERIAL_OUTPUT_CHUNK_BYTES = 64U;
-const uint32_t LOOP_INTERVAL_US          = 1000U;
+constexpr char FIRMWARE_VERSION[] = "v0.1.1";
+constexpr unsigned long BAUDRATE = 500000;
+constexpr size_t SERIAL_OUTPUT_CHUNK_BYTES = 96;
+constexpr size_t TELEMETRY_BACKLOG = 1024;
+constexpr uint32_t BLE_STALL_MS = 5000;
+constexpr uint8_t BLE_MODE_DEFAULT = 0;
+constexpr int8_t BLE_PWR_AUTO = 127;
+constexpr int8_t BLE_PWR_MIN = -24;
+constexpr int8_t BLE_PWR_MAX = 9;
+constexpr float kMinTimingFactor = 0.1f;
+constexpr float kMaxTimingFactor = 8.0f;  // 64,000 timer clocks at the upper limit.
 
-// BLE Serial
-//////////////////////////////////////////////////////////////////////////////////////////////
-constexpr bool useTaskPump               = true;       // set to 'false' to use polling mode
-const uint8_t  BLE_MODE_DEFAULT          = 0U;         // 0 Fast, 1 LowPower, 2 LongRange, 3 Balanced (same order as the library's Mode enum)
-const int8_t   BLE_PWR_AUTO              = 127;        // BLE transmit power: the default of the BLE mode
-const int8_t   BLE_PWR_MIN               = -24;        // dBm
-const int8_t   BLE_PWR_MAX               = 9;          // dBm
-const uint32_t BLE_STALL_MS              = 5000UL;     // BLE output buffer half full and nothing sent for this long: the BLE sender is stuck
-
-// Hardware Pin Connection
-//////////////////////////////////////////////////////////////////////////////////////////////
-// Check assembly instructions for https://github.com/uutzinger/BioMedicalSensorBoard/blob/main/SPO2_Board/assembly.md
-// DRDY, CS, PWDN connection are required for this software to run.
-// If you do not want to use data ready interrupt, you can poll the data directly from the registers.
-//
-#define RESET_PIN    14  // active low, hardware reset, use if SPI not longer works with the sensor
-#define DRDY_PIN     12  // data ready interrupt from AFE
-#define CS_PIN       15  // chip select, active low, needed for SPI, you can hardwire this pin or activate when you have multipole SPI devices
-#define PDALARM_PIN  32  // Photodiode Alarm pin, this can also be used to show activity of the AFE measurement process
-#define LEDALARM_PIN 26  // LED Alarm pin, this can also be used to show activity of the AFE measurement process
-#define DIAGEND_PIN  27  // This can be used to wait until diagnosis is finished, but it is usually not necessary
-#define PWDN_PIN     25  // power down pin, active low, you can hardwire for always on and turn off LED, Photodiode and other hardware with software
-
-// Button (to GND, internal pull-up): short press switches the display screen, long press goes to deep sleep, a press wakes up.
-// The pin must be an RTC GPIO to wake from deep sleep and must not be used by the AFE (SPI 18/19/23, pins above) or I2C (21/22).
-#define BUTTON_PIN   4
-#define BUTTON_DEBOUNCE_MS    50UL
-#define BUTTON_LONG_PRESS_MS  2000UL
-
-// Battery gauge (MAX17048) and OLED (SSD1306) on the I2C bus
-#define BATTERY_UPDATE_INTERVAL_MS  2000UL
-#define BATTERY_LOW_PERCENT           10.0f      // low battery warning below this level
-#define BATTERY_SHUTDOWN_PERCENT       5.0f      // shut down at or below this level or voltage ...
-#define BATTERY_SHUTDOWN_VOLT          3.4f      // (the 3.3 V regulator needs about 3.5 V under load)
-#define BATTERY_SHUTDOWN_HOLD_MS     20000UL     // ... when it lasted this long without USB host and without charging
-#define DISPLAY_UPDATE_INTERVAL_MS   500UL
-#define SCREEN_WIDTH   128
-#define SCREEN_HEIGHT   32
-#define SCREEN_ADDRESS 0x3C
-#define BAT_X 0           // large battery on the battery screen
-#define BAT_Y 16
-#define BAT_W 64
-#define BAT_H 16
-#define BAT_FULL (BAT_W - 9)
-#define BAT_THICK 10
-#define CHRG_X 1
-#define CHRG_Y 1
+#if defined(ARDUINO_ADAFRUIT_FEATHER_ESP32S3) || defined(ARDUINO_ADAFRUIT_FEATHER_ESP32S3_NOPSRAM)
+constexpr int RESET_PIN = 10, DRDY_PIN = 13, CS_PIN = 6, PDALARM_PIN = 12;
+constexpr int LEDALARM_PIN = 9, DIAGEND_PIN = 11, PWDN_PIN = 5, BUTTON_PIN = 8;
+#elif defined(CONFIG_IDF_TARGET_ESP32)
+constexpr int RESET_PIN = 14, DRDY_PIN = 12, CS_PIN = 15, PDALARM_PIN = 32;
+constexpr int LEDALARM_PIN = 26, DIAGEND_PIN = 27, PWDN_PIN = 25, BUTTON_PIN = 4;
+#else
+#error "Select Adafruit Feather ESP32-S3 or the classic ESP32 Thing Plus C pin profile."
+#endif
+static_assert(BUTTON_PIN != SDA && BUTTON_PIN != SCL && BUTTON_PIN != DRDY_PIN &&
+              BUTTON_PIN != CS_PIN && BUTTON_PIN != PWDN_PIN, "Button conflicts with a peripheral");
+constexpr uint32_t BUTTON_DEBOUNCE_MS = 50;
+constexpr uint32_t BUTTON_LONG_PRESS_MS = 2000;
+constexpr float BATTERY_LOW_PERCENT = 10;
 
 /******************************************************************************************************/
 // Global Configuration Variables
@@ -129,7 +109,7 @@ const uint8_t DATA_OUT_BLE    = 0x02U;
 const uint8_t DATA_OUT_ALL    = DATA_OUT_SERIAL | DATA_OUT_BLE;
 uint8_t data_output_mask      = DATA_OUT_SERIAL;  // where continuous data is sent
 /* Receiver Stage  */
-bool    afe44xx_sameGain     = true;  // same gain and feddback ressistor/capacitor for LED1 and LED2
+bool    afe44xx_sameGain     = true;  // AFE4490 uses LED2's receiver settings for both channels.
 int8_t  afe44xx_stage2Gain1  = 0;     // stage 2 gain for LED1: -1 disable, 0=1, 1=1.5, 2=2, 2=3, 4=4
 int16_t afe44xx_CF1          = 5;     // feedback capacitor on Photodiode amplifier for LED1: 5pF, 5..275pF
 int16_t afe44xx_RF1          = 500;   // Feedback resistor on Photodiode amplifier for LED1: 500kOhm, -1..1000kOhm, -1 = 0kOhm
@@ -185,11 +165,11 @@ bool    afe44xx_useXTAL      = true;  // use external crystal, otherwise provide
 // are the source of truth: they are written to the registers by setup() and by applySettings().
 // - NVS preferences (Ps, Pl, Pd, Pc) keep these globals across reboot, they are loaded at boot.
 // - RAM snapshot ( "(" and ")" ) keeps a copy of these globals until reboot.
-const uint16_t AFE_PREF_SCHEMA_VERSION = 1U;
+const uint16_t AFE_PREF_SCHEMA_VERSION = 2U;
 const char     AFE_PREF_NAMESPACE[]    = "afe44xx";
 
 // BLE device name, stored in NVS and applied when BLE starts at boot (Ln<name> command)
-const size_t BLE_NAME_MAX = 24U;
+const size_t BLE_NAME_MAX = 21U;
 char         ble_name[BLE_NAME_MAX + 1U] = "BLESerialDevice";
 // BLE settings, stored in NVS together with the name and applied when BLE starts (Lb, Lm, Lt commands)
 bool         ble_en   = true;                // BLE started at boot
@@ -200,724 +180,428 @@ uint32_t     ble_bytes_sent     = 0U;        // bytes written to the BLE link si
 uint32_t     ble_stall_restarts = 0U;        // BLE restarted by the stall watchdog since boot
 
 struct AfeSettings {
-  bool    sameGain;
+  uint8_t sameGain;
   int8_t  stage2Gain1, stage2Gain2;
   int16_t CF1, CF2, RF1, RF2;
   uint8_t Fc, CAmbient;
   uint8_t txRefVoltage, range, led1Power, led2Power;
-  bool    tristate, hbridge, bypassADC, powerRX, powerTX, powerAFE, shortDiag, useXTAL;
+  uint8_t tristate, hbridge, bypassADC, powerRX, powerTX, powerAFE, shortDiag, useXTAL;
   uint8_t alarmpins, numAverage;
   float   factor;
 };
+
+struct AfeHardwareOption {
+  char on;
+  char off;
+  uint8_t AfeSettings::* field;
+};
+
+constexpr AfeHardwareOption kHardwareOptions[] = {
+  {'G', 'g', &AfeSettings::sameGain},
+  {'T', 't', &AfeSettings::tristate},
+  {'H', 'h', &AfeSettings::hbridge},
+  {'B', 'b', &AfeSettings::bypassADC},
+  {'R', 'r', &AfeSettings::powerRX},
+  {'L', 'l', &AfeSettings::powerTX},
+  {'A', 'a', &AfeSettings::powerAFE},
+};
+
+enum class HardwareOptionResult { Invalid, Unchanged, Changed };
+
+struct AfeProfile {
+  uint16_t schema = AFE_PREF_SCHEMA_VERSION;
+  AfeSettings afe{};
+  char name[BLE_NAME_MAX + 1]{};
+  uint8_t mode = 1, btMode = 0, usbDecimation = 1, btDecimation = 1, contrast = 0x8f;
+  int8_t btPower = BLE_PWR_AUTO;
+  uint8_t start = 1, btEnabled = 1, fastI2c = 0;
+};
+
+AfeProfile factoryProfile;
+
+enum class ProfileRead { Missing, Invalid, Current, Legacy };
+
 AfeSettings afe44xx_snapshot;
 bool        afe44xx_snapshot_valid = false;
 
-// Battery, display and button
-//////////////////////////////////////////////////////////////////////////////////////////////
-// The display is refreshed by its own task (a refresh takes about 12 ms of I2C time, 
-// the AFE sample rate is 125 S/s or more), the main loop only reads the button.
-SFE_MAX1704X lipo(MAX1704X_MAX17048);         // battery gauge
-Adafruit_SSD1306  display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
-bool          battery_available = false;
-bool          display_available = false;
-volatile float cell_percent = NAN;
-volatile float charge_rate_percent_per_hour = NAN;
-volatile float cell_voltage = NAN;
-enum DisplayMode : uint8_t { DISPLAY_STATUS, DISPLAY_BATTERY };
-volatile DisplayMode display_mode = DISPLAY_STATUS;
-volatile bool display_update_requested = false;
-volatile bool i2c_task_quit = false;          // ask the I2C task to end (before deep sleep)
-volatile bool i2c_task_done = true;
-int           button_raw_state = HIGH;        // HIGH: released, LOW: pressed
-int           button_state = HIGH;
-bool          button_ignore_release = false;  // button was still held at boot (wake up), ignore that release
-uint32_t      last_button_change_ms = 0;
-uint32_t      button_pressed_ms = 0;
-
-const unsigned char BATTERY_BITMAP[] PROGMEM = {
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0,
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E,
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E,
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
-  0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-};
-
-// Program Globals
-//////////////////////////////////////////////////////////////////////////////////////////////
-uint32_t      currentTime;                                                  // populated at beginning of main loop
-uint32_t      lastTime;                                                     // to compute sampling frequency
-float         samplingRate;                                                 // computed in main loop
-uint32_t      sample_count = 0UL;                                           // number of samples read since start or reset
-char          tmpStr[256];                                                  // general string buffer
-const char    waitmsg[] = {"Waiting for serial terminal (5 seconds, press Enter to skip)"};
-extern int    currentLogLevel;                                              // log level when using the logger.cpp provided logging functions
-
-// Data retrieved from the AFE
-//////////////////////////////////////////////////////////////////////////////////////////////
-int32_t irRawValue = 0;      // raw value for IR LED data
-int32_t redRawValue = 0;     // raw value for Red LED data
-int32_t irAmbientValue = 0;  // Background reading for IR LED
-int32_t redAmbientValue = 0; // Background reading for Red LED
-int32_t irValue = 0;         // IR data, background subtracted by AFE
-int32_t redValue = 0;        // Red data, background subtracted by AFE
-
-// Serial buffer
-//////////////////////////////////////////////////////////////////////////////////////////////
-//  output buffers for chunking
-//  input buffers for command line input
-RingBuffer<char, SERIAL_OUTPUT_BUFFER_SIZE> serial_output_buff;
-RingBuffer<char, SERIAL_OUTPUT_BUFFER_SIZE> ble_output_buff;
-char          serial_input_buff[128];                // buffer for incoming serial data
-// Temporary buffer for continuous data line reporting,
-//   drains to serial and BLE output buffers
-char          serial_line_buff[SERIAL_LINE_BUFFER_SIZE];
-size_t        serial_line_len = 0U;
-
-enum class CommandSource : uint8_t {
-  UsbSerial,
-  Ble
-};
-
+enum class CommandSource : uint8_t { UsbSerial, Ble };
+enum class PendingAction : uint8_t { None, StopBle, RestartBle, Reboot, Sleep };
 CommandSource active_command_source = CommandSource::UsbSerial;
+CommandSource actionSource = CommandSource::UsbSerial;
+PendingAction pendingAction = PendingAction::None;
+uint32_t actionMs = 0;
+bool actionStarted = false;
+bool resumeAcquisition = false, resumeReporting = false, resumeBle = false;
+bool buttonIgnoreRelease = false;
+int buttonRaw = HIGH, buttonState = HIGH;
+uint32_t buttonChangedMs = 0, buttonPressedMs = 0;
+bool batteryPage = false;
+bool oledEnabled = true;
+uint32_t panelHz = 100000;
+uint8_t panelContrast = 0x8f;
+uint32_t lastPanelViewMs = 0;
+uint32_t loopCount = 0, loopSampleMs = 0, loopsPerSecond = 0;
 
-// BLE Serial
-//////////////////////////////////////////////////////////////////////////////////////////////
-BLESerial     ble;
-char          ble_input_buff[128];
+uint8_t measurementMode = 1; // Off, optical, optical + ratios, optical + ratios and interval.
+bool autostart = true;
+bool afeReady = false;
+bool acquisitionRequested = false;
+const char* afeFailure = "not initialized";
+esp_sleep_wakeup_cause_t wakeCause;
+bool loadedProfile = false;
+bool bootAfeReady = false, bootAfeDefaults = false, bootBleReady = false, bleBootRequested = false;
+bool panelWorkerStarted = false;
+RTC_DATA_ATTR bool priorSleepAttempted = false;
+RTC_DATA_ATTR bool priorOledOff = false;
+RTC_DATA_ATTR bool priorBusClosed = false;
+RTC_DATA_ATTR bool priorAfeHeld = false;
 
-// Line Reader for command input
-//////////////////////////////////////////////////////////////////////////////////////////////
-LineReader<128>         ble_lr;
-LineReader<128>         serial_lr;
+portMUX_TYPE drdyLock = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t drdyEdges = 0;
+volatile uint32_t drdyTimestampUs = 0;
+uint32_t consumedEdges = 0, missedEdges = 0, interruptedReads = 0, maxReadUs = 0;
+uint32_t sample_count = 0, rateCount = 0, rateWindowUs = 0, startMs = 0;
+uint32_t sampleTimestampUs = 0, lastSampleMs = 0, maxReadGapUs = 0;
+float samplingRate = 0;
+bool haveSample = false;
+char tmpStr[256];
+int32_t irRawValue = 0, redRawValue = 0, irAmbientValue = 0, redAmbientValue = 0, irValue = 0, redValue = 0;
+AfePulse pulse;
+uint32_t opticalPeriodUs = 2000;
+bool usbBeatPending = false, bleBeatPending = false;
+
+AfeOutput serial_output_buff, ble_output_buff;
+AfeDiagnostics diagnostics, bleDiagnostics;
+AfeReply reply;
+BLESerial ble;
+LineReader<128> ble_lr, serial_lr;
+std::atomic<uint32_t> bleEvents{0};
+uint32_t handledBleEvents = 0;
+std::atomic<uint32_t> bleDisconnects{0};
+uint32_t handledDisconnects = 0;
+std::atomic<size_t> staleBleBytes{0};
+bool bleSessionWrote = false;
+bool bleClosingPeer = false;
+bool usbReady = false, usbSession = false, usbDetachPending = false;
+uint32_t usbDetachMs = 0;
+uint8_t usbFactor = 1, bleFactor = 1;
+uint32_t usbRows = 0, bleRows = 0, usbDrops = 0, bleDrops = 0, usbReplyLoss = 0, bleReplyLoss = 0;
+uint32_t usbBytes = 0, lastBleTransmitted = 0, bleProgressMs = 0;
+uint32_t usbSessions = 0;
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE == 0
+std::atomic<uint32_t> usbMounts{0};
+uint32_t handledUsbMounts = 0;
+#endif
 
 // Instantiate the device driver
 //////////////////////////////////////////////////////////////////////////////////////////////
 AFE44XX afe44xx(CS_PIN, PWDN_PIN, DRDY_PIN);
 
-// Function declarations
-//////////////////////////////////////////////////////////////////////////////////////////////
-void processCommand(const char* input_buff, CommandSource source);
-void handleGeneralCommand(char cmd);
-void handleParameterCommand(const char* command);
-void serialTrigger(const char* mess, int timeout);
-void applySettings();
-void helpMenu();
-void showSettings();
-void printPreferencesProfile();
-bool savePreferencesProfile();
-bool loadPreferencesProfile(bool report);
-bool clearPreferencesProfile();
-void captureSettings(AfeSettings &c);
-void restoreSettings(const AfeSettings &c);
-bool serialBufferWriteChar(char c);
-bool serialBufferWrite(const char* text);
-bool serialBufferWriteLine();
-void serialOutUpdate(size_t max_bytes = SERIAL_OUTPUT_CHUNK_BYTES);
-
-/******************************************************************************************************/
-// Battery, display, button and deep sleep
-/******************************************************************************************************/
-
-// Small battery symbol with fill level, w x 8 pixels
-void drawBatterySmall(int x, int y, int w, float percent) {
-  display.drawRect(x, y, w - 2, 8, SSD1306_WHITE);
-  display.fillRect(x + w - 2, y + 2, 2, 4, SSD1306_WHITE);
-  float pct = isfinite(percent) ? percent : 0.0f;
-  if (pct < 0.0f) pct = 0.0f;
-  if (pct > 100.0f) pct = 100.0f;
-  display.fillRect(x + 2, y + 2, (int)roundf(pct / 100.0f * (w - 6)), 4, SSD1306_WHITE);
+// The installed driver exposes high-level setters but no public register
+// readback. Use its documented SPI framing for stopped configuration checks.
+uint32_t afeRegisterTransfer(uint8_t address, uint32_t tx) {
+  SPI.beginTransaction(SPISettings(AFE44XX_SPI_SPEED, MSBFIRST, SPI_MODE0));
+  digitalWrite(CS_PIN, LOW);
+  SPI.transfer(address);
+  uint32_t rx = SPI.transfer((tx >> 16) & 0xff);
+  rx = (rx << 8) | SPI.transfer((tx >> 8) & 0xff);
+  rx = (rx << 8) | SPI.transfer(tx & 0xff);
+  digitalWrite(CS_PIN, HIGH);
+  SPI.endTransaction();
+  return rx;
 }
 
-// Large battery symbol with fill level
-void drawBatteryIndicator(int x, int y, float percent) {
-  display.drawBitmap(x, y, BATTERY_BITMAP, BAT_W, BAT_H, SSD1306_WHITE);
-  float pct = isfinite(percent) ? percent : 0.0f;
-  if (pct < 0.0f) pct = 0.0f;
-  if (pct > 100.0f) pct = 100.0f;
-  display.fillRect(x + 3, y + 3, (int)roundf((pct / 100.0f) * BAT_FULL), BAT_THICK, SSD1306_WHITE);
+uint32_t readAfeRegister(uint8_t address) {
+  afeRegisterTransfer(CONTROL0, SPI_READ_ENABLE);
+  const uint32_t value = afeRegisterTransfer(address, 0);
+  afeRegisterTransfer(CONTROL0, CLEAR);
+  return value;
 }
 
-// Two boxes, discharge fills the left one, charge the right one, scaled to +-max_percent per hour
-void drawChargingIndicator(int x, int y, int width, int height, float percent_per_hour, float max_percent) {
-  display.drawRect(x, y, width, height, SSD1306_WHITE);
-  display.drawRect(x + width + 1, y, width, height, SSD1306_WHITE);
-  const float rate = isfinite(percent_per_hour) ? percent_per_hour : 0.0f;
-  int inner = (int)roundf((width - 2) * (fabsf(rate) / max_percent));
-  if (inner > width - 2) inner = width - 2;
-  if (inner == 0 && fabsf(rate) > 0.05f) inner = 1;   // small rates stay visible
-  if (rate < 0.0f) display.fillRect(x + width - inner, y + 2, inner, height - 4, SSD1306_WHITE);
-  else             display.fillRect(x + width + 2, y + 2, inner, height - 4, SSD1306_WHITE);
+// The AFE driver keeps a single ready flag. Replace its ISR after starting the
+// timer so the foreground can detect elapsed edges and overlapping reads.
+void IRAM_ATTR recordDataReady() {
+  const uint32_t stamp = micros();
+  portENTER_CRITICAL_ISR(&drdyLock);
+  drdyTimestampUs = stamp;
+  ++drdyEdges;
+  portEXIT_CRITICAL_ISR(&drdyLock);
 }
 
-// Recording state and battery on the top row, data output destination, latest IR and red values
-void drawStatusScreen() {
-  display.clearDisplay();
-  display.setTextSize(1);
-  display.setCursor(0, 0);
-  display.print(afe44xx_running ? "Recording" : "Stopped");
-  if (afe44xx_running) display.fillCircle(60, 3, 3, SSD1306_WHITE);   // record dot
-  const float pct = cell_percent;
-  display.setCursor(74, 0);
-  if (battery_available && isfinite(pct)) { display.print(pct, 0); display.print("%"); }
-  else                                    { display.print("--"); }
-  drawBatterySmall(104, 0, 24, battery_available ? pct : NAN);
-  display.setCursor(0, 8);
-  if (battery_available && isfinite(pct) && pct < BATTERY_LOW_PERCENT) display.print("LOW BATTERY");
-  else if (!data_reporting || data_output_mask == 0U) display.print("Data: off");
-  else {
-    display.print("Data:");
-    if (data_output_mask & DATA_OUT_SERIAL) display.print(" USB");
-    if (data_output_mask & DATA_OUT_BLE)    display.print(" BLE");
-  }
-  display.setCursor(0, 16);
-  display.print("IR  ");
-  if (afe44xx_running) display.print((long)irValue); else display.print("--");
-  display.setCursor(0, 24);
-  display.print("Red ");
-  if (afe44xx_running) display.print((long)redValue); else display.print("--");
-  display.display();
+void snapshotDrdy(uint32_t& edges, uint32_t& stamp) {
+  portENTER_CRITICAL(&drdyLock);
+  edges = drdyEdges;
+  stamp = drdyTimestampUs;
+  portEXIT_CRITICAL(&drdyLock);
 }
 
-void drawBatteryScreen() {
-  display.clearDisplay();
-  drawBatteryIndicator(BAT_X, BAT_Y, cell_percent);
-  drawChargingIndicator(CHRG_X, CHRG_Y, BAT_W / 2, BAT_H - 2, charge_rate_percent_per_hour, 10.0f);
-  display.setTextSize(1);
-  display.setCursor(BAT_X + BAT_W + 4, CHRG_Y + 3);
-  if (isfinite(charge_rate_percent_per_hour)) { display.print(charge_rate_percent_per_hour, 1); display.print("%/hr"); }
-  else                                        { display.print("rate n/a"); }
-  display.setCursor(BAT_X + BAT_W + 4, BAT_Y + 4);
-  if (isfinite(cell_percent)) { display.print(cell_percent, 0); display.print("%"); }
-  else                        { display.print("bat n/a"); }
-  display.display();
+void stopAcquisition() {
+  if (afe44xx_running) afe44xx.stop();
+  afe44xx_running = false;
+  detachInterrupt(digitalPinToInterrupt(DRDY_PIN));
+  haveSample = false;
+  pulse.reset();
+  usbBeatPending = bleBeatPending = false;
 }
 
-// Owns the I2C bus: reads the battery gauge and refreshes the display
-void i2cTask(void*) {
-  uint32_t last_battery_ms = 0;
-  uint32_t last_display_ms = 0;
-  while (!i2c_task_quit) {
-    const uint32_t now = millis();
-    if (battery_available && (now - last_battery_ms) >= BATTERY_UPDATE_INTERVAL_MS) {
-      last_battery_ms = now;
-      const float rate = lipo.getChangeRate();
-      const float pct  = lipo.getSOC();
-      const float volt = lipo.getVoltage();
-      if (isfinite(rate)) charge_rate_percent_per_hour = rate;
-      if (isfinite(pct))  cell_percent = pct;
-      if (isfinite(volt)) cell_voltage = volt;
-    }
-    if (display_available && (display_update_requested || (now - last_display_ms) >= DISPLAY_UPDATE_INTERVAL_MS)) {
-      last_display_ms = now;
-      display_update_requested = false;
-      if (display_mode == DISPLAY_BATTERY) drawBatteryScreen();
-      else                                 drawStatusScreen();
-    }
-    vTaskDelay(pdMS_TO_TICKS(20));
-  }
-  i2c_task_done = true;
-  vTaskDelete(NULL);
-}
-
-// Start Wire, battery gauge, display and the task that serves them
-void startI2c() {
-  Wire.begin();
-  Wire.setClock(400000);
-
-  battery_available = lipo.begin();
-  if (battery_available) {
-    cell_percent = lipo.getSOC();
-    cell_voltage = lipo.getVoltage();
-    charge_rate_percent_per_hour = lipo.getChangeRate();
-    LOGI("MAX17048 initialized");
-  } else {
-    LOGI("MAX17048 not detected, battery monitoring disabled");
-  }
-
-  Wire.beginTransmission(SCREEN_ADDRESS);
-  const bool display_detected = (Wire.endTransmission() == 0);
-  display_available = display_detected && display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS, true, false);
-  if (display_available) {
-    display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.print("AFE44XX starting...");
-    display.display();
-    display_update_requested = true;
-  } else {
-    LOGI("SSD1306 not detected, display disabled");
-  }
-
-  if (battery_available || display_available) {
-    i2c_task_quit = false;
-    i2c_task_done = false;
-    // core 0 (the AFE data is read in the Arduino loop on core 1), low priority
-    xTaskCreatePinnedToCore(i2cTask, "i2c", 4096, nullptr, 1, nullptr, 0);
-  }
-}
-
-// Stop the I2C task and wait until it has ended
-void stopI2cTask() {
-  i2c_task_quit = true;
-  const uint32_t start = millis();
-  while (!i2c_task_done && (millis() - start) < 500UL) delay(5);
-}
-
-void enterDeepSleep(const char* reason) {
-  LOGln("%s, entering deep sleep, press the button to wake up", reason);
-  if (afe44xx_running) afe44xx_running = afe44xx.stop();
-  data_reporting = false;
-  stopI2cTask();
-  if (display_available) {                          // the I2C task has ended, the display belongs to this thread now
-    display.clearDisplay();
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.print("Sleeping...");
-    display.setCursor(0, 8);
-    display.print(reason);
-    display.display();
-    delay(800);
-    display.clearDisplay();
-    display.display();
-    display.ssd1306_command(SSD1306_DISPLAYOFF);
-  }
-  if (battery_available) { lipo.sleep(); }
-  Serial.flush();
-  bleStop();
-  // keep the AFE powered down during sleep
-  digitalWrite(PWDN_PIN, LOW);
-  gpio_hold_en((gpio_num_t)PWDN_PIN);
-  gpio_deep_sleep_hold_en();
-  // Button is released at this point, wake up when it is pressed (low)
-  rtc_gpio_init((gpio_num_t)BUTTON_PIN);
-  rtc_gpio_set_direction((gpio_num_t)BUTTON_PIN, RTC_GPIO_MODE_INPUT_ONLY);
-  rtc_gpio_pulldown_dis((gpio_num_t)BUTTON_PIN);
-  rtc_gpio_pullup_en((gpio_num_t)BUTTON_PIN);
-  esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, 0);
-  delay(20);
-  esp_deep_sleep_start();
-}
-
-// Debounced button: short press switches the screen, long press (on release) goes to deep sleep
-void serviceButton(uint32_t now) {
-  const int reading = digitalRead(BUTTON_PIN);
-  if (reading != button_raw_state) { button_raw_state = reading; last_button_change_ms = now; }
-  if (button_raw_state == button_state || (now - last_button_change_ms) < BUTTON_DEBOUNCE_MS) return;
-  button_state = button_raw_state;
-  if (button_state == LOW) { button_pressed_ms = now; return; }
-  if (button_ignore_release) { button_ignore_release = false; return; }
-  if ((now - button_pressed_ms) >= BUTTON_LONG_PRESS_MS) {
-    enterDeepSleep("Long press");
-  } else if (display_available) {
-    display_mode = (display_mode == DISPLAY_STATUS) ? DISPLAY_BATTERY : DISPLAY_STATUS;
-    display_update_requested = true;
-  }
-}
-
-// Low battery warning and shutdown. Called from the main loop (the I2C task reads the battery gauge; the sleep has to
-// stop that task, so it can not be started from there). Shutdown at or below BATTERY_SHUTDOWN_PERCENT or
-// BATTERY_SHUTDOWN_VOLT when it lasted BATTERY_SHUTDOWN_HOLD_MS, without a USB host plugged in (Serial.isPlugged(), a
-// power-only charger has no host) and while the battery is not charging. A voltage below 2.5 V is a gauge without battery.
-void serviceBatteryShutdown(uint32_t now) {
-  if (!battery_available) return;
-  const float pct = cell_percent, volt = cell_voltage, rate = charge_rate_percent_per_hour;
-  static bool low_logged = false;
-  const bool low = isfinite(pct) && pct < BATTERY_LOW_PERCENT;
-  if (low && !low_logged) LOGW("Low battery: %.0f %%", pct);
-  low_logged = low;
-#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 1
-  const bool usb_host = Serial.isPlugged();
-#else
-  const bool usb_host = false;                      // can not tell with this USB mode or board, only the charge rate is used
-#endif
-  const bool charging = isfinite(rate) && rate > 0.0f;
-  const bool empty = (isfinite(pct) && pct <= BATTERY_SHUTDOWN_PERCENT) || (isfinite(volt) && volt > 2.5f && volt <= BATTERY_SHUTDOWN_VOLT);
-  static uint32_t empty_since_ms = 0;
-  if (!empty || usb_host || charging) {
-    empty_since_ms = 0;
-  } else if (empty_since_ms == 0) {
-    empty_since_ms = now | 1UL;                     // |1: never 0, 0 means "not empty"
-    LOGW("Battery empty (%.0f %%, %.2f V), shutting down in %lu s unless USB or a charger is connected", pct, volt, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
-  } else if (now - empty_since_ms >= BATTERY_SHUTDOWN_HOLD_MS) {
-    enterDeepSleep("Battery empty");
-  }
-}
-
-/******************************************************************************************************/
-// Setup
-/******************************************************************************************************/
-
-void setup() {
-
-  // Wake up from deep sleep: release the pins held during sleep, set up the button
-  gpio_deep_sleep_hold_dis();
-  gpio_hold_dis((gpio_num_t)PWDN_PIN);
-  rtc_gpio_deinit((gpio_num_t)BUTTON_PIN);
-  pinMode(BUTTON_PIN, INPUT_PULLUP);
-  button_raw_state = button_state = digitalRead(BUTTON_PIN);
-  button_ignore_release = (button_state == LOW);   // still held from the wake up
-  last_button_change_ms = millis();
-
-  // Initialize globals
-  // ------------------
-  logSetLevel(LOG_LEVEL);
-  afe44xx_diag_status = 0;
-
-  // Serial
-  // ------
-  Serial.begin(BAUDRATE);       // setup serial
-  Serial.setTimeout(1000);      // default is 1000
-  serialTrigger(waitmsg, 5000); // give user time to open serial terminal
-
-  LOGI("Starting");
-
-  // Restore saved settings from NVS, if any
-  loadPreferencesProfile(false);
-
-  // Battery and display
-  // -------------------
-  startI2c();
-
-  // BLE Serial
-  // ----------
-  if (ble_en) bleStart();
-  else        LOGI("BLE is off (LB starts it)");
-
-  // AFE
-  // ------
-  afe44xx.begin();              // setup AFE: power cycle, SPI.being, clear control register
-
-  // Additional wire connections
-  pinMode(RESET_PIN,   OUTPUT); // Reset pin, active low
-  digitalWrite(RESET_PIN,HIGH); // Reset pin high, high-low transition creates reset
-  pinMode(PDALARM_PIN, INPUT);  // Photodiode Alarm, active high
-  pinMode(LEDALARM_PIN,INPUT);  // LED Alarm, active high
-  pinMode(DIAGEND_PIN, INPUT);  // Diag End, active high
-  LOGI("AFE: Pins for RESET, PD&LED ALARM, DIAGEND set");
-
-  // Hard reset (do a software reset instead)
-  // LOGD("AFE: hard reset")
-  // digitalWrite(RESET_PIN,LOW);
-  // delay(100);
-  // digitalWrite(RESET_PIN,HIGH);
-  // delay(500);
-
-  // Initialize the AFE to default values (instead do all individual steps as outline below)
-  // afe44xx.initialze();
-
-  // 0) Reset the AFE
-  afe44xx.reset();                                          // software reset
-
-  // 1) Configure Timer
-  afe44xx.setTimers(afe44xx_factor);                        // set timing
-
-  afe44xx.clearCNTRL0();                                    // clear CONTROL0 register
-
-  // 2) Configure AFE
-  afe44xx.bypassADC(afe44xx_bypassADC);                     // use internal/external ADC
-  afe44xx.setOscillator(afe44xx_useXTAL);                   // use crystal or clock signal
-  afe44xx.setShortDiagnostic(afe44xx_shortDiag);            // short or long diagnostic sequence
-  afe44xx.setTristate(afe44xx_tristate);                    // tri state or push pull output
-  afe44xx.setHbridge(afe44xx_hbridge);                      // h bridge or push pull output
-  afe44xx.setAlarmpins(afe44xx_alarmpins);                  // monitor activity on PD and LED alarm pins  
-  afe44xx.setPowerAFE(afe44xx_powerAFE);                    // power up/down
-  afe44xx.setPowerRX(afe44xx_powerRX);                      // power up/down
-  afe44xx.setPowerTX(afe44xx_powerTX);                      // power up/down
-
-  // 3) Configure Receiver
-  afe44xx.setSameGain(afe44xx_sameGain);                    // same or separate settings for LED1 and LED2
-  afe44xx.setFirstStageFeedbackCapacitor(afe44xx_CF1,1);    // e.g. 5pF, LED1
-  afe44xx.setFirstStageFeedbackCapacitor(afe44xx_CF2,2);    // e.g. 5pF,LED2
-  afe44xx.setFirstStageFeedbackResistor(afe44xx_RF1,1);     // e.g. 500kOhm LED1
-  afe44xx.setFirstStageFeedbackResistor(afe44xx_RF2,2);     // e.g. 500kOhm LED1
-  afe44xx.setFirstStageCutOffFrequency(afe44xx_Fc );        // 500 or 100 Hz low pass
-  afe44xx.setSecondStageGain(afe44xx_stage2Gain1, true, 1); // gain enabled, on LED1
-  afe44xx.setSecondStageGain(afe44xx_stage2Gain2, true, 2); // gain enabled on LED2
-  afe44xx.setCancellationCurrent(afe44xx_CAmbient);         // e.g. 0 microAmp
-
-  // 4) Configure Transmitter
-  afe44xx.setLEDdriver(afe44xx_txRefVoltage,afe44xx_range); // e.g. 0.75V, 150mA
-  afe44xx.setLEDpower(afe44xx_led1Power, 1);                // e.g. 0..255 on both LEDs
-  afe44xx.setLEDpower(afe44xx_led2Power, 2);                // e.g. 0..255 on both LEDs
-
-  // 5) Start the continous measurement process
-  afe44xx_running = afe44xx.start(afe44xx_numAverage);      // start system and engage averaging
-
-  // Diagnostics
-  // -----------
-  LOGD("AFE: Register Dump");
-  afe44xx.dumpRegisters();                                  // Display all readable registers
-  /* Run Diagnostics and Print */  
-  LOGD("AFE: Starting Diagnostics");
-  afe44xx.readDiag(afe44xx_diag_status);                    // Run diagnostics
-  afe44xx.printDiag(afe44xx_diag_status);                   // Display in readable format
-  if (afe44xx.selfCheck()) { LOGD("AFE: Self Check Passed"); } else { LOGD("AFE: Self Check Failed") ; } // Run self check, system should be running
-  LOGD("AFE: Read Timers");
-  afe44xx.readTimers();
-  // Read and display the status of the diagnostic pins
-  bool pdAlarmStatus  = digitalRead(PDALARM_PIN);           // check pins
-  bool ledAlarmStatus = digitalRead(LEDALARM_PIN);
-  bool diagEndStatus  = digitalRead(DIAGEND_PIN);
-  LOGI("AFE: Alarm Pins:");
-  LOGI("  PD:        %s",  pdAlarmStatus ? "HIGH" : "LOW");
-  LOGI("  LED:       %s", ledAlarmStatus ? "HIGH" : "LOW");
-  LOGI("  Diag Ends: %s",  diagEndStatus ? "HIGH" : "LOW");
-
-  LOGI("Setup complete, AFE started");
-
-  lastTime = micros();
-  samplingRate = 500.*afe44xx_factor/float(afe44xx_numAverage);
-
-  LOGln("");
-  LOGln("AFE44XX Interactive Program Starting");
-  LOGln("======================================");
-  LOGln("Ready for commands. Type '?' for help.");
-  LOGln("");
-}
-
-/******************************************************************************************************/
-// Main Loop
-/******************************************************************************************************/
-
-void loop() {
-
-  currentTime = micros();                                   // keep track of loop time
-
-  // Button
-  // =======================================================
-  serviceButton(millis());
-  serviceBatteryShutdown(millis());
-
-  // Obtain new data with ISR
-  // =======================================================
-  if (afe44xx.afe44xx_data_ready) {
-    afe44xx.getData(irRawValue, redRawValue, irAmbientValue, redAmbientValue, irValue, redValue);
-    sample_count++;
-    samplingRate = 0.9*samplingRate + 100000./float(currentTime-lastTime); // low pass filtered sampling rate
-    lastTime = currentTime;
-    if (data_reporting) {
-      snprintf(tmpStr, sizeof(tmpStr), "IR: %9ld\tRed: %9ld\tIR_a: %9ld\tRed_a: %9ld\tS/s: %.1f",
-               (long)irValue, (long)redValue, (long)irAmbientValue, (long)redAmbientValue, samplingRate);
-      serialBufferWrite(tmpStr);
-      serialBufferWriteLine();
-    }
-  }
-
-  // BLE Serial Update
-  // =======================================================
-  if (!useTaskPump && ble_on) {
-    ble.update(); // polling pump
-  }
-
-  // Command Receiver (String)
-  // =======================================================
-  if (ble_on && ble_lr.poll(ble, ble_input_buff, sizeof(ble_input_buff))) {
-    logSetOutput(ble);
-    processCommand(ble_input_buff, CommandSource::Ble);
-  }
-
-  if (serial_lr.poll(Serial, serial_input_buff, sizeof(serial_input_buff))) {
-    logSetOutput(Serial);
-    processCommand(serial_input_buff, CommandSource::UsbSerial);
-  }
-
-  // Send data in chunks over serial to avoid blocking
-  // =======================================================
-  serialOutUpdate();
-
-  // BLE watchdog: a client is subscribed, the BLE output buffer is at least half full and no byte went out for BLE_STALL_MS.
-  // The BLE sender is stuck (e.g. after an overload), restart BLE; the client has to connect again.
-  static uint32_t ble_progress_ms = 0, ble_last_bytes = 0;
-  const uint32_t now_ms = millis();
-  if (!ble_on || !ble.isSubscribed() || ble_bytes_sent != ble_last_bytes || ble_output_buff.available() < SERIAL_OUTPUT_BUFFER_SIZE / 2U) {
-    ble_last_bytes = ble_bytes_sent;
-    ble_progress_ms = now_ms;
-  } else if (now_ms - ble_progress_ms > BLE_STALL_MS) {
-    LOGW("BLE transmit stalled, restarting BLE (connect the client again)");
-    bleStop();
-    bleStart();
-    ble_stall_restarts++;
-    ble_last_bytes = ble_bytes_sent;
-    ble_progress_ms = now_ms;
-  }
-
-  // Small delay, to maintain loop timing and prevent overwhelming the system
-  // ===========
-  const uint32_t elapsed_us = micros() - currentTime;
-  if (elapsed_us < LOOP_INTERVAL_US) {
-    delayMicroseconds(static_cast<unsigned int>(LOOP_INTERVAL_US - elapsed_us));
-  }
-}
-
-/******************************************************************************************************/
-// Support functions
-//
-// These functions are used to allow runtime configuration of the AFE44XX through user input.
-// Single letters are used for general commands.
-// Upper case commands indicate the command category and are followed by the function letter and optional number.
-// Lower case commands with a number are z (data output) and l (log level).
-/******************************************************************************************************/
-
-// Boot helper - prints message and waits until timeout or user input
-void serialTrigger(const char* mess, int timeout) {
-  uint32_t startTime = millis();
-  LOGln("");
-  LOGln("%s", mess);
-  while (!Serial.available() && ((millis() - startTime) < timeout)) {
-    delay(500);
-  }
-  // Clear the serial input buffer
-  while (Serial.available()) { Serial.read(); }
-}
-
-// Serial Output (Ring Buffer)
-//////////////////////////////////////////////////////////////////////////////////////////////
-// These are used to queue data for serial output, so that the main loop can
-// continue processing data without blocking on Serial.write().
-
-bool serialBufferWriteChar(char c) {
-  if (serial_line_len >= sizeof(serial_line_buff)) {
+bool startAcquisition() {
+  if (afe44xx_running) return true;
+  if (measurementMode == 0 || !afeReady) return false;
+  if (afe44xx_bypassADC || !afe44xx_powerAFE || !afe44xx_powerRX || !afe44xx_powerTX) {
+    afeFailure = "Optical acquisition requires internal ADC and AFE/RX/TX power";
     return false;
   }
-  serial_line_buff[serial_line_len++] = c;
+  uint32_t stamp;
+  snapshotDrdy(consumedEdges, stamp);
+  afe44xx.start(afe44xx_numAverage);
+  attachInterrupt(digitalPinToInterrupt(DRDY_PIN), recordDataReady, FALLING);
+  const uint32_t period = readAfeRegister(PRPCOUNT);
+  const uint32_t control = readAfeRegister(CONTROL1);
+  afe44xx_running = period > 0 && period <= 64000 && control != 0xffffff && (control & 0x100);
+  if (afe44xx_running) opticalPeriodUs = (period + 4) / 4; // Round up at the nominal 4 MHz timer clock.
+  haveSample = false;
+  startMs = millis();
+  rateCount = sample_count;
+  rateWindowUs = micros();
+  samplingRate = 0;
+  if (!afe44xx_running) {
+    afe44xx.stop();
+    afeFailure = "timer start readback";
+  } else {
+    afeFailure = nullptr;
+  }
+  return afe44xx_running;
+}
+
+bool sampleFresh(uint32_t now) {
+  const uint32_t limit = std::max<uint32_t>(100, static_cast<uint32_t>(8 * afe44xx_factor * afe44xx_numAverage));
+  return haveSample && now - lastSampleMs <= limit;
+}
+
+bool appendRow(AfeOutput& queue, const char* row, int length, uint32_t& count, uint32_t& dropped) {
+  if (length > 0 && queue.available() + length <= TELEMETRY_BACKLOG && queue.push(row, length) == size_t(length)) {
+    ++count;
+    return true;
+  }
+  ++dropped;
+  return false;
+}
+
+bool atAdcRail(int32_t value) {
+  return value <= -2097152 || value >= 2097151; // Signed 22-bit AFE conversion.
+}
+
+bool acquire() {
+  if (!afe44xx_running) return false;
+  uint32_t edges, stamp;
+  snapshotDrdy(edges, stamp);
+  const uint32_t pending = edges - consumedEdges;
+  if (!pending) return false;
+  consumedEdges = edges;
+  missedEdges += pending - 1;
+  const uint32_t started = micros();
+  int32_t rawIr, rawRed, ambientIr, ambientRed, ir, red;
+  afe44xx.getData(rawIr, rawRed, ambientIr, ambientRed, ir, red);
+  maxReadUs = std::max(maxReadUs, micros() - started);
+  uint32_t latest, ignored;
+  snapshotDrdy(latest, ignored);
+  if (latest != edges) {
+    ++interruptedReads;
+    return true; // The next pass reads the newest edge.
+  }
+
+  irRawValue = rawIr;
+  redRawValue = rawRed;
+  irAmbientValue = ambientIr;
+  redAmbientValue = ambientRed;
+  irValue = ir;
+  redValue = red;
+  if (haveSample) maxReadGapUs = std::max(maxReadGapUs, stamp - sampleTimestampUs);
+  sampleTimestampUs = stamp;
+  lastSampleMs = millis();
+  haveSample = true;
+  ++sample_count;
+  const uint32_t nowUs = micros();
+  if (nowUs - rateWindowUs >= 1000000) {
+    samplingRate = (sample_count - rateCount) * 1000000.0f / (nowUs - rateWindowUs);
+    rateWindowUs = nowUs;
+    rateCount = sample_count;
+  }
+  if (measurementMode >= 2) {
+    const bool clipped = atAdcRail(rawIr) || atAdcRail(rawRed) || atAdcRail(ambientIr) ||
+                         atAdcRail(ambientRed) || atAdcRail(ir) || atAdcRail(red);
+    if (pulse.update(stamp, ir, red, opticalPeriodUs, clipped)) usbBeatPending = bleBeatPending = true;
+    if (!pulse.latest()) usbBeatPending = bleBeatPending = false;
+  }
+  if (!data_reporting) return true;
+  const bool usb = (data_output_mask & DATA_OUT_SERIAL) && usbReady && (sample_count - 1) % usbFactor == 0;
+  const bool bt = (data_output_mask & DATA_OUT_BLE) && ble_on && !bleClosingPeer && ble.isSubscribed() &&
+                  handledBleEvents == bleEvents.load() && (sample_count - 1) % bleFactor == 0;
+  if (usb || bt) {
+    const auto* beat = pulse.latest();
+    const auto writeRows = [&](const AfeBeatResult* fields, bool toUsb, bool toBle) {
+      char row[112];
+      const int length = formatOpticalRow(row, sizeof row, measurementMode, stamp, ir, red,
+                                          ambientIr, ambientRed, rawIr, rawRed, fields);
+      if (length <= 0 || size_t(length) >= sizeof row) return;
+      if (toUsb && appendRow(serial_output_buff, row, length, usbRows, usbDrops) && fields) usbBeatPending = false;
+      if (toBle && appendRow(ble_output_buff, row, length, bleRows, bleDrops) && fields) bleBeatPending = false;
+    };
+    const bool usbWithBeat = usb && usbBeatPending && beat;
+    const bool bleWithBeat = bt && bleBeatPending && beat;
+    if (usbWithBeat || bleWithBeat) writeRows(beat, usbWithBeat, bleWithBeat);
+    if ((usb && !usbWithBeat) || (bt && !bleWithBeat)) writeRows(nullptr, usb && !usbWithBeat, bt && !bleWithBeat);
+  }
   return true;
 }
 
-bool serialBufferWrite(const char* text) {
-  if (text == nullptr) {
-    return true;
-  }
-  bool ok = true;
-  while (*text != '\0') {
-    ok = serialBufferWriteChar(*text++) && ok;
-  }
-  return ok;
-}
-
-bool serialBufferWriteLine() {
-  bool ok = serialBufferWriteChar('\r');
-  ok = serialBufferWriteChar('\n') && ok;
-  if ((data_output_mask & DATA_OUT_SERIAL) != 0U) {
-    ok = (serial_output_buff.push(serial_line_buff, serial_line_len) == serial_line_len) && ok;
-  }
-  // Copy data to the BLE output buffer only when a client is subscribed.
-  // drainBleDataOutput() handles writeReady() flow control.
-  if ((data_output_mask & DATA_OUT_BLE) != 0U && ble_on && ble.isSubscribed()) {
-    ok = (ble_output_buff.push(serial_line_buff, serial_line_len) == serial_line_len) && ok;
-  }
-  serial_line_len = 0U;
-  return ok;
-}
-
-size_t drainSerialDataOutput(size_t max_bytes) {
-  size_t sent = 0U;
-  while (sent < max_bytes && serial_output_buff.available() > 0) {
-    if (Serial.availableForWrite() <= 0) {
-      break;
-    }
-
-    char c = '\0';
-    if (serial_output_buff.peek(c) != 1U) {
-      break;
-    }
-    if (Serial.write(static_cast<uint8_t>(c)) != 1U) {
-      break;
-    }
-    serial_output_buff.consume();
-    sent++;
-  }
-  return sent;
-}
-
-size_t drainBleDataOutput(size_t max_bytes) {
-  if (!ble_on || !ble.isSubscribed()) {
-    ble_output_buff.clear();
-    return 0U;
-  }
-  if (!ble.writeReady()) {
-    return 0U;
-  }
-
-  size_t sent = 0U;
-  while (sent < max_bytes && ble_output_buff.available() > 0) {
-    if (!ble.writeReady()) {
-      break;
-    }
-
-    char c = '\0';
-    if (ble_output_buff.peek(c) != 1U) {
-      break;
-    }
-    if (ble.write(static_cast<uint8_t>(c)) != 1U) {
-      break;
-    }
-    ble_output_buff.consume();
-    sent++;
-  }
-  ble_bytes_sent += static_cast<uint32_t>(sent);
-  return sent;
-}
-
 const char* bleModeName(int mode) {
-  static const char* const names[4] = {"Fast", "LowPower", "LongRange", "Balanced"};
-  return names[mode & 3];
+  static const char* const names[] = {"Fast", "LowPower", "LongRange", "Balanced"};
+  return names[mode];
 }
 
-// Starts the BLE serial link: advertising and the command and data service. ble_on tells if it runs.
 void bleStart() {
   if (ble_on) return;
-  ble.setPumpMode(useTaskPump ? BLESerial::PumpMode::Task : BLESerial::PumpMode::Polling);
-  static const BLESerial::Mode modes[4] = {BLESerial::Mode::Fast, BLESerial::Mode::LowPower, BLESerial::Mode::LongRange, BLESerial::Mode::Balanced};
+  ble.setPumpMode(BLESerial::PumpMode::Polling);
+  static const BLESerial::Mode modes[] = {BLESerial::Mode::Fast, BLESerial::Mode::LowPower,
+      BLESerial::Mode::LongRange, BLESerial::Mode::Balanced};
   ble_on = ble.begin(modes[ble_mode], ble_name, BLESerial::Security::None);
-  if (!ble_on) { LOGE("BLESerial begin() failed"); return; }   // USB keeps working
-  ble.setLogLevel(LOG_LEVEL);
-  if (ble_pwr != BLE_PWR_AUTO) ble.setPower(ble_pwr, PWR_ALL);   // instead of the default power of the mode
+  if (!ble_on) {
+    ble.end();
+    LOGE("BLESerial begin failed");
+    return;
+  }
+  ble.setDiagnosticOutput(bleDiagnostics);
+  if (ble_pwr != BLE_PWR_AUTO) ble.setPower(ble_pwr, PWR_ALL);
+  bleProgressMs = millis();
 }
 
-// Stops the BLE serial link completely: a connected client is disconnected and the radio is switched off.
-void bleStop() {
-  if (!ble_on) return;
-  ble.flush();                                     // let a reply to a command received over BLE go out
-  ble.end();
-  ble_on = false;
-  ble_output_buff.clear();
+void clearBleSession(size_t staleBytes) {
   ble_lr.reset();
+  for (size_t n = 0; n < staleBytes && ble.available() > 0; ++n) ble.read();
+  ble_output_buff.clear();
+  ble.discardPendingTx();
+  bleSessionWrote = false;
 }
 
-// Write buffered data to enabled outputs in chunks.
-void serialOutUpdate(size_t max_bytes) {
-  if ((data_output_mask & DATA_OUT_SERIAL) != 0U) {
-    drainSerialDataOutput(max_bytes);
-  } else if (serial_output_buff.available() > 0) {
-    serial_output_buff.clear();
+void serviceBle(uint32_t now) {
+  if (!ble_on) return;
+  const uint32_t events = bleEvents.load();
+  if (events != handledBleEvents) {
+    handledBleEvents = events;
+    const uint32_t disconnects = bleDisconnects.load();
+    const bool connectedPeerEnded = disconnects != handledDisconnects || !ble.isConnected();
+    handledDisconnects = disconnects;
+    const bool close = !connectedPeerEnded && !bleClosingPeer && bleSessionWrote;
+    clearBleSession(staleBleBytes.exchange(0));
+    if (close) {
+      bleClosingPeer = true;
+      bleProgressMs = now;
+      ble.disconnectClient();
+    }
   }
+  if (bleClosingPeer && !ble.isConnected()) bleClosingPeer = false;
+  ble.update();
+  const uint32_t sent = ble.getBytesTx();
+  if (bleClosingPeer) {
+    if (now - bleProgressMs >= 250) { ble.disconnectClient(); bleProgressMs = now; }
+  } else if (sent != lastBleTransmitted || !ble.isSubscribed() || !ble.getTxUsed()) {
+    lastBleTransmitted = sent;
+    bleProgressMs = now;
+  } else if (now - bleProgressMs >= BLE_STALL_MS) {
+    ++ble_stall_restarts;
+    clearBleSession(ble.getRxUsed());
+    bleClosingPeer = true;
+    ble.disconnectClient();
+    bleProgressMs = now;
+  }
+}
 
-  if ((data_output_mask & DATA_OUT_BLE) != 0U) {
-    drainBleDataOutput(max_bytes);
-  } else if (ble_output_buff.available() > 0) {
-    ble_output_buff.clear();
+void resetUsbSession() {
+  serial_lr.reset();
+  serial_output_buff.clear();
+  diagnostics.reset();
+  bleDiagnostics.reset();
+  ++usbSessions;
+}
+
+void serviceUsb(uint32_t now) {
+  usbReady = static_cast<bool>(Serial);
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+  #if ARDUINO_USB_MODE == 1
+  const bool present = usbReady || Serial.isPlugged();
+  #else
+  const uint32_t mounts = usbMounts.load();
+  if (mounts != handledUsbMounts) {
+    if (usbSession) resetUsbSession();
+    usbSession = true;
+    handledUsbMounts = mounts;
   }
+  const bool present = usbReady || static_cast<bool>(USB);
+  #endif
+  if (present) {
+    usbSession = true;
+    usbDetachPending = false;
+  } else if (usbSession) {
+    if (!usbDetachPending) { usbDetachMs = now; usbDetachPending = true; }
+    else if (now - usbDetachMs >= 100) {
+      resetUsbSession();
+      usbSession = usbDetachPending = false;
+    }
+  }
+#endif
+}
+
+void drainOutput() {
+  char chunk[SERIAL_OUTPUT_CHUNK_BYTES];
+  const int usbRoom = usbReady ? Serial.availableForWrite() : 0;
+  if (usbRoom > 0) {
+    const size_t bytes = serial_output_buff.peek(chunk, std::min(sizeof chunk, static_cast<size_t>(usbRoom)));
+    if (bytes) {
+      const size_t accepted = Serial.write(reinterpret_cast<const uint8_t*>(chunk), bytes);
+      serial_output_buff.consume(accepted);
+      usbBytes += accepted;
+    }
+  }
+  if (ble_on && !bleClosingPeer && ble.isSubscribed() && ble.writeReady() &&
+      handledBleEvents == bleEvents.load()) {
+    const size_t bytes = ble_output_buff.peek(chunk, std::min(sizeof chunk, ble.writeAvailable()));
+    if (bytes) {
+      const size_t accepted = ble.writeNonBlocking(reinterpret_cast<const uint8_t*>(chunk), bytes);
+      ble_output_buff.consume(accepted);
+      ble_bytes_sent += accepted;
+      if (accepted) bleSessionWrote = true;
+    }
+  }
+}
+
+void replyLine(const char* format, ...) {
+  va_list args;
+  va_start(args, format);
+  logVPrintlnTo(reply, format, args);
+  va_end(args);
+}
+
+void actionReply(bool ok, const char* format, ...) {
+  if (logGetLevel() > (ok ? LOG_LEVEL_INFO : LOG_LEVEL_ERROR)) return;
+  reply.setPrefix(ok ? "[INFO] " : "[ERROR] ");
+  va_list args;
+  va_start(args, format);
+  logVPrintlnTo(reply, format, args);
+  va_end(args);
+  reply.setPrefix("[#] ");
 }
 
 void printDataOutputSettings() {
-  LOG("Continuous data display: ");
-  LOG("%s", data_reporting ? "ON" : "OFF");
-  LOG(" | USB: ");
-  LOG("%s", (data_output_mask & DATA_OUT_SERIAL) ? "ON" : "OFF");
-  LOG(" | BLE: ");
-  LOGln("%s", (data_output_mask & DATA_OUT_BLE) ? "ON" : "OFF");
+  replyLine("Telemetry %s | USB %s | BLE %s", data_reporting ? "on" : "off",
+      data_output_mask & DATA_OUT_SERIAL ? "selected" : "off", data_output_mask & DATA_OUT_BLE ? "selected" : "off");
+}
+
+void scheduleAction(PendingAction action, CommandSource source) {
+  pendingAction = action;
+  actionSource = source;
+  actionMs = millis();
+  actionStarted = false;
 }
 
 // Persistence functions
@@ -951,85 +635,96 @@ void restoreSettings(const AfeSettings &c) {
   afe44xx_alarmpins = c.alarmpins; afe44xx_numAverage = c.numAverage; afe44xx_factor = c.factor;
 }
 
-void printPreferencesProfile() {
-  Preferences prefs;
-  if (!prefs.begin(AFE_PREF_NAMESPACE, true)) { LOGln("Preferences open failed"); return; }
-  const uint16_t schema = prefs.getUShort("schema", 0U);
-  prefs.end();
-  LOGln("==Saved NVS Settings============================================================");
-  snprintf(tmpStr, sizeof(tmpStr), "Namespace: %s  Schema: %u (expected %u)", AFE_PREF_NAMESPACE, schema, AFE_PREF_SCHEMA_VERSION); LOGln("%s", tmpStr);
-  if (schema != AFE_PREF_SCHEMA_VERSION) {
-    LOGln("No compatible saved settings found");
-  } else {
-    LOGln("Saved settings exist, use Pl to load them, s to show active settings");
-  }
-  LOGln("================================================================================");
+
+AfeProfile currentProfile() {
+  AfeProfile profile{};
+  captureSettings(profile.afe);
+  strlcpy(profile.name, ble_name, sizeof profile.name);
+  profile.mode = measurementMode;
+  profile.start = autostart;
+  profile.btEnabled = ble_en;
+  profile.btMode = ble_mode;
+  profile.btPower = ble_pwr;
+  profile.usbDecimation = usbFactor;
+  profile.btDecimation = bleFactor;
+  profile.fastI2c = panelHz == 400000;
+  profile.contrast = panelContrast;
+  return profile;
 }
 
-// Read the saved BLE name and BLE settings; independent of the settings schema so it can run before BLE starts
-void loadBleName() {
-  Preferences prefs;
-  if (!prefs.begin(AFE_PREF_NAMESPACE, true)) return;
-  if (prefs.isKey("ble_name")) {
-    char tmp[BLE_NAME_MAX + 1U];
-    if (prefs.getString("ble_name", tmp, sizeof(tmp)) > 0U) strlcpy(ble_name, tmp, sizeof(ble_name));
-  }
-  ble_en   = prefs.getBool("ble_en", ble_en);
-  ble_mode = prefs.getUChar("ble_mode", ble_mode);
-  ble_pwr  = prefs.getChar("ble_pwr", ble_pwr);
-  if (ble_mode > 3U) ble_mode = BLE_MODE_DEFAULT;
-  if (ble_pwr != BLE_PWR_AUTO && (ble_pwr < BLE_PWR_MIN || ble_pwr > BLE_PWR_MAX)) ble_pwr = BLE_PWR_AUTO;
-  prefs.end();
+bool validProfile(const AfeProfile& profile) {
+  const auto& a = profile.afe;
+  const uint8_t flags[] = {profile.start, profile.btEnabled, profile.fastI2c, a.sameGain, a.tristate,
+      a.hbridge, a.bypassADC, a.powerRX, a.powerTX, a.powerAFE, a.shortDiag, a.useXTAL};
+  const size_t length = strnlen(profile.name, sizeof profile.name);
+  return profile.schema == AFE_PREF_SCHEMA_VERSION && length > 0 && length <= BLE_NAME_MAX &&
+      std::all_of(std::begin(flags), std::end(flags), [](uint8_t value) { return value <= 1; }) &&
+      std::all_of(profile.name, profile.name + length, [](char c) { return c >= 32 && c < 127; }) &&
+      profile.mode <= kLastMeasurementMode && profile.btMode <= 3 && profile.usbDecimation && profile.btDecimation &&
+      (profile.btPower == BLE_PWR_AUTO || (profile.btPower >= BLE_PWR_MIN && profile.btPower <= BLE_PWR_MAX)) &&
+      a.stage2Gain1 >= -1 && a.stage2Gain1 <= 4 && a.stage2Gain2 >= -1 && a.stage2Gain2 <= 4 &&
+      a.CF1 >= 0 && a.CF1 <= 275 && a.CF2 >= 0 && a.CF2 <= 275 &&
+      a.RF1 >= -1 && a.RF1 <= 1000 && a.RF2 >= -1 && a.RF2 <= 1000 &&
+      a.Fc <= 1 && a.CAmbient <= 10 && a.txRefVoltage <= 3 && a.range <= 3 &&
+      a.alarmpins <= 7 && a.numAverage >= 1 && a.numAverage <= 16 &&
+      a.factor >= kMinTimingFactor && a.factor <= kMaxTimingFactor;
+}
+
+void useProfile(const AfeProfile& profile) {
+  restoreSettings(profile.afe);
+  strlcpy(ble_name, profile.name, sizeof ble_name);
+  measurementMode = profile.mode;
+  autostart = profile.start;
+  ble_en = profile.btEnabled;
+  ble_mode = profile.btMode;
+  ble_pwr = profile.btPower;
+  usbFactor = profile.usbDecimation;
+  bleFactor = profile.btDecimation;
+  panelHz = profile.fastI2c ? 400000 : 100000;
+  panelContrast = profile.contrast;
 }
 
 bool savePreferencesProfile() {
   Preferences prefs;
-  if (!prefs.begin(AFE_PREF_NAMESPACE, false)) { LOGln("Preferences save failed: namespace open failed"); return false; }
-  AfeSettings c; captureSettings(c);
-  prefs.putUShort("schema", AFE_PREF_SCHEMA_VERSION);
-  prefs.putString("ble_name", ble_name);
-  prefs.putBool("ble_en", ble_en); prefs.putUChar("ble_mode", ble_mode); prefs.putChar("ble_pwr", ble_pwr);
-  prefs.putBool("sameGain", c.sameGain);
-  prefs.putChar("s2g1", c.stage2Gain1); prefs.putChar("s2g2", c.stage2Gain2);
-  prefs.putShort("cf1", c.CF1); prefs.putShort("cf2", c.CF2);
-  prefs.putShort("rf1", c.RF1); prefs.putShort("rf2", c.RF2);
-  prefs.putUChar("fc", c.Fc); prefs.putUChar("camb", c.CAmbient);
-  prefs.putUChar("txref", c.txRefVoltage); prefs.putUChar("range", c.range);
-  prefs.putUChar("led1", c.led1Power); prefs.putUChar("led2", c.led2Power);
-  prefs.putBool("tristate", c.tristate); prefs.putBool("hbridge", c.hbridge); prefs.putBool("bypass", c.bypassADC);
-  prefs.putBool("pwrrx", c.powerRX); prefs.putBool("pwrtx", c.powerTX); prefs.putBool("pwrafe", c.powerAFE);
-  prefs.putBool("shortdiag", c.shortDiag); prefs.putBool("xtal", c.useXTAL);
-  prefs.putUChar("alarm", c.alarmpins); prefs.putUChar("navg", c.numAverage);
-  prefs.putFloat("factor", c.factor);
+  const AfeProfile profile = currentProfile();
+  if (!validProfile(profile) || !prefs.begin(AFE_PREF_NAMESPACE, false)) return false;
+  const bool written = prefs.putBytes("profile", &profile, sizeof profile) == sizeof profile;
+  AfeProfile check{};
+  const bool verified = written && prefs.getBytes("profile", &check, sizeof check) == sizeof check &&
+                        memcmp(&profile, &check, sizeof profile) == 0;
   prefs.end();
-  LOGln("Settings saved to NVS");
-  return true;
+  return verified;
 }
 
+
 // Load settings from NVS into globals; values are range checked, invalid ones keep the current value.
-bool loadPreferencesProfile(bool report) {
+ProfileRead readPreferencesProfile(AfeProfile& profile) {
   Preferences prefs;
-  if (!prefs.begin(AFE_PREF_NAMESPACE, true)) {
-    if (report) { LOGln("Preferences load failed: namespace open failed"); }
-    return false;
-  }
-  if (prefs.getUShort("schema", 0U) != AFE_PREF_SCHEMA_VERSION) {
+  if (!prefs.begin(AFE_PREF_NAMESPACE, true)) return ProfileRead::Missing;
+  if (prefs.isKey("profile")) {
+    const bool valid = prefs.getBytesLength("profile") == sizeof profile &&
+        prefs.getBytes("profile", &profile, sizeof profile) == sizeof profile && validProfile(profile);
     prefs.end();
-    if (report) { LOGln("No compatible saved settings found"); }
-    return false;
+    return valid ? ProfileRead::Current : ProfileRead::Invalid;
   }
-  AfeSettings c; captureSettings(c);  // defaults = current values
+  const uint16_t legacySchema = prefs.getUShort("schema", 0U);
+  if (legacySchema != 1) {
+    prefs.end();
+    return legacySchema == 0 ? ProfileRead::Missing : ProfileRead::Invalid;
+  }
+  profile = factoryProfile;
+  auto& c = profile.afe;
   c.sameGain    = prefs.getBool("sameGain", c.sameGain);
-  c.stage2Gain1 = prefs.getChar("s2g1", c.stage2Gain1); if (c.stage2Gain1 < -1 || c.stage2Gain1 > 4) c.stage2Gain1 = afe44xx_stage2Gain1;
-  c.stage2Gain2 = prefs.getChar("s2g2", c.stage2Gain2); if (c.stage2Gain2 < -1 || c.stage2Gain2 > 4) c.stage2Gain2 = afe44xx_stage2Gain2;
-  c.CF1 = prefs.getShort("cf1", c.CF1); if (c.CF1 < 0 || c.CF1 > 275)   c.CF1 = afe44xx_CF1;
-  c.CF2 = prefs.getShort("cf2", c.CF2); if (c.CF2 < 0 || c.CF2 > 275)   c.CF2 = afe44xx_CF2;
-  c.RF1 = prefs.getShort("rf1", c.RF1); if (c.RF1 < -1 || c.RF1 > 1000) c.RF1 = afe44xx_RF1;
-  c.RF2 = prefs.getShort("rf2", c.RF2); if (c.RF2 < -1 || c.RF2 > 1000) c.RF2 = afe44xx_RF2;
-  c.Fc       = prefs.getUChar("fc", c.Fc);        if (c.Fc > 1)        c.Fc = afe44xx_Fc;
-  c.CAmbient = prefs.getUChar("camb", c.CAmbient); if (c.CAmbient > 10) c.CAmbient = afe44xx_CAmbient;
-  c.txRefVoltage = prefs.getUChar("txref", c.txRefVoltage); if (c.txRefVoltage > 3) c.txRefVoltage = afe44xx_txRefVoltage;
-  c.range        = prefs.getUChar("range", c.range);        if (c.range > 3)        c.range = afe44xx_range;
+  c.stage2Gain1 = prefs.getChar("s2g1", c.stage2Gain1); if (c.stage2Gain1 < -1 || c.stage2Gain1 > 4) c.stage2Gain1 = factoryProfile.afe.stage2Gain1;
+  c.stage2Gain2 = prefs.getChar("s2g2", c.stage2Gain2); if (c.stage2Gain2 < -1 || c.stage2Gain2 > 4) c.stage2Gain2 = factoryProfile.afe.stage2Gain2;
+  c.CF1 = prefs.getShort("cf1", c.CF1); if (c.CF1 < 0 || c.CF1 > 275)   c.CF1 = factoryProfile.afe.CF1;
+  c.CF2 = prefs.getShort("cf2", c.CF2); if (c.CF2 < 0 || c.CF2 > 275)   c.CF2 = factoryProfile.afe.CF2;
+  c.RF1 = prefs.getShort("rf1", c.RF1); if (c.RF1 < -1 || c.RF1 > 1000) c.RF1 = factoryProfile.afe.RF1;
+  c.RF2 = prefs.getShort("rf2", c.RF2); if (c.RF2 < -1 || c.RF2 > 1000) c.RF2 = factoryProfile.afe.RF2;
+  c.Fc       = prefs.getUChar("fc", c.Fc);        if (c.Fc > 1)        c.Fc = factoryProfile.afe.Fc;
+  c.CAmbient = prefs.getUChar("camb", c.CAmbient); if (c.CAmbient > 10) c.CAmbient = factoryProfile.afe.CAmbient;
+  c.txRefVoltage = prefs.getUChar("txref", c.txRefVoltage); if (c.txRefVoltage > 3) c.txRefVoltage = factoryProfile.afe.txRefVoltage;
+  c.range        = prefs.getUChar("range", c.range);        if (c.range > 3)        c.range = factoryProfile.afe.range;
   c.led1Power = prefs.getUChar("led1", c.led1Power);
   c.led2Power = prefs.getUChar("led2", c.led2Power);
   c.tristate  = prefs.getBool("tristate", c.tristate);
@@ -1040,901 +735,802 @@ bool loadPreferencesProfile(bool report) {
   c.powerAFE  = prefs.getBool("pwrafe", c.powerAFE);
   c.shortDiag = prefs.getBool("shortdiag", c.shortDiag);
   c.useXTAL   = prefs.getBool("xtal", c.useXTAL);
-  c.alarmpins = prefs.getUChar("alarm", c.alarmpins); if (c.alarmpins > 7) c.alarmpins = afe44xx_alarmpins;
-  c.numAverage = prefs.getUChar("navg", c.numAverage); if (c.numAverage < 1 || c.numAverage > 16) c.numAverage = afe44xx_numAverage;
-  c.factor = prefs.getFloat("factor", c.factor); if (!(c.factor >= 0.1f && c.factor <= 100.0f)) c.factor = afe44xx_factor;
+  c.alarmpins = prefs.getUChar("alarm", c.alarmpins); if (c.alarmpins > 7) c.alarmpins = factoryProfile.afe.alarmpins;
+  c.numAverage = prefs.getUChar("navg", c.numAverage); if (c.numAverage < 1 || c.numAverage > 16) c.numAverage = factoryProfile.afe.numAverage;
+  c.factor = prefs.getFloat("factor", c.factor); if (!(c.factor >= kMinTimingFactor && c.factor <= kMaxTimingFactor)) c.factor = factoryProfile.afe.factor;
+  const String legacyName = prefs.getString("ble_name", profile.name);
+  if (legacyName.length() && std::all_of(legacyName.begin(), legacyName.end(), [](char ch) { return ch >= 32 && ch < 127; }))
+    strlcpy(profile.name, legacyName.c_str(), sizeof profile.name);
+  profile.btEnabled = prefs.getBool("ble_en", profile.btEnabled);
+  const uint8_t mode = prefs.getUChar("ble_mode", profile.btMode);
+  const int8_t power = prefs.getChar("ble_pwr", profile.btPower);
+  if (mode <= 3) profile.btMode = mode;
+  if (power == BLE_PWR_AUTO || (power >= BLE_PWR_MIN && power <= BLE_PWR_MAX)) profile.btPower = power;
   prefs.end();
-  loadBleName();
-  restoreSettings(c);
-  if (report) { LOGln("Settings loaded from NVS"); }
-  return true;
+  return validProfile(profile) ? ProfileRead::Legacy : ProfileRead::Invalid;
 }
 
 bool clearPreferencesProfile() {
   Preferences prefs;
-  if (!prefs.begin(AFE_PREF_NAMESPACE, false)) { LOGln("Preferences clear failed: namespace open failed"); return false; }
+  if (!prefs.begin(AFE_PREF_NAMESPACE, false)) return false;
   const bool ok = prefs.clear();
   prefs.end();
-  LOGln("%s", ok ? "Saved NVS settings cleared" : "Preferences clear failed");
   return ok;
 }
 
-// Write all settings to the AFE registers, restarts acquisition if it was running
-void applySettings() {
-  bool wasRunning = afe44xx_running;
-  if ((bool)afe44xx_running == true) { afe44xx_running=afe44xx.stop(); }
-  afe44xx.setTimers(afe44xx_factor);                        // default timing
-  afe44xx.clearCNTRL0();                                    // clear CONTROL0 register
-  afe44xx.bypassADC(afe44xx_bypassADC);                     // use internal/external ADC
-  afe44xx.setOscillator(afe44xx_useXTAL);                   // use external crystal or clock signal
-  afe44xx.setShortDiagnostic(afe44xx_shortDiag);            // short or long diagnostic sequence
-  afe44xx.setTristate(afe44xx_tristate);                    // tri state or push pull output
-  afe44xx.setHbridge(afe44xx_hbridge);                      // h bridge or push pull output
-  afe44xx.setAlarmpins(afe44xx_alarmpins);                  // monitor activity on PD and LED alarm pins  
-  afe44xx.setPowerAFE(afe44xx_powerAFE);                    // power up/down
-  afe44xx.setPowerRX(afe44xx_powerRX);                      // power up/down
-  afe44xx.setPowerTX(afe44xx_powerTX);                      // power up/down
-  afe44xx.setSameGain(afe44xx_sameGain);                    // same or separate settings for LED1 and LED2
-  afe44xx.setFirstStageFeedbackCapacitor(afe44xx_CF1,1);    // e.g. 5pF, LED1
-  afe44xx.setFirstStageFeedbackCapacitor(afe44xx_CF2,2);    // e.g. 5pF,LED2
-  afe44xx.setFirstStageFeedbackResistor(afe44xx_RF1,1);     // e.g. 500kOhm LED1
-  afe44xx.setFirstStageFeedbackResistor(afe44xx_RF2,2);     // e.g. 500kOhm LED1
-  afe44xx.setFirstStageCutOffFrequency(afe44xx_Fc );        // 500 or 100 Hz low pass
-  afe44xx.setSecondStageGain(afe44xx_stage2Gain1, true, 1); // gain enabled, on LED1
-  afe44xx.setSecondStageGain(afe44xx_stage2Gain2, true, 2); // gain enabled on LED2
-  afe44xx.setCancellationCurrent(afe44xx_CAmbient);         // e.g. 0 microAmp
-  afe44xx.setLEDdriver(afe44xx_txRefVoltage,afe44xx_range); // e.g. 0.75V, 150mA
-  afe44xx.setLEDpower(afe44xx_led1Power, 1);                // e.g. 24 of 255 on both LEDs
-  afe44xx.setLEDpower(afe44xx_led2Power, 2);                // e.g. 24 of 255 on both LEDs
-  if (wasRunning == true) { afe44xx_running=afe44xx.start(afe44xx_numAverage); } // number of averages and start of system
+// The installed driver's setLEDdriver() has no success return. Program and
+// check the AFE4490 fields here before accepting a configuration change.
+bool configureLedDrive() {
+  constexpr uint32_t refMask = 0x03u << 17;
+  constexpr uint32_t driveMask = 0x03ffffu;
+  constexpr uint32_t refCodes[] = {0, 1, 3, 2};
+  if (afe44xx_txRefVoltage >= 4 || afe44xx_range >= 4) return false;
+  const uint32_t ref = refCodes[afe44xx_txRefVoltage] << 17;
+  const uint32_t drive = (uint32_t(afe44xx_range) << 16) |
+                         (uint32_t(afe44xx_led1Power) << 8) | afe44xx_led2Power;
+  afeRegisterTransfer(CONTROL2, (readAfeRegister(CONTROL2) & ~refMask) | ref);
+  afeRegisterTransfer(LEDCNTRL, drive);
+  return (readAfeRegister(CONTROL2) & refMask) == ref &&
+         (readAfeRegister(LEDCNTRL) & driveMask) == drive;
 }
 
-// USER INTERFACE
-//////////////////////////////////////////////////////////////////////////////////////////////
+// Check driver-returning setters and verify the timing register over SPI.
+bool configureAfe() {
+  afe44xx.clearCNTRL0();
+  afe44xx.bypassADC(afe44xx_bypassADC);
+  afe44xx.setOscillator(afe44xx_useXTAL);
+  afe44xx.setShortDiagnostic(afe44xx_shortDiag);
+  afe44xx.setTristate(afe44xx_tristate);
+  afe44xx.setHbridge(afe44xx_hbridge);
+  afe44xx.setPowerAFE(afe44xx_powerAFE);
+  afe44xx.setPowerRX(afe44xx_powerRX);
+  afe44xx.setPowerTX(afe44xx_powerTX);
+  const bool configured =
+    afe44xx.setTimers(afe44xx_factor) == 0 &&
+    afe44xx.setAlarmpins(afe44xx_alarmpins) == 0 &&
+    afe44xx.setSameGain(afe44xx_sameGain) == 0 &&
+    afe44xx.setFirstStageFeedbackCapacitor(afe44xx_CF1, 1) == 0 &&
+    afe44xx.setFirstStageFeedbackCapacitor(afe44xx_CF2, 2) == 0 &&
+    afe44xx.setFirstStageFeedbackResistor(std::max(0, int(afe44xx_RF1)), 1) == 0 &&
+    afe44xx.setFirstStageFeedbackResistor(std::max(0, int(afe44xx_RF2)), 2) == 0 &&
+    afe44xx.setFirstStageCutOffFrequency(afe44xx_Fc) == 0 &&
+    afe44xx.setSecondStageGain(std::max(0, int(afe44xx_stage2Gain1)), afe44xx_stage2Gain1 >= 0, 1) == 0 &&
+    afe44xx.setSecondStageGain(std::max(0, int(afe44xx_stage2Gain2)), afe44xx_stage2Gain2 >= 0, 2) == 0 &&
+    afe44xx.setCancellationCurrent(afe44xx_CAmbient) == 0;
+  if (!configured || readAfeRegister(PRPCOUNT) != uint32_t(afe44xx_factor * 8000.0) - 1) {
+    afeFailure = "AFE configuration/timing readback";
+    return false;
+  }
+  if (!configureLedDrive()) {
+    afeFailure = "AFE LED drive readback";
+    return false;
+  }
+  afeFailure = nullptr;
+  return true;
+}
 
-// Help Menu
+bool applySettings(bool run) {
+  stopAcquisition();
+  afeReady = configureAfe();
+  return afeReady && (!run || measurementMode == 0 || startAcquisition());
+}
+
+bool applyProfile(const AfeProfile& profile) {
+  const auto previous = currentProfile();
+  const bool wasRunning = afe44xx_running;
+  useProfile(profile);
+  const bool canRun = !profile.afe.bypassADC && profile.afe.powerAFE && profile.afe.powerRX && profile.afe.powerTX;
+  if (!applySettings(wasRunning && canRun)) {
+    useProfile(previous);
+    if (!applySettings(wasRunning)) afeFailure = "profile rollback failed";
+    return false;
+  }
+  acquisitionRequested = wasRunning && canRun && measurementMode != 0;
+  configureAfePanel(panelHz, oledEnabled, panelContrast);
+  if (ble_on && !ble_en) scheduleAction(PendingAction::StopBle, active_command_source);
+  else if (!ble_on && ble_en) bleStart();
+  else if (ble_on && (ble_mode != previous.btMode || ble_pwr != previous.btPower || strcmp(ble_name, previous.name)))
+    scheduleAction(PendingAction::RestartBle, active_command_source);
+  return true;
+}
+
+void printProfile(const AfeProfile& profile) {
+  const auto& a = profile.afe;
+  replyLine("m%u\nA%u\n%s\nLbm%u", profile.mode, profile.start, profile.btEnabled ? "LB" : "Lb", profile.btMode);
+  replyLine("Lbn%s", profile.name);
+  if (profile.btPower == BLE_PWR_AUTO) replyLine("Lbpd");
+  else replyLine("Lbp%d", profile.btPower);
+  replyLine("Lsa%u\nLba%u\n%s\nOc%u", profile.usbDecimation, profile.btDecimation, profile.fastI2c ? "LI" : "Li", profile.contrast);
+  replyLine("Ma%u\nMt%g\nMp%u", a.numAverage, a.factor, a.alarmpins);
+  replyLine("Rg1%d\nRg2%d\nRC1%d\nRC2%d\nRR1%d\nRR2%d", a.stage2Gain1, a.stage2Gain2, a.CF1, a.CF2, a.RF1, a.RF2);
+  replyLine("RFC%u\nRFB%u\nTV%u\nTC%u\nLP1%u\nLP2%u", a.Fc, a.CAmbient, a.txRefVoltage, a.range, a.led1Power, a.led2Power);
+  for (const auto& option : kHardwareOptions)
+    replyLine("Xt%c", a.*option.field ? option.on : option.off);
+}
+
+// Retain a stable, copyable subset of the optical settings on both links.
+// Commands and operator replies
 void helpMenu() {
-  LOGln("================================================================================");
-  LOGln("| AFE4490 Pulse Oximeter Analog Front End Program                              |");
-  LOGln("| 2026 Urs Utzinger                                                            |");
-  LOGln("================================================================================");
-  LOGln("| GENERAL COMMANDS                       | DATA COMMANDS                       |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| ?: help screen                         | z: toggle data reporting on/off     |");
-  LOGln("| s: show current settings               | z[s|b|a]: USB, BLE, both, off       |");
-  LOGln("| a: apply current settings (re-setup)   | z[S|B|A]: USB, BLE, both, on        |");
-  LOGln("| h: run health check                    |                                     |");
-  LOGln("| i: print device info                   | zz: print one sample                |");
-  LOGln("| r: print all registers                 | c: reset sample counter             |");
-  LOGln("| t: print status (diagnostics)          |                                     |");
-  LOGln("| p: print timing registers              |                                     |");
-  LOGln("| x: reboot                              |                                     |");
-  LOGln("| Button: short = screen, long = sleep   |                                     |");
-  LOGln("================================================================================");
-  LOGln("| PERSISTENCE                            | RAM SNAPSHOT                        |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| Ps: save NVS preferences               | (: save settings snapshot           |");
-  LOGln("| Pl: load NVS preferences               | ): restore settings snapshot        |");
-  LOGln("| Pd: print NVS preferences              |                                     |");
-  LOGln("| Pc: clear NVS preferences              |                                     |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| ACQUISITION SETTINGS                   | START/STOP                          |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| Ma<n>: averages  (1-16)     Ma4        | .: toggle start/stop                |");
-  LOGln("| Mt<f>: timing factor (0.1-100) Mt1     | >: start measurement                |");
-  LOGln("| Mp<n>: alarm pins (0-7)       Mp5      | <: stop measurement                 |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| RECEIVER SETTINGS                      | TRANSMITTER SETTINGS                |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| Rg1: stage2 gain LED1 (-1..4) Rg1-1    | TV<n>: ref voltage (0-3)     TV0    |");
-  LOGln("| Rg2: stage2 gain LED2 (-1..4) Rg23     | TC<n>: current range (0-3)   TC0    |");
-  LOGln("| RC1: feedback cap LED1 (pF)   RC15     | LP1<n>: LED1 power (0-255) LP1255   |");
-  LOGln("| RC2: feedback cap LED2 (pF)   RC25     | LP2<n>: LED2 power (0-255) LP2255   |");
-  LOGln("| RR1: feedback res LED1 (kOhm) RR1200   |                                     |");
-  LOGln("| RR2: feedback res LED2 (kOhm) RR2200   |                                     |");
-  LOGln("| RFC<n>: filter edge (0=500,1=1000 Hz)  |                                     |");
-  LOGln("| RFB<n>: ambient current (0-9 uA) RFB1  |                                     |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| HARDWARE OPTIONS                       | POWER                               |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| Xt1: same gain LED1&2 on/off           | Xt5: RX power on/off                |");
-  LOGln("| Xt2: tri state on/off                  | Xt6: TX power on/off                |");
-  LOGln("| Xt3: h bridge on/off                   | Xt7: AFE power on/off               |");
-  LOGln("| Xt4: bypass ADC on/off                 |                                     |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| LOG LEVEL                              | SPECIAL                             |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| l0: debug (verbose)                    | w: AFE software reset               |");
-  LOGln("| l1: info (default)                     |                                     |");
-  LOGln("| l2: warnings                           |                                     |");
-  LOGln("| l3: errors only                        |                                     |");
-  LOGln("| l4: critical only                      |                                     |");
-  LOGln("| l5: none (silent)                      |                                     |");
-  LOGln("================================================================================");
-  LOGln("| ENGINEERING: BLUETOOTH SERIAL (on by default)                                |");
-  LOGln("|------------------------------------------------------------------------------|");
-  LOGln("| Lb / LB: BLE stop / start (Ps: boot)   | Lm<0-3>: BLE mode (BLE restarts)    |");
-  LOGln("| Ln<name>: BLE name (Ps, Lb, LB)        |   0 Fast      7.5 ms link  +9 dBm   |");
-  LOGln("| Lt<dBm>: BLE power, -24 to +9 dBm      |   1 LowPower  60-120 ms    -6 dBm   |");
-  LOGln("|   e.g. -12 -9 -6 -3 0 3 6 9            |   2 LongRange coded PHY    +9 dBm   |");
-  LOGln("| Lta: default power of the mode         |   3 Balanced  15-30 ms      0 dBm   |");
-  LOGln("| Lbs: BLE library status (to USB)       | Power shown is the link power;      |");
-  LOGln("| Default: on, mode 0, power auto        | advertising is lower in 1 and 3.    |");
-  LOGln("| A stuck BLE sender restarts BLE.       | Fast and LongRange use the most.    |");
-  LOGln("================================================================================");
-  LOGln("");
-  LOGln("Examples:");
-  LOGln("  Rg13     - Set stage 2 gain of LED1 to 3 (Rg2<n> for LED2)");
-  LOGln("  LP1128   - Set LED1 power to 128");
-  LOGln("  Mt0.5    - Set timing factor to 0.5 (1000 samples per second)");
-  LOGln("  .        - Start/stop measurement");
-  LOGln("  z        - Toggle continuous data display");
-  LOGln("");
+  replyLine("===================================================================================");
+  constexpr char title[] = "| MediBrick AFE44XX Firmware ";
+  constexpr size_t lastColumn = 82;
+  static_assert(sizeof(title) + sizeof(FIRMWARE_VERSION) - 2 <= lastColumn, "Help title is too wide");
+  reply.print(title);
+  reply.print(FIRMWARE_VERSION);
+  for (size_t column = sizeof(title) + sizeof(FIRMWARE_VERSION) - 2; column < lastColumn; ++column)
+    reply.write(' ');
+  reply.write('|');
+  reply.write('\n');
+  replyLine("===================================================================================");
+  replyLine("| GENERAL COMMANDS                       | DATA AND START/STOP                    |");
+  replyLine("|----------------------------------------|----------------------------------------|");
+  replyLine("| ?: show this help                      | z: toggle telemetry                    |");
+  replyLine("| s: show current settings               | zS / zs: USB telemetry on / off        |");
+  replyLine("| i: boot report and live diagnostics    | zB / zb: BLE telemetry on / off        |");
+  replyLine("| x: reboot after shutdown               | zA / za: both links on / off           |");
+  replyLine("| Button: tap to change OLED page        | > / < / .: start / stop / toggle       |");
+  replyLine("|  hold 2 s and release to sleep         | H: show CSV fields                     |");
+  replyLine("| l / l<0-5>: show / set log level       | P: show one cached optical sample      |");
+  replyLine("|  0 debug, 1 info (default), 2 warning  | A / A0 / A1: show / disable / enable   |");
+  replyLine("|  3 error, 4 critical, 5 none           |  acquisition autostart (default on)    |");
+  replyLine("|========================================|========================================|");
+  replyLine("| PERSISTENCE                            | MEASUREMENT MODES                      |");
+  replyLine("|----------------------------------------|----------------------------------------|");
+  replyLine("| Ps: save settings                      | m: show selected mode                  |");
+  replyLine("| Pl: apply saved settings               | m0: stop acquisition and select Off    |");
+  replyLine("| Pd: show saved settings                | m1: select and start optical capture   |");
+  replyLine("| Pc: clear saved settings               | m2: optical with AC/DC ratios          |");
+  replyLine("| Pr: restore factory defaults in RAM    | m3: m2 with IR trough interval         |");
+  replyLine("| ( / ): save / restore optical snapshot |  default mode is m1                    |");
+  replyLine("|========================================|========================================|");
+  replyLine("| AFE TIMING AND DIAGNOSTICS             | RECEIVER                               |");
+  replyLine("|----------------------------------------|----------------------------------------|");
+  replyLine("| Ma<1-16>: NUMAV code (default 4)       | Rg1/Rg2<-1..4>: stage 2 gain (0)       |");
+  replyLine("| Mt<0.1-8>: timing factor (default 1)   |  -1 disables; 0 is 1x gain             |");
+  replyLine("| Mp<0-7>: alarm mode (default 5)        | RC1/RC2<0-275>: feedback cap (5 pF)    |");
+  replyLine("| a: apply current AFE settings          | RR1/RR2<-1..1000>: feedback R (500 kΩ) |");
+  replyLine("| w: reset AFE and leave paused          | RFC0 / RFC1: 500 / 1000 Hz (500 Hz)    |");
+  replyLine("| h: run diagnostics and check timing    | RFB<0-10>: cancellation in µA (0)      |");
+  replyLine("| t: read diagnostic register            |                                        |");
+  replyLine("| r / p: dump AFE / timing registers     |                                        |");
+  replyLine("| c: reset acquisition counters          |                                        |");
+  replyLine("|========================================|========================================|");
+  replyLine("| TRANSMITTER                            | HARDWARE OPTIONS                       |");
+  replyLine("|----------------------------------------|----------------------------------------|");
+  replyLine("| TV<0-3>: LED reference (TV0, 0.75 V)   | XtG/g: shared / separate receiver gain |");
+  replyLine("| TC<0-3>: current range (TC0)           |  shared uses LED2 (default)            |");
+  replyLine("| LP1/LP2<0-255>: LED drive (24 each)    | XtT/t: tri-state on / off (off)        |");
+  replyLine("| XtR/r: RX power on / off (on)          | XtH/h: H-bridge / push-pull (H-bridge) |");
+  replyLine("| XtL/l: TX power on / off (on)          | XtB/b: ADC bypass on / off (off)       |");
+  replyLine("| XtA/a: AFE power on / off (on)         |                                        |");
+  replyLine("|========================================|========================================|");
+  replyLine("| OLED                                   | I2C                                    |");
+  replyLine("|----------------------------------------|----------------------------------------|");
+  replyLine("| O / o: OLED on / off for this session  | Li / LI: 100 / 400 kHz (100 kHz)       |");
+  replyLine("| Oc / Oc<0-255>: contrast (143)         | Lir: restart panel I2C at its clock    |");
+  replyLine("|========================================|========================================|");
+  replyLine("| USB                                    | BLUETOOTH                              |");
+  replyLine("|----------------------------------------|----------------------------------------|");
+  replyLine("| Lss: USB status                        | LB / Lb: start / stop BLE (default on) |");
+  replyLine("| Lsa / Lsa<1-255>: decimation (1)       | Lbs: BLE status                        |");
+  replyLine("| Lsr: nominal USB row rate              | Lba / Lba<1-255>: decimation (1)       |");
+  replyLine("|  Bridge baud: 500000                   | Lbr: nominal BLE row rate              |");
+  replyLine("|                                        | Lbm<0-3>: mode (default 0, Fast)       |");
+  replyLine("|                                        |  1 LowPower, 2 LongRange, 3 Balanced   |");
+  replyLine("|                                        |  changing mode restarts active BLE     |");
+  replyLine("|                                        | Lbn<name>: name at next BLE start      |");
+  replyLine("|                                        |  1-21 ASCII; default BLESerialDevice   |");
+  replyLine("|                                        | Lbp<-24..9>: BLE power in dBm          |");
+  replyLine("|                                        | Lbpd: restore power for current mode   |");
+  replyLine("|========================================|========================================|");
+  replyLine("| Save settings with Ps to restore them at boot.                                  |");
+  replyLine("===================================================================================");
 }
 
-// Gain label for second stage gain index
-const char* stage2GainLabel(int8_t gain) {
-  switch (gain) {
-    case -1: return "disabled";
-    case 0:  return "1";
-    case 1:  return "1.5";
-    case 2:  return "2";
-    case 3:  return "3";
-    case 4:  return "4";
-    default: return "?";
-  }
+float nominalDrdyRate() {
+  return 500.0f / afe44xx_factor;
 }
 
-// Show Current Settings
-void showSettings() {
-  LOGln("================================================================================");
-  LOGln("Current Settings:");
-  LOGln("================================================================================");
-  LOGln("--General--");
-  LOGln("Running: %s | Data Display: %s", afe44xx_running ? "YES" : "NO", data_reporting ? "ON" : "OFF");
-  LOGln("Data Output: USB %s | BLE %s", (data_output_mask & DATA_OUT_SERIAL) ? "ON" : "OFF", (data_output_mask & DATA_OUT_BLE) ? "ON" : "OFF");
-  LOGln("Log Level: %d", logGetLevel());
-  LOGln("BLE: %s at boot (Lb), name %s (Ln), mode %s (Lm), power %s (Lt)", ble_en ? "ON" : "OFF", ble_name, bleModeName(ble_mode),
-        ble_pwr == BLE_PWR_AUTO ? "default of the mode" : (String(ble_pwr) + " dBm").c_str());
-  LOGln("BLE radio: %s%s, %lu bytes sent, %lu stall restarts", !ble_on ? "STOPPED" : ble.isConnected() ? "connected" : "ON (advertising)",
-        (ble_on && ble.isSubscribed()) ? ", subscribed" : "", (unsigned long)ble_bytes_sent, (unsigned long)ble_stall_restarts);
-  LOGln("Timing factor: %.2f", afe44xx_factor);
-  LOGln("Number of averages: %u", afe44xx_numAverage);
-  if (battery_available) LOGln("Battery: %.0f %%, %.2f V | Charge rate: %.1f %%/hr | Display: %s", (float)cell_percent, (float)cell_voltage, (float)charge_rate_percent_per_hour, display_available ? "yes" : "no");
-  else                   LOGln("Battery: not available | Display: %s", display_available ? "yes" : "no");
-  LOGln("Battery limits: low warning below %.0f %%, shutdown at %.0f %% or %.1f V after %lu s without USB host and without charging",
-        BATTERY_LOW_PERCENT, BATTERY_SHUTDOWN_PERCENT, BATTERY_SHUTDOWN_VOLT, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
-  LOGln("Sampling rate: %.1f S/s | Samples: %lu", samplingRate, static_cast<unsigned long>(sample_count));
-  LOGln("--Receiver--");
-  LOGln("Same Gain: %s", afe44xx_sameGain ? "On" : "Off");
-  LOGln("Stage 2 Gain LED1: %s", stage2GainLabel(afe44xx_stage2Gain1));
-  LOGln("Stage 2 Gain LED2: %s", stage2GainLabel(afe44xx_stage2Gain2));
-  LOGln("LED1 Cf: %d pF | Rf: %d kOhm", afe44xx_CF1, afe44xx_RF1);
-  LOGln("LED2 Cf: %d pF | Rf: %d kOhm", afe44xx_CF2, afe44xx_RF2);
-  LOGln("Lowpass edge frequency: %s Hz", (afe44xx_Fc == 0) ? "500" : "1000");
-  LOGln("Ambient background current: %d uA", afe44xx_CAmbient);
-  LOGln("--Transmitter--");
-  switch (afe44xx_txRefVoltage) {
-    case 0:  LOGln("TX ref Voltage: %.2f V", 0.75); break;
-    case 1:  LOGln("TX ref Voltage: %.2f V", 0.5);  break;
-    case 2:  LOGln("TX ref Voltage: %.2f V", 0.75); break;
-    case 3:  LOGln("TX ref Voltage: %.2f V", 1.0);  break;
-    default: LOGln("TX ref Voltage: unknown");      break;
-  }
-  if (afe44xx_range == 3) {
-    LOGln("Current range: Off");
+void printLink(bool usb) {
+  if (usb) {
+    replyLine("USB ready %u | queued %u | rows %lu | drops %lu | reply losses %lu | bytes accepted %lu | session resets %lu",
+              usbReady, unsigned(serial_output_buff.available()), (unsigned long)usbRows, (unsigned long)usbDrops,
+              (unsigned long)usbReplyLoss, (unsigned long)usbBytes, (unsigned long)usbSessions);
   } else {
-    // low range (1) is half of the high range (0, 2)
-    static const int highRange[4] = {150, 100, 150, 200};  // mA for ref voltage 0, 1, 2, 3
-    const int high = highRange[afe44xx_txRefVoltage & 3];
-    LOGln("Current range: %d mA", (afe44xx_range == 1) ? high / 2 : high);
-  }
-  LOGln("LED1 power: %u", afe44xx_led1Power);
-  LOGln("LED2 power: %u", afe44xx_led2Power);
-  LOGln("--I/O--");
-  LOGln("Tri State: %s | H Bridge: %s | Bypass ADC: %s", afe44xx_tristate ? "On" : "Off", afe44xx_hbridge ? "On" : "Off", afe44xx_bypassADC ? "On" : "Off");
-  LOGln("Power RX: %s TX: %s AFE: %s", afe44xx_powerRX ? "On" : "Off", afe44xx_powerTX ? "On" : "Off", afe44xx_powerAFE ? "On" : "Off");
-  LOGln("Alarm Pins: %u", afe44xx_alarmpins);
-  LOGln("--Diagnostics--");
-  afe44xx.readDiag(afe44xx_diag_status);
-  afe44xx.printDiag(afe44xx_diag_status);
-  LOGln("================================================================================");
-}
-
-/******************************************************************************************************/
-// Command Handlers
-/******************************************************************************************************/
-
-void processCommand(const char* input_buff, CommandSource source) {
-  if (input_buff == nullptr) return;
-
-  while (*input_buff == ' ' || *input_buff == '\t') {
-    input_buff++;
-  }
-
-  char command_buff[128];
-  size_t len = strnlen(input_buff, sizeof(command_buff) - 1U);
-  memcpy(command_buff, input_buff, len);
-  command_buff[len] = '\0';
-  while (len > 0U && (command_buff[len - 1U] == ' ' || command_buff[len - 1U] == '\t')) {
-    command_buff[--len] = '\0';
-  }
-
-  if (len == 0U) return;  // Empty command
-
-  active_command_source = source;
-
-  // Single-character commands
-  if (len == 1U) {
-    handleGeneralCommand(command_buff[0]);
-  }
-  // Parameter commands
-  else {
-    handleParameterCommand(command_buff);
+    replyLine("BLE %s | pending %u | library TX %u | rows %lu | drops %lu | reply losses %lu",
+              !ble_on ? "off" : ble.isSubscribed() ? "subscribed" : ble.isConnected() ? "connected" : "advertising",
+              unsigned(ble_output_buff.available()), unsigned(ble.getTxUsed()), (unsigned long)bleRows,
+              (unsigned long)bleDrops, (unsigned long)bleReplyLoss);
+    replyLine("Bytes accepted by BLESerial %lu | submitted %lu | stall recoveries %lu | library drops %lu",
+              (unsigned long)ble_bytes_sent, (unsigned long)ble.getBytesTx(), (unsigned long)ble_stall_restarts, (unsigned long)ble.getTxDrops());
   }
 }
 
-void handleGeneralCommand(char cmd) {
-  switch (cmd) {
-    case '?':  // Help
-      helpMenu();
-      break;
-
-    case 's':  // Show settings
-      showSettings();
-      break;
-
-    case 'a':  // Apply settings
-      applySettings();
-      LOGln("Settings applied");
-      break;
-
-    case 'h':  // Health check
-      {
-        const bool wasRunning = afe44xx_running;
-        if (wasRunning) { afe44xx_running = afe44xx.stop(); }
-        afe44xx.readDiag(afe44xx_diag_status);
-        afe44xx.printDiag(afe44xx_diag_status);
-        const bool ok = afe44xx.selfCheck();
-        if (wasRunning) { afe44xx_running = afe44xx.start(afe44xx_numAverage); }
-        LOGln("Self check: %s", ok ? "PASS" : "FAIL");
-      }
-      break;
-
-    case 'i':  // Print device info
-      LOGln("==Device Info==");
-      LOGln("");
-      LOGln("AFE--");
-      LOGln("  Running: %s", afe44xx_running ? "YES" : "NO");
-      LOGln("  PD alarm pin: %s", digitalRead(PDALARM_PIN) ? "HIGH" : "LOW");
-      LOGln("  LED alarm pin: %s", digitalRead(LEDALARM_PIN) ? "HIGH" : "LOW");
-      LOGln("  Diag end pin: %s", digitalRead(DIAGEND_PIN) ? "HIGH" : "LOW");
-
-      LOGln("");
-      LOGln("Routing--");
-      LOG("  Current command source/response destination: ");
-      LOGln("%s", active_command_source == CommandSource::Ble ? "BLE" : "USB Serial");
-      printDataOutputSettings();
-
-      LOGln("");
-      LOGln("USB Serial--");
-      LOG("  Connected: ");
-      LOGln("%s", static_cast<bool>(Serial) ? "YES" : "NO");
-      LOG("  Available for write: ");
-      LOGln("%d", Serial.availableForWrite());
-
-      LOGln("");
-      LOGln("BLE--");
-      LOG("  Connected: ");
-      LOGln("%s", (ble_on && ble.isConnected()) ? "YES" : "NO");
-      LOG("  Subscribed: ");
-      LOGln("%s", (ble_on && ble.isSubscribed()) ? "YES" : "NO");
-      LOG("  Pump mode: ");
-      LOGln("%s", ble.getPumpMode() == BLESerial::PumpMode::Task ? "Task" : "Polling");
-      LOG("  TX buffer free: ");
-      LOGln("%u", static_cast<unsigned>(ble.getTxFree()));
-      if (active_command_source == CommandSource::Ble) {
-        ble.printStats(ble);
-      } else {
-        ble.printStats(Serial);
-      }
-      break;
-
-    case 'r':  // Print all registers
-      afe44xx.dumpRegisters();
-      break;
-
-    case 't':  // Print status (diagnostics)
-      {
-        const bool wasRunning = afe44xx_running;
-        if (wasRunning) { afe44xx_running = afe44xx.stop(); }
-        afe44xx.readDiag(afe44xx_diag_status);
-        afe44xx.printDiag(afe44xx_diag_status);
-        if (wasRunning) { afe44xx_running = afe44xx.start(afe44xx_numAverage); }
-      }
-      break;
-
-    case 'p':  // Print timing registers
-      LOGln("==Timer Settings================================================================");
-      afe44xx.readTimers();
-      LOGln("================================================================================");
-      break;
-
-    case '(':  // Save settings snapshot
-      captureSettings(afe44xx_snapshot);
-      afe44xx_snapshot_valid = true;
-      LOGln("Settings saved to snapshot");
-      break;
-
-    case ')':  // Restore settings snapshot
-      if (!afe44xx_snapshot_valid) {
-        LOGln("No settings snapshot available");
-      } else {
-        restoreSettings(afe44xx_snapshot);
-        applySettings();
-        LOGln("Settings restored from snapshot");
-      }
-      break;
-
-    case 'w':  // Software reset
-      LOGln("Performing software reset...");
-      afe44xx.reset();
-      afe44xx_running = false;
-      LOGln("Reset complete. Use 'a' to apply settings and '>' to start.");
-      break;
-
-    case 'x':  // Reboot
-      LOGln("Rebooting...");
-      #ifdef ARDUINO_ARCH_ESP32
-        ESP.restart();
-      #else
-        LOGln("Reboot not supported on this platform");
-      #endif
-      break;
-
-    case 'c':  // Reset sample counter
-      sample_count = 0UL;
-      LOGln("Sample counter reset");
-      break;
-
-    case 'z':  // Toggle data display
-      data_reporting = !data_reporting;
-      if (data_reporting && data_output_mask == 0U) {
-        data_output_mask = DATA_OUT_ALL;
-      }
-      printDataOutputSettings();
-      break;
-
-    case '.':  // Toggle start/stop
-      if (afe44xx_running) {
-        afe44xx_running = afe44xx.stop();
-        LOGln("Stopped data acquisition");
-      } else {
-        afe44xx_running = afe44xx.start(afe44xx_numAverage);
-        LOGln("Started data acquisition with average of %u", afe44xx_numAverage);
-      }
-      break;
-
-    case '>':  // Start
-      afe44xx_running = afe44xx.start(afe44xx_numAverage);
-      LOGln("Started data acquisition with average of %u", afe44xx_numAverage);
-      break;
-
-    case '<':  // Stop
-      if (afe44xx_running) {
-        afe44xx_running = afe44xx.stop();
-        LOGln("Stopped data acquisition");
-      } else {
-        LOGln("Not running");
-      }
-      break;
-
-    default:
-      LOGln("Unknown command");
-      break;
-  }
+void printInfo() {
+  uint32_t edges, stamp;
+  snapshotDrdy(edges, stamp);
+  const auto panel = afePanelStatus();
+  replyLine("MediBrick AFE44XX %s | %s | uptime %lu s | wake cause %d", FIRMWARE_VERSION,
+            ARDUINO_BOARD, millis() / 1000UL, int(wakeCause));
+  replyLine("Boot profile %s | panel worker %s | AFE boot %s | BLE boot %s",
+            loadedProfile ? "saved" : "factory", panelWorkerStarted ? "started" : "failed",
+            bootAfeDefaults ? "factory fallback" : bootAfeReady ? "ready" : "failed", bootBleReady ? "started" : bleBootRequested ? "failed" : "disabled");
+  replyLine("Mode m%u | requested %s | running %s | A%u | AFE %s", measurementMode,
+            acquisitionRequested ? "yes" : "no", afe44xx_running ? "yes" : "no",
+            autostart, afeFailure ? afeFailure : afeReady ? "ready" : "unavailable");
+  if (haveSample) replyLine("Latest accepted sample %lu ms ago%s", millis() - lastSampleMs, sampleFresh(millis()) ? "" : " (stale)");
+  else replyLine("Latest accepted sample unavailable");
+  replyLine("DRDY %lu | accepted %lu | missed edges %lu | interrupted reads %lu",
+            (unsigned long)edges, (unsigned long)sample_count, (unsigned long)missedEdges, (unsigned long)interruptedReads);
+  replyLine("Nominal DRDY %.2f Hz | observed accepted %.2f Hz (at least 1 s window) | max read %lu us | max sample gap %lu us",
+            nominalDrdyRate(), samplingRate, (unsigned long)maxReadUs, (unsigned long)maxReadGapUs);
+  replyLine("Pin alarms PD %d LED %d DIAGEND %d | last diagnostic 0x%06lx",
+            digitalRead(PDALARM_PIN), digitalRead(LEDALARM_PIN), digitalRead(DIAGEND_PIN), (unsigned long)afe44xx_diag_status);
+  replyLine("I2C configured %lu Hz | active %lu Hz | restart %lu (%s)",
+            (unsigned long)panelHz, (unsigned long)panel.activeHz, (unsigned long)panel.recovered, panel.restartOk ? "OK" : "unavailable");
+  replyLine("Gauge %s | OLED %s | gauge errors %lu max %lu us | OLED errors %lu max %lu us | frame bytes %lu",
+            panel.gauge ? "ready" : "unavailable", !oledEnabled ? "off" : panel.oled ? "ready" : "unavailable",
+            (unsigned long)panel.gaugeErrors, (unsigned long)panel.maxGaugeUs, (unsigned long)panel.oledErrors,
+            (unsigned long)panel.maxOledUs, (unsigned long)panel.frameBytes);
+  if (panel.fresh && panel.voltage > 2.5f) replyLine("Battery %.0f%% %.2f V %+.1f%%/h", panel.percent, panel.voltage, panel.rate);
+  else replyLine("Battery %s", panel.fresh ? "absent" : panel.hadBattery ? "stale" : "unavailable");
+  replyLine("Automatic low-battery cutoff disabled (external power unsensed)");
+  if (priorSleepAttempted) replyLine("Previous shutdown: OLED off %u I2C closed %u AFE held down %u",
+                                     priorOledOff, priorBusClosed, priorAfeHeld);
+  replyLine("Free heap %lu bytes | minimum %lu bytes | diagnostic line drops %lu",
+            (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(), (unsigned long)(diagnostics.lost() + bleDiagnostics.lost()));
+  replyLine("Largest internal 8-bit heap block %lu bytes | foreground passes/s %lu",
+            (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            (unsigned long)loopsPerSecond);
+  printDataOutputSettings();
+  printLink(true);
+  printLink(false);
 }
 
-// Receiver (R), transmitter (T) and LED power (L) commands.
-// Commands set tmpStr to a response message which is printed at the end.
-void handleReceiverTransmitterCommand(const char* command) {
-  long tmpI;                            // int
-  int commandLen = strlen(command);     // length of command
-
-  if (commandLen < 2) {
-    snprintf(tmpStr, sizeof(tmpStr), "Command too short: %s chars. Check help with ?", command); LOGln("%s", tmpStr);
-    return;
-  }
-
-  switch (command[0]) {
-
-    // Check if first character is 'R' for Receiver Stage
-    case 'R': {
-      if (commandLen > 3) { // we have number
-        tmpI = strtol(&command[3], NULL, 10); // string is R | X | LEADnum |value
-      } else if (commandLen == 3) {
-        tmpI = 0;
-      } else {
-        snprintf(tmpStr, sizeof(tmpStr), "Command too short: %s chars. Check help with ?", command); LOGln("%s", tmpStr);
-        return;
-      }
-      switch (command[1]){
-        case 'g': { // set gain
-          if ( (tmpI < -1) || (tmpI>4)) {
-            snprintf(tmpStr, sizeof(tmpStr), "Stage 2 gain outside of range [-1..4]");
-          } else {
-            if (command[2] == '1') {
-              afe44xx_stage2Gain1 = tmpI;
-              if (afe44xx.setSecondStageGain(afe44xx_stage2Gain1, true, 1) == 0) {
-                snprintf(tmpStr, sizeof(tmpStr), "Stage 2 gain LED1 set to: %ld", tmpI);
-              } else {
-                snprintf(tmpStr, sizeof(tmpStr), "Error: Stage 2 gain LED1 could not be set to: %ld", tmpI);              
-              }
-            } else if (command[2] == '2') {
-              afe44xx_stage2Gain2 = tmpI;
-              if (afe44xx.setSecondStageGain(afe44xx_stage2Gain2, true, 2) == 2) {
-                snprintf(tmpStr, sizeof(tmpStr), "Stage 2 gain LED2 set to: %ld", tmpI);
-              } else {
-                snprintf(tmpStr, sizeof(tmpStr), "Error: Stage 2 gain LED2 could not be set to: %ld", tmpI);              
-              
-              }
-            } else {
-              strcpy(tmpStr, "Invalid LED number for command 'Rg'");
-            }
-          }
-          break;
-        }
-        case 'C': { // feedback capacitor
-          if ( (tmpI < 0) || (tmpI>275)) {
-            snprintf(tmpStr, sizeof(tmpStr), "Feedback capacitor outside of range [0..275]");
-          } else {
-            if (command[2] == '1') {
-              afe44xx_CF1 = tmpI;
-              if (afe44xx.setFirstStageFeedbackCapacitor(afe44xx_CF1,1) == 0) {
-                snprintf(tmpStr, sizeof(tmpStr), "Feedback capacitor LED1 set to: %ld", tmpI);
-              } else {
-                snprintf(tmpStr, sizeof(tmpStr), "Error: Feedback capacitor LED1 could not be set to: %ld", tmpI); 
-              }
-            } else if (command[2] == '2') {
-              afe44xx_CF2 = tmpI; 
-              if (afe44xx.setFirstStageFeedbackCapacitor(afe44xx_CF2,2) == 0) {
-                snprintf(tmpStr, sizeof(tmpStr), "Feedback capacitor LED2 set to: %ld", tmpI);
-              } else {
-                snprintf(tmpStr, sizeof(tmpStr), "Error: Feedback capacitor LED2 could not be set to: %ld", tmpI);
-              } 
-            } else {
-              strcpy(tmpStr, "Invalid LED number for command 'C'");
-            }
-          }
-          break;
-        }
-        case 'R': { // feedback resistor
-          if ( (tmpI < -1) || (tmpI>1000)) {
-            snprintf(tmpStr, sizeof(tmpStr), "Feedback resistor ouside of range [-1..1000]");
-          } else {
-            if (command[2] == '1') {
-                afe44xx_RF1 = tmpI;
-                if (afe44xx.setFirstStageFeedbackResistor(afe44xx_RF1,1)==0) {
-                  snprintf(tmpStr, sizeof(tmpStr), "Feedback resistor LED1 set to: %ld", tmpI);
-                } else {
-                  snprintf(tmpStr, sizeof(tmpStr), "Error: Feedback resistor LED1 could not be set to: %ld", tmpI);
-                }
-            } else if (command[2] == '2') {
-                afe44xx_RF2 = tmpI;
-                if (afe44xx.setFirstStageFeedbackResistor(afe44xx_RF2,2)==0) {
-                  snprintf(tmpStr, sizeof(tmpStr), "Feedback resistor LED2 set to: %ld", tmpI);
-                } else {
-                  snprintf(tmpStr, sizeof(tmpStr), "Error: Feedback resistor LED2 could not be set to: %ld", tmpI);
-                } 
-            } else {
-              strcpy(tmpStr, "Invalid LED number for command 'R'");
-            }
-          }
-          break;
-        }
-        case 'F': { 
-          if (command[2] == 'C') { // edge frequency of low pass filter
-            if ( (tmpI >= 0) && (tmpI<=1)) {
-              afe44xx_Fc = tmpI;
-              if (afe44xx.setFirstStageCutOffFrequency(afe44xx_Fc) == 0) {
-                snprintf(tmpStr, sizeof(tmpStr), "Edge frequency set to: %ld", tmpI);
-              } else {
-                snprintf(tmpStr, sizeof(tmpStr), "Error: Edge frequency could not be set to: %ld", tmpI);
-              }
-            } else {
-              snprintf(tmpStr, sizeof(tmpStr), "Edge frequency ouside of range [0,1]");
-            }
-          }
-          else if (command[2] == 'B') { // ambient bias current for photodiode 
-            if ( (tmpI >= 0) && (tmpI<=10)) {
-              afe44xx_CAmbient=tmpI;
-              if (afe44xx.setCancellationCurrent(afe44xx_CAmbient) == 0) {
-                snprintf(tmpStr, sizeof(tmpStr), "Ambient background current set to: %ld", tmpI);
-              } else {
-                snprintf(tmpStr, sizeof(tmpStr), "Error: Ambient background could not be set to: %ld", tmpI);
-              }
-            } else {
-              snprintf(tmpStr, sizeof(tmpStr), "Ambient background current outside of range");
-            }
-          }
-          break;
-        }
-        default: {
-          strcpy(tmpStr, "Invalid sub-command for 'R'");
-          break;
-        }
-      }
-      break; 
-    }
-
-    // Check if first character is 'T' for Transmitter Stage
-    case 'T': {
-      if (commandLen > 2) {
-        tmpI = strtol(&command[2], NULL, 10);
-      } else if (commandLen == 2) {
-        tmpI = 0;
-      } else {
-        snprintf(tmpStr, sizeof(tmpStr), "Command too short: %s chars. Check help with ?", command); LOGln("%s", tmpStr);
-        return;
-      }
-      switch (command[1]){
-        case 'V': { // reference voltage
-          if ( (tmpI >= 0) && (tmpI<=3)) {
-            afe44xx_txRefVoltage =  tmpI; 
-            if (afe44xx.setLEDdriver(afe44xx_txRefVoltage,afe44xx_range) == 0) {
-              snprintf(tmpStr, sizeof(tmpStr), "Reference voltage set to: %ld", tmpI);
-            } else {
-              snprintf(tmpStr, sizeof(tmpStr), "Error: Reference voltage could not be set to: %ld", tmpI);
-            }
-          } else {
-            snprintf(tmpStr, sizeof(tmpStr), "Reference voltage outside of range [0..3]");
-          }
-          break;
-        }
-        case 'C':{ // current range
-          if ( (tmpI >= 0) && (tmpI<=3)) {
-            afe44xx_range = tmpI;
-            if (afe44xx.setLEDdriver(afe44xx_txRefVoltage,afe44xx_range) == 0) {
-              snprintf(tmpStr, sizeof(tmpStr), "Current range set to: %ld", tmpI);
-            } else {
-              snprintf(tmpStr, sizeof(tmpStr), "Error: Current range could not be set to: %ld", tmpI);
-            }
-          } else {
-            snprintf(tmpStr, sizeof(tmpStr), "Current range outside of range [0..3]");
-          }
-          break;
-        }
-        default: {
-          strcpy(tmpStr, "Invalid sub-command for 'T'");
-          break;
-        }
-      }
-      break;
-    }
-
-    // Check if first character is 'L' for LED power
-    case 'L': {
-      if (commandLen > 3) {
-        tmpI = strtol(&command[3], NULL, 10);
-      } else if (commandLen == 3) {
-        tmpI = 0;
-      } else {
-        snprintf(tmpStr, sizeof(tmpStr), "Command too short: %s. Check help with ?", command); LOGln("%s", tmpStr);
-        return;
-      }
-      if (command[1] == 'P') {
-        if ( (tmpI < 0) || (tmpI>255)) {
-          snprintf(tmpStr, sizeof(tmpStr), "LED power range outside of range [0..255]");
-        } else {
-          switch (command[2]) {
-            case '1': { // LED1
-              afe44xx_led1Power =  tmpI;
-              afe44xx.setLEDpower(afe44xx_led1Power, 1);
-              snprintf(tmpStr, sizeof(tmpStr), "LED1 power set to: %ld", tmpI);
-              break;
-            }
-            case '2': { // LED2
-              afe44xx_led2Power =  tmpI;
-              afe44xx.setLEDpower(afe44xx_led2Power, 2);
-              snprintf(tmpStr, sizeof(tmpStr), "LED2 power set to: %ld", tmpI);
-              break;
-            }
-            default: {
-              strcpy(tmpStr, "Invalid LED number");
-              break;
-            }
-          }
-        }
-      } else {
-        strcpy(tmpStr, "Invalid sub-command for 'L'");
-      }
-      break;
-    }
-
-    default: {
-      snprintf(tmpStr, sizeof(tmpStr), "Unknown command: %s", command);
-      break;
-    }
-
-  }
-  LOGln("%s", tmpStr);
+bool parseInt(const char* text, long low, long high, long& value) {
+  if (!*text || isspace(static_cast<unsigned char>(*text))) return false;
+  errno = 0;
+  char* end;
+  value = strtol(text, &end, 10);
+  return end != text && !*end && errno != ERANGE && value >= low && value <= high;
 }
 
-void handleParameterCommand(const char* command) {
-  const size_t command_len = strlen(command);
-  const char cmd1 = command[0];
-  const char cmd2 = (command_len > 1U) ? command[1] : '\0';
-  const char* numeric_text = (cmd1 == 'l') ? &command[1] : &command[2];
-  char* numeric_end = nullptr;
-  const long value = strtol(numeric_text, &numeric_end, 10);
-  const bool numeric_valid =
-    numeric_text[0] != '\0' && numeric_end != numeric_text && *numeric_end == '\0';
+bool parseTiming(const char* text, float& value) {
+  if (!*text || isspace(static_cast<unsigned char>(*text))) return false;
+  errno = 0;
+  char* end;
+  value = strtof(text, &end);
+  return end != text && !*end && errno != ERANGE && value >= kMinTimingFactor && value <= kMaxTimingFactor;
+}
 
-  // BLE device name, kept as typed; applied at next boot
-  if (cmd1 == 'L' && cmd2 == 'n') {
-    const char* name = &command[2];
-    while (*name == ' ' || *name == '\t') name++;
-    const size_t n = strlen(name);
-    bool ok = n > 0U && n <= BLE_NAME_MAX;
-    for (size_t i = 0; ok && i < n; i++) ok = (name[i] >= 0x20 && name[i] < 0x7F);
-    if (!ok) {
-      LOGln("Usage: Ln<name>, 1..%u printable ASCII characters", static_cast<unsigned>(BLE_NAME_MAX));
-      return;
+bool startsWith(const char* command, const char* prefix) {
+  return strncmp(command, prefix, strlen(prefix)) == 0;
+}
+
+bool applyOptical(const AfeSettings& next) {
+  AfeSettings previous{};
+  captureSettings(previous);
+  const bool running = afe44xx_running;
+  restoreSettings(next);
+  const bool canRun = !next.bypassADC && next.powerAFE && next.powerRX && next.powerTX;
+  if (applySettings(running && canRun)) {
+    if (!canRun) acquisitionRequested = false;
+    return true;
+  }
+  restoreSettings(previous);
+  if (!applySettings(running)) afeFailure = "optical settings rollback failed";
+  return false;
+}
+
+HardwareOptionResult setHardwareOption(const char* option, AfeSettings& settings) {
+  if (!option[0] || option[1]) return HardwareOptionResult::Invalid;
+  for (const auto& entry : kHardwareOptions) {
+    if (option[0] != entry.on && option[0] != entry.off) continue;
+    const bool enabled = option[0] == entry.on;
+    auto& flag = settings.*entry.field;
+    if (flag == enabled) return HardwareOptionResult::Unchanged;
+    flag = enabled;
+    return HardwareOptionResult::Changed;
+  }
+  return HardwareOptionResult::Invalid;
+}
+
+bool handleOptical(const char* command) {
+  AfeSettings next{};
+  captureSettings(next);
+  long number;
+  auto integer = [&](size_t prefix, long lo, long hi) { return parseInt(command + prefix, lo, hi, number); };
+  bool valid = false;
+  if (startsWith(command, "Ma")) {
+    if ((valid = integer(2, 1, 16))) next.numAverage = number;
+  } else if (startsWith(command, "Mt")) {
+    valid = parseTiming(command + 2, next.factor);
+  } else if (startsWith(command, "Mp")) {
+    if ((valid = integer(2, 0, 7))) next.alarmpins = number;
+  } else if (startsWith(command, "RFC")) {
+    if ((valid = integer(3, 0, 1))) next.Fc = number;
+  } else if (startsWith(command, "RFB")) {
+    if ((valid = integer(3, 0, 10))) next.CAmbient = number;
+  } else if (startsWith(command, "TV")) {
+    if ((valid = integer(2, 0, 3))) next.txRefVoltage = number;
+  } else if (startsWith(command, "TC")) {
+    if ((valid = integer(2, 0, 3))) next.range = number;
+  } else if (startsWith(command, "Xt")) {
+    const auto result = setHardwareOption(command + 2, next);
+    if (result == HardwareOptionResult::Invalid) {
+      actionReply(false, "Use XtG/g, XtT/t, XtH/h, XtB/b, XtR/r, XtL/l, or XtA/a");
+      return true;
     }
-    strlcpy(ble_name, name, sizeof(ble_name));
-    LOGln("BLE name '%s', save with Ps; Lb then LB applies it now", ble_name);
-    return;
+    if (result == HardwareOptionResult::Unchanged) {
+      actionReply(true, "%s already selected", command);
+      return true;
+    }
+    valid = true;
+  } else if (startsWith(command, "Rg1") || startsWith(command, "Rg2")) {
+    if ((valid = integer(3, -1, 4))) (command[2] == '1' ? next.stage2Gain1 : next.stage2Gain2) = number;
+  } else if (startsWith(command, "RC1") || startsWith(command, "RC2")) {
+    if ((valid = integer(3, 0, 275))) (command[2] == '1' ? next.CF1 : next.CF2) = number;
+  } else if (startsWith(command, "RR1") || startsWith(command, "RR2")) {
+    if ((valid = integer(3, -1, 1000))) (command[2] == '1' ? next.RF1 : next.RF2) = number;
+  } else if (startsWith(command, "LP1") || startsWith(command, "LP2")) {
+    if ((valid = integer(3, 0, 255))) (command[2] == '1' ? next.led1Power : next.led2Power) = number;
+  } else {
+    return false;
   }
+  if (!valid) actionReply(false, "Invalid argument. See ? for supported ranges.");
+  else if (applyOptical(next)) actionReply(true, "Applied %s", command);
+  else actionReply(false, "AFE rejected the setting. See i for recovery status.");
+  return true;
+}
 
-  // BLE status of the library, printed on USB
-  if (cmd1 == 'L' && cmd2 == 'b' && command_len == 3U && command[2] == 's') {
-    if (ble_on) ble.printStats(Serial);
-    else        LOGln("BLE is stopped");
-    return;
-  }
-
-  // BLE stop / start now, the boot default is saved with Ps
-  if (cmd1 == 'L' && (cmd2 == 'b' || cmd2 == 'B') && command_len == 2U) {   // Lb: BLE stop, LB: BLE start now
-    ble_en = (cmd2 == 'B');
-    if (ble_en) {
-      bleStart();
-      LOGln(ble_on ? "BLE started as '%s', save with Ps to start it at boot" : "BLE start failed", ble_name);
+bool handleLink(const char* command) {
+  long value;
+  if (!strcmp(command, "LB") || !strcmp(command, "Lb")) {
+    ble_en = command[1] == 'B';
+    if (ble_en) bleStart();
+    else if (ble_on) scheduleAction(PendingAction::StopBle, active_command_source);
+    replyLine("BLE %s", ble_en ? ble_on ? "on" : "unavailable" : "stopping");
+  } else if (!strcmp(command, "Lss") || !strcmp(command, "Lbs")) {
+    printLink(command[1] == 's');
+  } else if (!strcmp(command, "Lsr") || !strcmp(command, "Lbr")) {
+    replyLine("Nominal %.2f rows/s from configured DRDY, before misses or drops",
+              nominalDrdyRate() / (command[1] == 's' ? usbFactor : bleFactor));
+  } else if (startsWith(command, "Lsa") || startsWith(command, "Lba")) {
+    auto& factor = command[1] == 's' ? usbFactor : bleFactor;
+    if (!command[3]) replyLine("%.3s%u", command, factor);
+    else if (parseInt(command + 3, 1, 255, value)) {
+      factor = value;
+      replyLine("%.3s%u", command, factor);
+    } else replyLine("Decimation must be 1-255");
+  } else if (startsWith(command, "Lbn")) {
+    const char* name = command + 3;
+    while (*name == ' ' || *name == '\t') ++name;
+    const size_t length = strlen(name);
+    if (!length || !std::all_of(name, name + length, [](char c) { return c >= 32 && c < 127; })) {
+      replyLine("Provide a printable ASCII BLE name");
     } else {
-      LOGln("BLE stopped, save with Ps to keep it off after a reboot");   // before the stop: this may be the reply to a BLE command
-      bleStop();
+      strlcpy(ble_name, name, sizeof ble_name);
+      replyLine("BLE name '%s'%s, applied at next BLE start", ble_name, length > BLE_NAME_MAX ? " (shortened)" : "");
     }
-    return;
-  }
-
-  // BLE mode, BLE is restarted if it runs
-  if (cmd1 == 'L' && cmd2 == 'm') {
-    if (!numeric_valid || value < 0 || value > 3) { LOGln("Usage: Lm0 Fast, Lm1 LowPower, Lm2 LongRange, Lm3 Balanced"); return; }
-    ble_mode = static_cast<uint8_t>(value);
-    LOGln("BLE mode = %s, %s", bleModeName(ble_mode), ble_on ? "BLE restarts" : "save with Ps");   // before the restart: this may be the reply to a BLE command
-    if (ble_on) { bleStop(); bleStart(); }
-    return;
-  }
-
-  // BLE transmit power
-  if (cmd1 == 'L' && cmd2 == 't') {
-    const bool auto_pwr = (command_len == 3U && command[2] == 'a');
-    if (!auto_pwr && (!numeric_valid || value < BLE_PWR_MIN || value > BLE_PWR_MAX)) {
-      LOGln("Usage: Lt<%d..%d dBm>, Lta = default power of the BLE mode", BLE_PWR_MIN, BLE_PWR_MAX);
-      return;
-    }
-    ble_pwr = auto_pwr ? BLE_PWR_AUTO : static_cast<int8_t>(value);
-    if (auto_pwr) LOGln("BLE power = default of the mode, %s", ble_on ? "BLE restarts" : "save with Ps");
-    else          LOGln("BLE power = %d dBm, %s", ble_pwr, ble_on ? "applied now" : "save with Ps");
-    if (ble_on && auto_pwr) { bleStop(); bleStart(); }
-    else if (ble_on)        ble.setPower(ble_pwr, PWR_ALL);
-    return;
-  }
-
-  // Data reporting output commands
-  if (cmd1 == 'z') {
-    if (command_len != 2U) {
-      LOGln("Data reporting commands must be exactly two characters");
-      return;
-    }
-    switch (cmd2) {
-      case 's':
-        data_output_mask &= static_cast<uint8_t>(~DATA_OUT_SERIAL);
-        break;
-
-      case 'b':
-        data_output_mask &= static_cast<uint8_t>(~DATA_OUT_BLE);
-        break;
-
-      case 'a':
-        data_output_mask = 0U;
-        break;
-
-      case 'S':
-        data_output_mask |= DATA_OUT_SERIAL;
-        data_reporting = true;
-        break;
-
-      case 'B':
-        data_output_mask |= DATA_OUT_BLE;
-        data_reporting = true;
-        break;
-
-      case 'A':
-        data_output_mask = DATA_OUT_ALL;
-        data_reporting = true;
-        break;
-
-      case 'z':  // print one sample
-        afe44xx.getData(irRawValue, redRawValue, irAmbientValue, redAmbientValue, irValue, redValue);
-        LOGln("IR: %ld\tRed: %ld\tIR_r: %ld\tRed_r: %ld\tIR_a: %ld\tRed_a: %ld",
-              (long)irValue, (long)redValue, (long)irRawValue, (long)redRawValue, (long)irAmbientValue, (long)redAmbientValue);
-        return;
-
-      default:
-        LOGln("Unknown data reporting command");
-        return;
-    }
-    if (data_output_mask == 0U) {
-      data_reporting = false;
-    }
-    printDataOutputSettings();
-    return;
-  }
-
-  // Log level commands
-  if (cmd1 == 'l') {
-    if (!numeric_valid || value < LOG_LEVEL_DEBUG || value > LOG_LEVEL_NONE) {
-      LOGln("Log level must be 0-5 (debug, info, warn, error, critical, none)");
-      return;
-    }
-    logSetLevel(static_cast<int>(value));
-    LOG("Log level set to: ");
-    LOGln("%ld", value);
-    return;
-  }
-
-  // Non-volatile preferences commands. These store the sketch settings,
-  // not raw AFE register snapshots.
-  if (cmd1 == 'P') {
-    if (command_len != 2U) {
-      LOGln("Preferences commands must be exactly two characters");
-      return;
-    }
-    switch (cmd2) {
-      case 's':  // Save preferences
-        savePreferencesProfile();
-        break;
-
-      case 'l':  // Load preferences
-        if (loadPreferencesProfile(true)) { applySettings(); }
-        break;
-
-      case 'c':  // Clear preferences
-        clearPreferencesProfile();
-        break;
-
-      case 'd':  // Display active preference profile
-        printPreferencesProfile();
-        break;
-
-      default:
-        LOGln("Unknown preferences command");
-        break;
-    }
-    return;
-  }
-
-  // Acquisition settings
-  if (cmd1 == 'M') {
-    switch (cmd2) {
-      case 'a': {  // number of averages
-        if (!numeric_valid || value < 1 || value > 16) {
-          LOGln("Number of averages out of range [1..16]");
-          return;
-        }
-        afe44xx_numAverage = static_cast<uint8_t>(value);
-        if (afe44xx_running) {
-          afe44xx_running = afe44xx.stop();
-          delay(10);
-          afe44xx_running = afe44xx.start(afe44xx_numAverage);
-          LOGln("Re-started data acquisition with average of %u", afe44xx_numAverage);
-        } else {
-          LOGln("System not running, number of averages set to: %u", afe44xx_numAverage);
-        }
-        return;
+  } else if (startsWith(command, "Lbm")) {
+    if (parseInt(command + 3, 0, 3, value)) {
+      const bool changed = ble_mode != value;
+      ble_mode = value;
+      if (ble_on && changed) scheduleAction(PendingAction::RestartBle, active_command_source);
+      replyLine("BLE mode %s%s", bleModeName(ble_mode), ble_on && changed ? ", restarting" : "");
+    } else replyLine("BLE mode must be 0-3");
+  } else if (startsWith(command, "Lbp")) {
+    const bool defaults = !strcmp(command, "Lbpd");
+    if (defaults || parseInt(command + 3, BLE_PWR_MIN, BLE_PWR_MAX, value)) {
+      const int8_t power = defaults ? BLE_PWR_AUTO : static_cast<int8_t>(value);
+      if (ble_on && power != ble_pwr) {
+        if (defaults) scheduleAction(PendingAction::RestartBle, active_command_source);
+        else ble.setPower(power, PWR_ALL);
       }
-      case 't': {  // timing factor
-        const float factor = static_cast<float>(atof(numeric_text));
-        if (numeric_text[0] == '\0' || factor < 0.1f || factor > 100.0f) {
-          LOGln("Timing factor out of valid range [0.1..100.0]");
-          return;
-        }
-        afe44xx_factor = factor;
-        if (afe44xx_running) {
-          afe44xx_running = afe44xx.stop();
-          afe44xx.setTimers(afe44xx_factor);
-          afe44xx_running = afe44xx.start(afe44xx_numAverage);
-          LOGln("Re-started data acquisition with timing factor of %.2f and averaging of %u", afe44xx_factor, afe44xx_numAverage);
-        } else {
-          afe44xx.setTimers(afe44xx_factor);
-          LOGln("System not running, timing factor set to: %.2f", afe44xx_factor);
-        }
-        return;
-      }
-      case 'p': {  // alarm pins
-        if (!numeric_valid || value < 0 || value > 7) {
-          LOGln("Alarm pins out of valid range [0..7]");
-          return;
-        }
-        afe44xx_alarmpins = static_cast<uint8_t>(value);
-        if (afe44xx.setAlarmpins(afe44xx_alarmpins) == 0) {
-          LOGln("Alarm pins: %u", afe44xx_alarmpins);
-        } else {
-          LOGln("Error: Alarm pins could not be set to: %u", afe44xx_alarmpins);
-        }
-        return;
-      }
-      default:
-        LOGln("Unknown acquisition command");
-        return;
-    }
-  }
-
-  // Hardware toggles
-  if (cmd1 == 'X') {
-    if (cmd2 != 't' || !numeric_valid || value < 1 || value > 7) {
-      LOGln("Toggle command must be Xt1-Xt7");
-      return;
-    }
-    switch (value) {
-      case 1:
-        afe44xx_sameGain = !afe44xx_sameGain;
-        if (afe44xx.setSameGain(afe44xx_sameGain) == 0) {
-          LOGln("Same gain: %s", afe44xx_sameGain ? "On" : "Off");
-        } else {
-          LOGln("Error: Same gain could not be set to: %s", afe44xx_sameGain ? "On" : "Off");
-        }
-        break;
-      case 2:
-        afe44xx_tristate = !afe44xx_tristate;
-        afe44xx.setTristate(afe44xx_tristate);
-        LOGln("Tri State: %s", afe44xx_tristate ? "On" : "Off");
-        break;
-      case 3:
-        afe44xx_hbridge = !afe44xx_hbridge;
-        afe44xx.setHbridge(afe44xx_hbridge);
-        LOGln("H bridge: %s", afe44xx_hbridge ? "On" : "Off");
-        break;
-      case 4:
-        afe44xx_bypassADC = !afe44xx_bypassADC;
-        afe44xx.bypassADC(afe44xx_bypassADC);
-        LOGln("Bypass ADC: %s", afe44xx_bypassADC ? "On" : "Off");
-        break;
-      case 5:
-        afe44xx_powerRX = !afe44xx_powerRX;
-        afe44xx.setPowerRX(afe44xx_powerRX);
-        LOGln("Power RX: %s", afe44xx_powerRX ? "On" : "Off");
-        break;
-      case 6:
-        afe44xx_powerTX = !afe44xx_powerTX;
-        afe44xx.setPowerTX(afe44xx_powerTX);
-        LOGln("Power TX: %s", afe44xx_powerTX ? "On" : "Off");
-        break;
-      case 7:
-        afe44xx_powerAFE = !afe44xx_powerAFE;
-        afe44xx.setPowerAFE(afe44xx_powerAFE);
-        LOGln("Power AFE: %s", afe44xx_powerAFE ? "On" : "Off");
-        break;
-    }
-    return;
-  }
-
-  // Receiver, transmitter and LED power
-  if (cmd1 == 'R' || cmd1 == 'T' || cmd1 == 'L') {
-    handleReceiverTransmitterCommand(command);
-    return;
-  }
-
-  LOGln("Unknown command");
+      ble_pwr = power;
+      if (defaults) replyLine("BLE mode default power");
+      else replyLine("BLE power %d dBm", ble_pwr);
+    } else replyLine("Use Lbp<-24..9> or Lbpd");
+  } else if (!strcmp(command, "Li") || !strcmp(command, "LI") || !strcmp(command, "Lir")) {
+    const bool restart = command[2] == 'r';
+    if (!restart) panelHz = command[1] == 'i' ? 100000 : 400000;
+    configureAfePanel(panelHz, oledEnabled, panelContrast, restart);
+    replyLine("Panel I2C requested at %lu Hz. See i for result.", (unsigned long)panelHz);
+  } else return false;
+  return true;
 }
 
+void command(const char* text) {
+  long value;
+  if (!strcmp(text, "?")) helpMenu();
+  else if (!strcmp(text, "H")) {
+    if (const auto* header = opticalHeader(measurementMode)) {
+      replyLine("%s", header);
+      if (measurementMode >= 2) replyLine("Columns after red_counts are present once per new valid beat");
+    } else replyLine("No telemetry fields in m0");
+  } else if (!strcmp(text, "i")) printInfo();
+  else if (!strcmp(text, "s")) printProfile(currentProfile());
+  else if (!strcmp(text, "P")) {
+    if (!afe44xx_running || !sampleFresh(millis())) replyLine("Optical sample %s", haveSample ? "stale" : "unavailable");
+    else replyLine("%lu,%ld,%ld,%ld,%ld,%ld,%ld", (unsigned long)sampleTimestampUs, long(irValue), long(redValue),
+                   long(irAmbientValue), long(redAmbientValue), long(irRawValue), long(redRawValue));
+  } else if (!strcmp(text, "Ps")) {
+    const bool saved = savePreferencesProfile();
+    actionReply(saved, "%s", saved ? "Saved verified profile" : "Profile save failed");
+  } else if (!strcmp(text, "Pl") || !strcmp(text, "Pd")) {
+    AfeProfile profile{};
+    const auto result = readPreferencesProfile(profile);
+    if (result == ProfileRead::Missing || result == ProfileRead::Invalid)
+      replyLine("%s saved profile", result == ProfileRead::Missing ? "No" : "Invalid or unsupported");
+    else if (text[1] == 'l') {
+      const bool ok = applyProfile(profile);
+      actionReply(ok, "%s", ok ? "Profile applied" : "Profile apply failed. See i.");
+    }
+    else {
+      replyLine("%s", result == ProfileRead::Legacy ? "Migrated schema 1 profile in RAM" : "Saved schema 2 profile");
+      printProfile(profile);
+    }
+  } else if (!strcmp(text, "Pr")) {
+    const bool ok = applyProfile(factoryProfile);
+    actionReply(ok, "%s", ok ? "Factory settings applied in RAM" : "Factory settings apply failed");
+  } else if (!strcmp(text, "Pc")) {
+    const bool ok = clearPreferencesProfile();
+    actionReply(ok, "%s", ok ? "Saved settings cleared" : "Clear failed");
+  }
+  else if (!strcmp(text, "(")) {
+    captureSettings(afe44xx_snapshot);
+    afe44xx_snapshot_valid = true;
+    replyLine("Optical settings saved in RAM");
+  } else if (!strcmp(text, ")")) {
+    replyLine("%s", !afe44xx_snapshot_valid ? "No optical snapshot" :
+              applyOptical(afe44xx_snapshot) ? "Optical settings restored" : "Restore failed");
+  } else if (!strcmp(text, "m")) {
+    const char* const names[] = {"Off", "Optical", "Optical + AC/DC", "Optical + AC/DC + interval"};
+    replyLine("m%u (%s)", measurementMode, names[measurementMode]);
+  }
+  else if (text[0] == 'm') {
+    if (!parseInt(text + 1, 0, kLastMeasurementMode, value)) replyLine("Use m0-m3");
+    else {
+      if (measurementMode >= 2 && value < 2) {
+        pulse.reset();
+        usbBeatPending = bleBeatPending = false;
+      }
+      measurementMode = value;
+      if (!value) { acquisitionRequested = false; stopAcquisition(); }
+      else { acquisitionRequested = true; startAcquisition(); }
+      replyLine("m%u | %s", measurementMode, !value ? "Off" : afe44xx_running ? "running" : "AFE unavailable");
+    }
+  } else if (!strcmp(text, "A")) replyLine("A%u", autostart);
+  else if (!strcmp(text, "A0") || !strcmp(text, "A1")) {
+    autostart = text[1] == '1';
+    replyLine("A%u", autostart);
+  } else if ((!strcmp(text, ".") && afe44xx_running) || !strcmp(text, "<")) {
+    acquisitionRequested = false;
+    stopAcquisition();
+    actionReply(true, "Acquisition paused");
+  } else if (!strcmp(text, ".") || !strcmp(text, ">")) {
+    if (!measurementMode) replyLine("Select m1, m2 or m3 first");
+    else {
+      acquisitionRequested = true;
+      if (!afeReady) afeReady = configureAfe();
+      const bool ok = startAcquisition();
+      actionReply(ok, "%s", ok ? "Acquisition running" : "AFE start failed. See i.");
+    }
+  } else if (!strcmp(text, "z")) {
+    if (!data_output_mask) data_output_mask = DATA_OUT_ALL;
+    data_reporting = !data_reporting;
+    printDataOutputSettings();
+  } else if (text[0] == 'z' && text[1] && !text[2] && strchr("SsBbAa", text[1])) {
+    const uint8_t links = strchr("Ss", text[1]) ? DATA_OUT_SERIAL : strchr("Bb", text[1]) ? DATA_OUT_BLE : DATA_OUT_ALL;
+    if (isupper(text[1])) { data_output_mask |= links; data_reporting = true; }
+    else { data_output_mask &= ~links; if (!data_output_mask) data_reporting = false; }
+    printDataOutputSettings();
+  } else if (!strcmp(text, "l")) replyLine("l%d", logGetLevel());
+  else if (text[0] == 'l') {
+    if (parseInt(text + 1, 0, 5, value)) { logSetLevel(value); replyLine("l%ld", value); }
+    else replyLine("Use l0-l5");
+  } else if (!strcmp(text, "O") || !strcmp(text, "o") || startsWith(text, "Oc")) {
+    if (text[1] == 'c' && text[2] && !parseInt(text + 2, 0, 255, value)) { replyLine("Use Oc0-Oc255"); return; }
+    if (text[1] == 'c' && text[2]) panelContrast = value;
+    else if (!text[1]) oledEnabled = text[0] == 'O';
+    configureAfePanel(panelHz, oledEnabled, panelContrast);
+    replyLine("OLED %s, contrast %u", oledEnabled ? "requested on" : "requested off", panelContrast);
+  } else if (!strcmp(text, "a")) replyLine("%s", applySettings(afe44xx_running) ? "Settings applied" : "AFE apply failed");
+  else if (!strcmp(text, "w")) {
+    acquisitionRequested = false;
+    stopAcquisition();
+    afe44xx.reset();
+    replyLine("%s", applySettings(false) ? "AFE reset and paused" : "AFE reset failed");
+  } else if (!strcmp(text, "r") || !strcmp(text, "p")) {
+    const uint8_t last = text[0] == 'p' ? PRPCOUNT : DIAG;
+    const bool run = afe44xx_running;
+    stopAcquisition();
+    for (uint8_t reg = 0x01; reg <= last; ++reg)
+      replyLine("0x%02x 0x%06lx", reg, (unsigned long)readAfeRegister(reg));
+    if (run) startAcquisition();
+  } else if (!strcmp(text, "t") || !strcmp(text, "h")) {
+    const bool run = afe44xx_running;
+    stopAcquisition();
+    afe44xx.readDiag(afe44xx_diag_status);
+    replyLine("Diagnostic register 0x%06lx", (unsigned long)afe44xx_diag_status);
+    if (run) startAcquisition();
+    if (text[0] == 'h') replyLine("SPI timing readback %s",
+        readAfeRegister(PRPCOUNT) == uint32_t(afe44xx_factor * 8000.0) - 1 ? "PASS" : "FAIL");
+  } else if (!strcmp(text, "c")) {
+    sample_count = rateCount = missedEdges = interruptedReads = maxReadUs = maxReadGapUs = 0;
+    rateWindowUs = micros();
+    replyLine("Sample counters reset");
+  } else if (!strcmp(text, "x")) {
+    actionReply(true, "Rebooting");
+    scheduleAction(PendingAction::Reboot, active_command_source);
+  } else if (!handleLink(text) && !handleOptical(text)) replyLine("Unknown command. See ?");
+}
+
+void serviceCommand(Stream& input, LineReader<128>& reader, CommandSource source) {
+  using Result = LineReader<128>::Result;
+  char text[128];
+  const auto result = reader.pollResult(input, text, sizeof text, 64);
+  if (result == Result::Pending) return;
+  active_command_source = source;
+  reply.reset();
+  if (result == Result::Rejected) replyLine("Invalid or oversized command");
+  else {
+    char* first = text;
+    while (*first == ' ' || *first == '\t') ++first;
+    char* end = first + strlen(first);
+    while (end > first && (end[-1] == ' ' || end[-1] == '\t')) {
+      --end;
+      *end = '\0';
+    }
+    if (*first) command(first);
+  }
+  if (source == CommandSource::Ble) {
+    if (!reply.enqueue(ble_output_buff)) ++bleReplyLoss;
+  } else if (!reply.enqueue(serial_output_buff)) ++usbReplyLoss;
+}
+
+void updatePanel(uint32_t now) {
+  const auto scan = afePanelStatus();
+  const bool validBattery = scan.fresh && scan.voltage > 2.5f;
+  const bool low = validBattery && scan.percent < BATTERY_LOW_PERCENT;
+  static bool warned = false;
+  if (low && !warned) LOGW("Low battery: %.0f%%", scan.percent);
+  warned = low;
+
+  AfePanelView view{};
+  view.batteryPage = batteryPage;
+  const bool sleepPrompt = pendingAction == PendingAction::Sleep ||
+      (!buttonIgnoreRelease && buttonState == LOW && now - buttonPressedMs >= BUTTON_LONG_PRESS_MS);
+  if (sleepPrompt) {
+    view.batteryPage = false;
+    snprintf(view.lines[0], sizeof view.lines[0], "%s", buttonState == LOW ? "Release button" : "Going to sleep");
+    snprintf(view.lines[1], sizeof view.lines[1], "%s", buttonState == LOW ? "to go to sleep" : "Press button to wake");
+  } else {
+    const bool fresh = sampleFresh(now);
+    const char* run = !measurementMode ? "OFF" : !afeReady ? "ERR" :
+        !afe44xx_running ? acquisitionRequested ? "ERR" : "PAUSE" : fresh ? "RUN" : haveSample ? "STALE" :
+        now - startMs > 1000 ? "ERR" : "WAIT";
+    const char mode[] = {'m', char('0' + measurementMode), '\0'};
+    MediBrickPanel::statusHeader(view.lines[0], mode, run, validBattery, scan.percent);
+    MediBrickPanel::statusLinks(view.lines[1], usbReady,
+        !ble_on ? "OFF" : ble.isSubscribed() ? "LINK" : ble.isConnected() ? "CONN" : "ADV");
+    snprintf(view.lines[2], sizeof view.lines[2], "AFE %s", afeReady ? run : "ERR");
+    if (low) snprintf(view.lines[3], sizeof view.lines[3], "LOW BAT");
+    else if (fresh) snprintf(view.lines[3], sizeof view.lines[3], "IR %ld R %ld", long(irValue), long(redValue));
+  }
+  setAfePanelView(view);
+}
+
+void serviceButton(uint32_t now) {
+  const int reading = digitalRead(BUTTON_PIN);
+  if (reading != buttonRaw) { buttonRaw = reading; buttonChangedMs = now; }
+  if (buttonState == buttonRaw || now - buttonChangedMs < BUTTON_DEBOUNCE_MS) return;
+  buttonState = buttonRaw;
+  if (buttonState == LOW) { buttonPressedMs = now; return; }
+  if (buttonIgnoreRelease) { buttonIgnoreRelease = false; return; }
+  if (now - buttonPressedMs >= BUTTON_LONG_PRESS_MS) scheduleAction(PendingAction::Sleep, CommandSource::UsbSerial);
+  else batteryPage = !batteryPage;
+  updatePanel(now);
+}
+
+bool holdLow(int pin) {
+  digitalWrite(pin, LOW);
+  return gpio_hold_en(static_cast<gpio_num_t>(pin)) == ESP_OK;
+}
+
+void finishSleep(const AfePanelStatus& panel) {
+  priorSleepAttempted = true;
+  priorOledOff = panel.stopped && panel.sleepAcknowledged;
+  priorBusClosed = panel.stopped && panel.busClosed;
+  digitalWrite(PWDN_PIN, LOW);
+  priorAfeHeld = holdLow(PWDN_PIN);
+  if (priorBusClosed) {
+    pinMode(SDA, INPUT);
+    pinMode(SCL, INPUT);
+#ifdef PIN_I2C_POWER
+    holdLow(PIN_I2C_POWER);
+#endif
+  }
+#ifdef NEOPIXEL_POWER
+  holdLow(NEOPIXEL_POWER);
+#endif
+  gpio_deep_sleep_hold_en();
+  esp_deep_sleep_start();
+}
+
+bool armButtonWake() {
+  const auto pin = static_cast<gpio_num_t>(BUTTON_PIN);
+  if (digitalRead(BUTTON_PIN) == LOW || rtc_gpio_init(pin) != ESP_OK) return false;
+  if (rtc_gpio_set_direction(pin, RTC_GPIO_MODE_INPUT_ONLY) == ESP_OK &&
+      rtc_gpio_pulldown_dis(pin) == ESP_OK && rtc_gpio_pullup_en(pin) == ESP_OK &&
+      esp_sleep_enable_ext0_wakeup(pin, 0) == ESP_OK) return true;
+  rtc_gpio_deinit(pin);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  return false;
+}
+
+// Drain the issuing link before changing BLE or shutting down. Cap waits so
+// an absent or backpressured host cannot prevent the transition indefinitely.
+void serviceAction(uint32_t now) {
+  if (pendingAction == PendingAction::None) return;
+  if (!actionStarted) {
+    const bool pendingReply = actionSource == CommandSource::Ble ?
+        ble_output_buff.available() || (ble_on && ble.getTxUsed()) :
+        usbReady && serial_output_buff.available();
+    if (pendingReply && now - actionMs < 225) return;
+    if (pendingAction == PendingAction::Sleep && !armButtonWake()) {
+      pendingAction = PendingAction::None;
+      LOGW("Sleep canceled: wake input active or setup failed");
+      return;
+    }
+    if (ble_on && ble.isConnected()) {
+      bleClosingPeer = true;
+      ble.disconnectClient();
+    }
+    if (pendingAction == PendingAction::Sleep || pendingAction == PendingAction::Reboot) {
+      resumeAcquisition = afe44xx_running;
+      resumeReporting = data_reporting;
+      resumeBle = ble_on;
+      data_reporting = false;
+      stopAcquisition();
+      stopAfePanel();
+    }
+    actionStarted = true;
+    actionMs = now;
+  }
+  if (ble_on && ble.isConnected() && now - actionMs < 250) return;
+  if (ble_on) {
+    ble.end();
+    ble_on = bleClosingPeer = false;
+    ble_lr.reset();
+    ble_output_buff.clear();
+  }
+  if (pendingAction == PendingAction::RestartBle) bleStart();
+  else if (pendingAction == PendingAction::Sleep || pendingAction == PendingAction::Reboot) {
+    const auto panel = afePanelStatus();
+    if (!panel.stopped && now - actionMs < 500) return;
+    if (pendingAction == PendingAction::Sleep) {
+      if (rtc_gpio_get_level(static_cast<gpio_num_t>(BUTTON_PIN)) != 0) finishSleep(panel);
+      esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT0);
+      rtc_gpio_deinit(static_cast<gpio_num_t>(BUTTON_PIN));
+      pinMode(BUTTON_PIN, INPUT_PULLUP);
+      buttonRaw = buttonState = digitalRead(BUTTON_PIN);
+      buttonIgnoreRelease = buttonState == LOW;
+      buttonChangedMs = now;
+      if (panel.stopped && panelWorkerStarted) panelWorkerStarted = startAfePanel();
+      if (resumeAcquisition) startAcquisition();
+      data_reporting = resumeReporting;
+      if (resumeBle) bleStart();
+      LOGW("Sleep canceled: wake button pressed during shutdown");
+    } else {
+      digitalWrite(PWDN_PIN, LOW);
+      ESP.restart();
+    }
+  }
+  pendingAction = PendingAction::None;
+}
+
+void setup() {
+  Serial.begin(BAUDRATE);
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+  #if ARDUINO_USB_MODE == 1
+  Serial.setTxTimeoutMs(0);
+  #else
+  USB.onEvent(ARDUINO_USB_STARTED_EVENT, [](void*, esp_event_base_t, int32_t, void*) { ++usbMounts; });
+  #endif
+#endif
+  logSetLevel(LOG_LEVEL);
+  logSetOutput(diagnostics);
+
+  wakeCause = esp_sleep_get_wakeup_cause();
+  gpio_deep_sleep_hold_dis();
+  gpio_hold_dis(static_cast<gpio_num_t>(PWDN_PIN));
+#ifdef PIN_I2C_POWER
+  gpio_hold_dis(static_cast<gpio_num_t>(PIN_I2C_POWER));
+  pinMode(PIN_I2C_POWER, OUTPUT);
+  digitalWrite(PIN_I2C_POWER, HIGH);
+  delay(5);
+#endif
+#ifdef NEOPIXEL_POWER
+  gpio_hold_dis(static_cast<gpio_num_t>(NEOPIXEL_POWER));
+  pinMode(NEOPIXEL_POWER, OUTPUT);
+  digitalWrite(NEOPIXEL_POWER, LOW);
+#endif
+  rtc_gpio_deinit(static_cast<gpio_num_t>(BUTTON_PIN));
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  buttonRaw = buttonState = digitalRead(BUTTON_PIN);
+  buttonIgnoreRelease = buttonState == LOW;
+  pinMode(RESET_PIN, OUTPUT);
+  digitalWrite(RESET_PIN, HIGH);
+  pinMode(PDALARM_PIN, INPUT);
+  pinMode(LEDALARM_PIN, INPUT);
+  pinMode(DIAGEND_PIN, INPUT);
+
+  factoryProfile = currentProfile();
+  AfeProfile profile{};
+  const auto input = readPreferencesProfile(profile);
+  loadedProfile = input == ProfileRead::Legacy || input == ProfileRead::Current;
+  if (loadedProfile) useProfile(profile);
+  configureAfePanel(panelHz, oledEnabled, panelContrast);
+  panelWorkerStarted = startAfePanel();
+
+  afe44xx.begin();
+  afe44xx.reset();
+  afeReady = configureAfe();
+  if (!afeReady && loadedProfile) {
+    // Preserve working peripheral settings while restoring the AFE defaults.
+    restoreSettings(factoryProfile.afe);
+    afe44xx.reset();
+    afeReady = configureAfe();
+    bootAfeDefaults = afeReady;
+  }
+  bootAfeReady = afeReady;
+  acquisitionRequested = autostart && measurementMode;
+  if (acquisitionRequested && afeReady) startAcquisition();
+
+  ble.setDiagnosticOutput(bleDiagnostics);
+  ble.setOnClientConnect([](const std::string&) { ++bleEvents; });
+  ble.setOnClientDisconnect([](const std::string&, uint16_t) {
+    staleBleBytes = ble.getRxUsed();
+    ++bleDisconnects;
+    ++bleEvents;
+  });
+  ble.setOnSubscribeChanged([](bool subscribed) {
+    if (!subscribed) staleBleBytes = ble.getRxUsed();
+    ++bleEvents;
+  });
+  bleBootRequested = ble_en;
+  if (ble_en) bleStart();
+  bootBleReady = ble_on;
+  LOGI("MediBrick AFE44XX %s ready. Type ? for help.", FIRMWARE_VERSION);
+}
+
+void loop() {
+  acquire();
+  const uint32_t now = millis();
+  ++loopCount;
+  if (now - loopSampleMs >= 1000) {
+    loopsPerSecond = uint64_t(loopCount) * 1000 / (now - loopSampleMs);
+    loopCount = 0;
+    loopSampleMs = now;
+  }
+  serviceUsb(now);
+  serviceBle(now);
+  if (pendingAction == PendingAction::None) serviceButton(now);
+  if (pendingAction == PendingAction::None) {
+    if (usbReady) serviceCommand(Serial, serial_lr, CommandSource::UsbSerial);
+    if (pendingAction == PendingAction::None && ble_on && !bleClosingPeer && ble.isSubscribed() &&
+        handledBleEvents == bleEvents.load()) serviceCommand(ble, ble_lr, CommandSource::Ble);
+  }
+  if (usbReady) {
+    diagnostics.drain(serial_output_buff);
+    bleDiagnostics.drain(serial_output_buff);
+  }
+  drainOutput();
+  if (now - lastPanelViewMs >= 200) {
+    lastPanelViewMs = now;
+    updatePanel(now);
+  }
+  serviceAction(now);
+  if (!afe44xx_running && !usbReady && (!ble_on || !ble.isSubscribed())) vTaskDelay(1);
+}

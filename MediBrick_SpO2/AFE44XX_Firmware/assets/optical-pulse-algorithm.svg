@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 1174" width="1040" height="1174" role="img" aria-labelledby="title description">
+  <title id="title">How the firmware extracts a beat from the optical signals</title>
+  <desc id="description">Four schematic panels. Four asymmetric light-intensity pulses ride on a curved baseline. The rolling buffer keeps 416 paired entries. The IR trough detector switches from tracking a high to tracking a minimum after a threshold fall, then confirms the minimum on a threshold recovery. The preceding IR maximum is selected between consecutive IR troughs. Red maxima and minima are selected independently inside windows centered on the IR extrema.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1l6 3-6 3" fill="none" stroke="#425773" stroke-width="1.4"/>
+    </marker>
+    <style>
+      text { font-family: system-ui, sans-serif; fill: #172b45; }
+      .heading { font-size: 28px; font-weight: 750; }
+      .section { font-size: 20px; font-weight: 730; }
+      .label { font-size: 15px; font-weight: 650; }
+      .note { font-size: 15px; fill: #425773; }
+      .axis { font-size: 14px; fill: #425773; }
+      .ir-text { fill: #145b91; }
+      .red-text { fill: #a63b30; }
+      .panel { fill: #fff; stroke: #c7d4e3; }
+      .grid { fill: none; stroke: #a4b5ca; stroke-width: 1.1; stroke-dasharray: 4 5; }
+      .ir { fill: none; stroke: #145b91; stroke-width: 3.5; stroke-linecap: round; }
+      .red { fill: none; stroke: #a63b30; stroke-width: 3.5; stroke-linecap: round; }
+      .baseline { fill: none; stroke: #456a55; stroke-width: 2.4; stroke-dasharray: 8 6; }
+      .measure { fill: none; stroke: #425773; stroke-width: 1.4; marker-start: url(#arrow); marker-end: url(#arrow); }
+      .leader { fill: none; stroke: #6b829b; stroke-width: 1.3; }
+      .dot { stroke: #fff; stroke-width: 2; }
+      .ir-dot { fill: #145b91; }
+      .red-dot { fill: #a63b30; }
+    </style>
+  </defs>
+
+  <rect width="1040" height="1174" rx="16" fill="#f1f5fa"/>
+  <text x="46" y="45" class="heading">Optical pulse extraction</text>
+  <text x="46" y="71" class="note">Schematic signals in detected-light polarity. The pulse shape and amplitudes are illustrative.</text>
+
+  <rect x="35" y="94" width="970" height="273" rx="12" class="panel"/>
+  <text x="57" y="124" class="section">1. Track the wandering baseline across several pulses</text>
+  <path d="M583 148h27" class="ir"/>
+  <text x="621" y="153" class="note">IR intensity</text>
+  <path d="M759 148h27" class="baseline"/>
+  <text x="797" y="153" class="note">2 s low-pass baseline</text>
+  <text x="57" y="196" class="label ir-text">More light</text>
+  <text x="57" y="247" class="label ir-text">Less light</text>
+  <path d="M145 246v-65" class="leader" marker-end="url(#arrow)"/>
+  <path d="M171 202 C199 201 206 195 222 193 C252 189 252 249 277 251 C298 253 304 224 321 225 C335 226 335 235 347 230 C361 224 370 199 400 184
+           C429 169 429 232 456 232 C477 232 485 203 502 201 C516 200 514 214 528 211 C543 208 558 176 582 179
+           C613 181 611 238 636 243 C657 247 667 217 683 219 C698 221 699 233 712 230 C732 225 741 194 768 201
+           C796 207 795 261 821 263 C842 265 852 239 869 239 C882 239 882 250 897 244 C913 238 928 208 955 199" class="ir"/>
+  <path d="M171 222 C250 232 305 225 380 212 S515 191 584 204 S729 242 819 239 S915 227 955 222" class="baseline"/>
+  <path d="M171 279h785" class="leader" marker-end="url(#arrow)"/>
+  <text x="951" y="274" text-anchor="end" class="axis">Time</text>
+  <text x="57" y="315" class="label">Rolling buffer</text>
+  <rect x="171" y="294" width="785" height="30" rx="5" fill="#e7eff8" stroke="#bdcedf"/>
+  <path d="M302 294v30m131-30v30m131-30v30m131-30v30m131-30v30" stroke="#bdcedf"/>
+  <text x="185" y="315" class="axis">Oldest retained</text>
+  <text x="932" y="315" text-anchor="end" class="axis">Newest</text>
+  <text x="171" y="345" class="note">416 entries ≈ 4.16 s at 100 Hz. Each holds time, centered IR and red, and both baselines.</text>
+
+  <rect x="35" y="384" width="970" height="261" rx="12" class="panel"/>
+  <text x="57" y="414" class="section">2. Find an IR trough with two tracking states</text>
+  <text x="57" y="438" class="note">Switch after a threshold fall. Confirm after a threshold recovery from the lowest sample.</text>
+  <text x="57" y="490" class="label ir-text">Centered IR</text>
+  <path d="M176 513 C218 504 249 480 288 480 C343 480 363 490 398 510 C429 526 451 552 487 552 C515 552 537 536 558 522 C595 501 637 486 691 491 C749 497 768 509 791 504 C813 500 834 481 866 477 C899 473 928 475 953 480" class="ir"/>
+  <path d="M288 480h91m-19 30h38m89 42h102m-31-30h31" class="grid"/>
+  <path d="M369 480v30m209 12v30" class="measure"/>
+  <text x="355" y="500" text-anchor="end" class="axis">Fall</text>
+  <text x="595" y="545" class="axis">Recovery</text>
+  <path d="M398 510v76m160-64v64" class="grid"/>
+  <circle cx="288" cy="480" r="5" class="ir-dot dot"/>
+  <circle cx="398" cy="510" r="5" class="ir-dot dot"/>
+  <circle cx="487" cy="552" r="6" class="ir-dot dot"/>
+  <circle cx="558" cy="522" r="5" fill="#fff" stroke="#145b91" stroke-width="2"/>
+  <text x="288" y="468" text-anchor="middle" class="axis">Running high</text>
+  <text x="487" y="575" text-anchor="middle" class="label ir-text">Save trough time</text>
+  <path d="M565 518l46-43" class="leader"/>
+  <text x="621" y="474" class="axis">Confirm trough</text>
+  <rect x="171" y="587" width="227" height="30" rx="4" fill="#e7eff8"/>
+  <rect x="398" y="587" width="160" height="30" fill="#f9ecd4"/>
+  <rect x="558" y="587" width="398" height="30" rx="4" fill="#e7eff8"/>
+  <text x="284" y="608" text-anchor="middle" class="label">Track high</text>
+  <text x="478" y="608" text-anchor="middle" class="label">Track minimum</text>
+  <text x="757" y="608" text-anchor="middle" class="label">Track high again</text>
+
+  <rect x="35" y="662" width="970" height="219" rx="12" class="panel"/>
+  <text x="57" y="692" class="section">3. Search between accepted IR troughs for the preceding maximum</text>
+  <text x="57" y="717" class="note">Scan the stored centered IR samples strictly between the two troughs and take the highest sample.</text>
+  <path d="M232 731v100m573-100v100" class="grid"/>
+  <path d="M171 752 C199 763 207 805 232 805 C268 805 282 775 319 772 C350 769 355 789 386 786 C424 782 440 756 490 749 C511 746 522 746 534 746 C572 746 598 752 628 752 C685 752 756 753 781 786 C791 799 793 805 805 805 C838 805 865 775 910 764 C927 760 942 759 955 761" class="ir"/>
+  <path d="M534 746h201m0 59h70" class="grid"/>
+  <path d="M735 746v59" class="measure"/>
+  <text x="724" y="794" text-anchor="end" class="label ir-text">IR AC</text>
+  <circle cx="232" cy="805" r="5.5" class="ir-dot dot"/>
+  <circle cx="534" cy="746" r="5.5" class="ir-dot dot"/>
+  <circle cx="805" cy="805" r="5.5" class="ir-dot dot"/>
+  <text x="546" y="739" class="label ir-text">IR maximum</text>
+  <text x="232" y="826" text-anchor="middle" class="axis">Previous trough</text>
+  <text x="805" y="826" text-anchor="middle" class="axis">Current trough</text>
+  <path d="M232 840h573" class="measure"/>
+  <text x="519" y="863" text-anchor="middle" class="label">Beat interval from IR trough to IR trough</text>
+
+  <rect x="35" y="898" width="970" height="243" rx="12" class="panel"/>
+  <text x="57" y="928" class="section">4. Find red extrema near the IR times</text>
+  <text x="57" y="952" class="note">Search for a red local extremum in each shaded window. The red times can shift within those windows.</text>
+  <rect x="498" y="988" width="72" height="116" rx="4" fill="#fbece7" stroke="#c7796d" stroke-dasharray="4 4"/>
+  <rect x="769" y="988" width="72" height="116" rx="4" fill="#fbece7" stroke="#c7796d" stroke-dasharray="4 4"/>
+  <path d="M534 983v121m271-121v121" class="grid"/>
+  <text x="534" y="982" class="axis" text-anchor="middle">IR maximum time</text>
+  <text x="805" y="982" class="axis" text-anchor="middle">IR trough time</text>
+  <text x="57" y="1045" class="label red-text">Centered red</text>
+  <path d="M172 1013 C199 1012 222 1070 250 1070 C280 1070 297 1044 325 1044 C346 1044 358 1054 380 1052 C421 1048 446 1017 498 1012 C520 1010 538 1008 551 1008 C630 1008 741 1018 779 1053 C800 1072 805 1081 820 1081 C851 1081 864 1050 891 1046 C913 1043 928 1047 955 1034" class="red"/>
+  <path d="M551 1008h175m0 73h94" class="grid"/>
+  <path d="M726 1008v73" class="measure"/>
+  <text x="715" y="1072" text-anchor="end" class="label red-text">Red AC</text>
+  <circle cx="551" cy="1008" r="5.5" class="red-dot dot"/>
+  <circle cx="820" cy="1081" r="5.5" class="red-dot dot"/>
+  <path d="M558 1005l27-13m241 93l22 10" class="leader"/>
+  <text x="590" y="997" class="label red-text">Red maximum</text>
+  <text x="853" y="1101" class="label red-text">Red minimum</text>
+  <text x="171" y="1127" class="note">Window half-width = the smaller of 40 ms and one eighth of the beat interval.</text>
+</svg>
