@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="620" viewBox="0 0 1200 620" role="img" aria-labelledby="title desc">
+  <title id="title">Thoracic BIOZ Electrode Placement Options</title>
+  <desc id="desc">Three schematic tetrapolar thoracic bioimpedance electrode placements: lower transverse, mid transverse, and vertical sternum.</desc>
+  <defs>
+    <style>
+      .panel { fill: #ffffff; stroke: #c8ccd4; stroke-width: 1.4; }
+      .torso { fill: #f6f1eb; stroke: #5b6472; stroke-width: 2.4; }
+      .rib { fill: none; stroke: #c9b8a6; stroke-width: 1.4; }
+      .sternum { stroke: #7f8794; stroke-width: 2; stroke-linecap: round; }
+      .path { stroke: #555f6f; stroke-width: 2; stroke-dasharray: 7 5; fill: none; }
+      .label { font-family: Arial, Helvetica, sans-serif; font-size: 19px; fill: #1f2937; }
+      .small { font-family: Arial, Helvetica, sans-serif; font-size: 15px; fill: #374151; }
+      .note { font-family: Arial, Helvetica, sans-serif; font-size: 13px; fill: #4b5563; }
+      .current { fill: #cc3a3a; stroke: #7f1d1d; stroke-width: 2; }
+      .voltage { fill: #2f74c0; stroke: #173f72; stroke-width: 2; }
+      .legend-dot { stroke-width: 2; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="620" fill="#f7f8fb"/>
+  <text x="600" y="42" text-anchor="middle" class="label" style="font-size:24px;font-weight:700">Thoracic BIOZ 4-Wire Electrode Placement Tests</text>
+  <text x="600" y="69" text-anchor="middle" class="small">Schematic anterior view. Current electrodes inject current; voltage electrodes sense inside the current path.</text>
+
+  <g transform="translate(45,100)">
+    <rect class="panel" x="0" y="0" width="350" height="455" rx="8"/>
+    <text x="24" y="35" class="label" style="font-weight:700">1) Lower transverse</text>
+    <text x="24" y="58" class="small">Lower rib cage / 5th-7th intercostal</text>
+
+    <path class="torso" d="M175 73 C105 80 74 136 72 222 C70 315 101 403 175 422 C249 403 280 315 278 222 C276 136 245 80 175 73 Z"/>
+    <path class="rib" d="M105 171 C139 151 211 151 245 171"/>
+    <path class="rib" d="M96 214 C135 192 215 192 254 214"/>
+    <path class="rib" d="M96 257 C135 238 215 238 254 257"/>
+    <path class="rib" d="M108 300 C141 286 209 286 242 300"/>
+    <line class="sternum" x1="175" y1="116" x2="175" y2="326"/>
+
+    <path class="path" d="M82 254 C122 229 228 229 268 254"/>
+    <path class="path" d="M124 254 C154 242 196 242 226 254"/>
+
+    <circle class="current" cx="82" cy="254" r="14"/>
+    <circle class="current" cx="268" cy="254" r="14"/>
+    <circle class="voltage" cx="124" cy="254" r="12"/>
+    <circle class="voltage" cx="226" cy="254" r="12"/>
+
+    <text x="82" y="233" text-anchor="middle" class="small">I+</text>
+    <text x="268" y="233" text-anchor="middle" class="small">I-</text>
+    <text x="124" y="282" text-anchor="middle" class="small">V+</text>
+    <text x="226" y="282" text-anchor="middle" class="small">V-</text>
+
+    <text x="24" y="432" class="note">Move voltage pickups 2-5 cm medial from current pads.</text>
+  </g>
+
+  <g transform="translate(425,100)">
+    <rect class="panel" x="0" y="0" width="350" height="455" rx="8"/>
+    <text x="24" y="35" class="label" style="font-weight:700">2) Mid transverse</text>
+    <text x="24" y="58" class="small">Same geometry, shifted slightly higher</text>
+
+    <path class="torso" d="M175 73 C105 80 74 136 72 222 C70 315 101 403 175 422 C249 403 280 315 278 222 C276 136 245 80 175 73 Z"/>
+    <path class="rib" d="M105 171 C139 151 211 151 245 171"/>
+    <path class="rib" d="M96 214 C135 192 215 192 254 214"/>
+    <path class="rib" d="M96 257 C135 238 215 238 254 257"/>
+    <path class="rib" d="M108 300 C141 286 209 286 242 300"/>
+    <line class="sternum" x1="175" y1="116" x2="175" y2="326"/>
+
+    <path class="path" d="M83 205 C125 181 225 181 267 205"/>
+    <path class="path" d="M125 205 C155 194 195 194 225 205"/>
+
+    <circle class="current" cx="83" cy="205" r="14"/>
+    <circle class="current" cx="267" cy="205" r="14"/>
+    <circle class="voltage" cx="125" cy="205" r="12"/>
+    <circle class="voltage" cx="225" cy="205" r="12"/>
+
+    <text x="83" y="184" text-anchor="middle" class="small">I+</text>
+    <text x="267" y="184" text-anchor="middle" class="small">I-</text>
+    <text x="125" y="233" text-anchor="middle" class="small">V+</text>
+    <text x="225" y="233" text-anchor="middle" class="small">V-</text>
+
+    <text x="24" y="432" class="note">Use if lower placement is affected by abdomen or rib motion.</text>
+  </g>
+
+  <g transform="translate(805,100)">
+    <rect class="panel" x="0" y="0" width="350" height="455" rx="8"/>
+    <text x="24" y="35" class="label" style="font-weight:700">3) Vertical sternum</text>
+    <text x="24" y="58" class="small">Superior-inferior thorax path</text>
+
+    <path class="torso" d="M175 73 C105 80 74 136 72 222 C70 315 101 403 175 422 C249 403 280 315 278 222 C276 136 245 80 175 73 Z"/>
+    <path class="rib" d="M105 171 C139 151 211 151 245 171"/>
+    <path class="rib" d="M96 214 C135 192 215 192 254 214"/>
+    <path class="rib" d="M96 257 C135 238 215 238 254 257"/>
+    <path class="rib" d="M108 300 C141 286 209 286 242 300"/>
+    <line class="sternum" x1="175" y1="116" x2="175" y2="326"/>
+
+    <path class="path" d="M175 121 C162 175 162 273 175 337"/>
+    <path class="path" d="M175 174 C168 217 168 260 175 298"/>
+
+    <circle class="current" cx="175" cy="121" r="14"/>
+    <circle class="current" cx="175" cy="337" r="14"/>
+    <circle class="voltage" cx="175" cy="174" r="12"/>
+    <circle class="voltage" cx="175" cy="298" r="12"/>
+
+    <text x="203" y="126" class="small">I+</text>
+    <text x="203" y="342" class="small">I-</text>
+    <text x="203" y="179" class="small">V+</text>
+    <text x="203" y="303" class="small">V-</text>
+
+    <text x="24" y="414" class="note">Upper pad below clavicle/upper sternum.</text>
+    <text x="24" y="432" class="note">Lower pad near xiphoid or upper abdomen.</text>
+  </g>
+
+  <g transform="translate(424,574)">
+    <circle class="current legend-dot" cx="0" cy="0" r="10"/>
+    <text class="small" x="18" y="5">current electrode</text>
+    <circle class="voltage legend-dot" cx="168" cy="0" r="10"/>
+    <text class="small" x="186" y="5">voltage pickup electrode</text>
+    <line class="path" x1="392" y1="0" x2="450" y2="0"/>
+    <text class="small" x="462" y="5">approximate measured path</text>
+  </g>
+</svg>

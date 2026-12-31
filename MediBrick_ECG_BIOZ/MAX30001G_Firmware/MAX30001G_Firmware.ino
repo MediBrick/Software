@@ -33,7 +33,6 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
-#include <Wire.h>
 #include <math.h>
 #include <stdlib.h>
 #include "max30001g.h"
@@ -41,11 +40,20 @@
 #include "RingBuffer.h"
 #include <BLESerial.h>
 #include <Linereader.h>
-#include <StreamString.h>
+#include <atomic>
+#include <cerrno>
+#include <esp_heap_caps.h>
+#include <esp_timer.h>
+#if !CONFIG_FREERTOS_SMP && configGENERATE_RUN_TIME_STATS && INCLUDE_xTaskGetIdleTaskHandle && CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER
+#define ECG_CPU_RUNTIME_STATS
+#endif
+#include "EcgOutput.h"
+#include "EcgPanel.h"
+#include "../../Common/PanelPages.h"
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE == 0
+#include <USB.h>
+#endif
 
-#include <SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
 
 // ESP32 RTC and sleep control (guarded for non-ESP32 IntelliSense)
 #if defined(ARDUINO_ARCH_ESP32)
@@ -84,6 +92,8 @@
 // Constants
 /******************************************************************************************************/
 
+constexpr char FIRMWARE_VERSION[] = "2.0.1";
+
 // Default Log Level (can be changed at runtime)
 // LOG_LEVEL_DEBUG, LOG_LEVEL_INFO, LOG_LEVEL_WARN,
 // LOG_LEVEL_ERROR, LOG_LEVEL_CRITICAL, LOG_LEVEL_NONE
@@ -104,22 +114,24 @@ constexpr uint32_t BUTTON_LONG_PRESS_US  = 2'000'000U;
 
 // Battery Indicator
 //////////////////////////////////////////////////////////////////////////////////////////////
-constexpr uint32_t BATTERY_UPDATE_INTERVAL_US = 2'000'000U;
 constexpr float    BATTERY_LOW_PERCENT        = 10.0f;      // low battery warning below this level
-constexpr float    BATTERY_SHUTDOWN_PERCENT   = 5.0f;       // shut down at or below this level or voltage ...
-constexpr float    BATTERY_SHUTDOWN_VOLT      = 3.4f;       // (the 3.3 V regulator needs about 3.5 V under load)
-constexpr uint32_t BATTERY_SHUTDOWN_HOLD_MS   = 20000UL;    // ... when it lasted this long without USB host and without charging
+constexpr float    BATTERY_SHUTDOWN_VOLT      = 3.30f;
+constexpr float    BATTERY_RESTART_VOLT       = 3.50f;
+constexpr uint32_t BATTERY_SHUTDOWN_HOLD_MS   = 20000UL;
 
 // Serial Communication
 //////////////////////////////////////////////////////////////////////////////////////////////
 constexpr unsigned long BAUDRATE         = 2'000'000UL;
 const size_t   SERIAL_OUTPUT_BUFFER_SIZE = 4096U;
-const size_t   SERIAL_OUTPUT_CHUNK_BYTES = 64U;
+const size_t   SERIAL_OUTPUT_CHUNK_BYTES = 256U;
 const uint32_t LOOP_INTERVAL_US          = 1000U;
+#ifndef ECG_VBUS_SENSE_PIN
+#define ECG_VBUS_SENSE_PIN -1
+#endif
+constexpr int kVbusPin = ECG_VBUS_SENSE_PIN;
 
 // BLE Serial
 //////////////////////////////////////////////////////////////////////////////////////////////
-constexpr bool useTaskPump               = true;       // set to 'false' to use polling mode
 constexpr uint8_t  BLE_MODE_DEFAULT      = 0U;         // 0 Fast, 1 LowPower, 2 LongRange, 3 Balanced (same order as the library's Mode enum)
 constexpr int8_t   BLE_PWR_AUTO          = 127;        // BLE transmit power: the default of the BLE mode
 constexpr int8_t   BLE_PWR_MIN           = -24;        // dBm
@@ -150,50 +162,9 @@ const int      AFE_INT2_PIN                     = 13;   // INT2B interrupt pin
 
 // Display
 //////////////////////////////////////////////////////////////////////////////////////////////
-constexpr uint32_t DISPLAY_BATTERY_UPDATE_INTERVAL_US = 1'000'000U;
-constexpr uint32_t DISPLAY_DATA_UPDATE_INTERVAL_US    = 100'000U;
 
-#define SCREEN_WIDTH 128 // OLED display width, in pixels
-#define SCREEN_HEIGHT 32 // 32 or 64 OLED display height, in pixels
-#define OLED_RESET -1 // Not used
-#define SCREEN_ADDRESS 0x3C
 
-#define BAT_X 0
-#define BAT_Y 16
-#define BAT_W 64
-#define BAT_H 16
-#define BAT_FULL (BAT_W-9) // Define your constant width here
-#define BAT_THICK 10 // Define your constant width here
-#define CHRG_X 1
-#define CHRG_Y 1
-
-#define A1_X 1
-#define A1_Y 1
-#define A_W 126
-#define A_H 14
-#define A2_X 1
-#define A2_Y 2 + A_H
-
-const unsigned char BATTERY_BITMAP[] PROGMEM = {
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000
-  0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0,  // 00111111, 11111111, 11111111, 11111111, 01111111, 11111111, 11111111, 11110000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00010000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011110
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011010
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011010
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011010
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011010
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1E,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011110
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,  // 01000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00011000
-  0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,  // 01000000, 00000000, 00000000, 00010000, 00000000, 00000000, 00000000, 00010000
-  0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0,  // 00111111, 11111111, 11111111, 11111111, 11111111, 11111111, 11111111, 11110000
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00   // 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000
-};
-
-/******************************************************************************************************/
+//////////////////////////////////////////////////////////////////////////////////////////////////////
 // Operation Modes
 /******************************************************************************************************/
 enum OperationMode {
@@ -215,7 +186,6 @@ enum OperationMode {
 // AFE
 //////////////////////////////////////////////////////////////////////////////////////////////
 
-OperationMode current_mode    = MODE_IDLE;
 bool          measurement_running = false;
 bool          data_reporting  = false;  // Continuous data reporting
 const uint8_t DATA_OUT_SERIAL = 0x01U;
@@ -224,49 +194,12 @@ const uint8_t DATA_OUT_ALL    = DATA_OUT_SERIAL | DATA_OUT_BLE;
 uint8_t data_output_mask      = DATA_OUT_SERIAL;
 
 // ECG Configuration
-uint8_t ecg_speed      = 1;                   // 0=~125sps, 1=~256sps, 2=~512sps
-uint8_t ecg_gain       = 2;                   // 0=20V/V, 1=40V/V, 2=80V/V, 3=160V/V
-bool    ecg_threeleads = true;                // true=3-lead, false=2-lead
-bool    ecg_rtor       = true;                // Enable R-to-R detection
-uint8_t ecg_lpf        = ECG_FILTER_AUTO;     // 0=bypass, 1=40Hz, 2=100Hz, 3=150Hz, 255=mode default
-uint8_t ecg_hpf        = ECG_FILTER_AUTO;     // 0=bypass, 1=0.5Hz, 255=mode default
-uint8_t ecg_notch      = 0U;                  // 0=off, 50=50Hz notch, 60=60Hz notch
-float   ecg_notch_q    = ECG_NOTCH_Q_DEFAULT; // notch Q factor, higher=narrower notch
 
 // BIOZ Configuration
-uint8_t  bioz_speed = 0;       // 0=low-rate (~25-32sps), 1=high-rate (~50-64sps)
-uint8_t  bioz_gain = 1;        // 0=10V/V, 1=20V/V, 2=40V/V, 3=80V/V
-uint8_t  bioz_ahpf = 1;        // Analog HPF: 0=60Hz, 1=150Hz, 2=500Hz, 3=1kHz, 4=2kHz, 5=4kHz, 6/7=bypass
-uint8_t  bioz_dlpf = 1;        // Digital LPF: 0=bypass, 1=~4Hz, 2=~8Hz, 3=~16Hz
-uint8_t  bioz_dhpf = 0;        // Digital HPF: 0=bypass, 1=0.05Hz, 2/3=0.5Hz
-uint32_t bioz_frequency = 8000;   // Modulation frequency in Hz
-uint32_t bioz_current = 8000;     // Drive current in nA
-float    bioz_phase = 0.0f;          // Demodulation phase offset in degrees
-bool     bioz_leadbias = true;        // Enable lead bias
-bool     bioz_leadsoffdetect = false; // Enable lead-off detection
-bool     bioz_fourleads = false;      // 4-wire vs 2-wire BIOZ
 
 // BIOZ Scan Configuration
-uint8_t scan_avg = 8;         // Number of averages per frequency point (1-8)
-bool    scan_fast = false;       // Fast scan mode (60sps vs 30sps)
-bool    scan_fullrange = false;  // Include lowest frequencies
-bool    scan_internal = false;   // false=external scan, true=internal resistor scan
-BIOZScanPhaseRange scan_phase_range = BIOZ_SCAN_PHASE_FULL; // FULL or REDUCED
-BIOZScanAHPFMode scan_ahpf_mode = BIOZ_SCAN_AHPF_DYNAMIC; // dynamic, fixed, or bypass
-uint8_t scan_fixed_ahpf = 1U; // fixed scan AHPF selector: 1=150Hz
-uint8_t scan_internal_bist_ahpf = 255U; // 255=dynamic table, 0..7=fixed internal-BIST AHPF
-uint8_t scan_settle_samples = 24U; // Samples to discard after phase/frequency/filter changes
-uint8_t scan_current_change_settle_samples = 24U; // Samples to discard after current changes
-int32_t scan_max_current_nA = 96000; // Hard scan current ceiling
-bool    scan_autorange_enable = true; // Allow scan current optimizer
-bool    scan_human_safe = false; // Preset: external 4-wire fixed-current scan at <=8 uA
 
 // BIOZ Calibration
-uint32_t cal_resistance = 1000;  // Internal calibration resistor value (Ohms)
-uint8_t cal_modulation = 0;      // Calibration modulation mode
-uint8_t cal_mod_freq = 3;        // Calibration modulation frequency
-bool ecg_cal_unipolar = true;    // ECG VCAL mode: true=unipolar, false=bipolar
-bool bioz_cal_unipolar = false;  // BIOZ VCAL mode: true=unipolar, false=bipolar
 
 // BIOZ signal calibration uses internal VCAL voltage, not drive current.
 // Keep this mode raw because Ohm conversion divides by BIOZ current magnitude.
@@ -284,22 +217,32 @@ const uint8_t BIOZ_CAL_DHPF_BYPASS = 0;
 const float BIOZ_SCAN_CAL_DEFAULT_GLOBAL_K = 1.25065f;
 const uint32_t BIOZ_SCAN_CAL_DEFAULT_GLOBAL_K_PPM = 1250650UL;
 const uint16_t BIOZ_PREF_SCHEMA_VERSION = 1U;
-const uint16_t BIOZ_SCAN_CAL_VERSION = 1U;
-const uint16_t BIOZ_RELIABILITY_MAP_VERSION = 1U;
 const char BIOZ_PREF_NAMESPACE[] = "max30001g";
 
 // BLE device name, stored in NVS and applied when BLE starts at boot (Ln<name> command)
-const size_t BLE_NAME_MAX = 24U;
-char         ble_name[BLE_NAME_MAX + 1U] = "BLESerialDevice";
 // BLE settings, stored in NVS together with the name and applied when BLE starts (Lb, Lm, Lt commands)
-bool         ble_en   = true;                // BLE started at boot
-uint8_t      ble_mode = BLE_MODE_DEFAULT;    // 0 Fast, 1 LowPower, 2 LongRange, 3 Balanced
-int8_t       ble_pwr  = BLE_PWR_AUTO;        // transmit power in dBm (advertising, scanning and connection), BLE_PWR_AUTO = default of the mode
 bool         ble_on   = false;               // BLE was started (ble_en and begin() succeeded)
-uint32_t     ble_bytes_sent     = 0U;        // bytes written to the BLE link since boot
-uint32_t     ble_stall_restarts = 0U;        // BLE restarted by the stall watchdog since boot
-bool bioz_scan_cal_enabled = false;
-float bioz_scan_cal_global_k = BIOZ_SCAN_CAL_DEFAULT_GLOBAL_K;
+uint32_t bleStallRecoveries = 0;
+bool bleShutdownIncomplete = false;
+bool bleClosingPeer = false;
+uint32_t blePeerCloseMs = 0;
+bool bleCloseReported = false;
+char activeBleName[22]{};
+uint8_t activeBleMode = 0;
+int8_t activeBlePower = BLE_PWR_AUTO;
+const char* lastBleFailure = "none";
+std::atomic<bool> bleUnsubscribed{false};
+enum class LifecycleAction : uint8_t { None, StartBle, StopBle, RestartBle, Reboot };
+LifecycleAction lifecycleAction = LifecycleAction::None;
+std::atomic<uint32_t> bleSessionChanges{0};
+std::atomic<size_t> bleOldRxBytes{0};
+uint32_t handledBleSession = 0;
+std::atomic<uint32_t> usbMountGeneration{0};
+uint32_t handledUsbMount = 0;
+bool usbBusPresent = false;
+bool usbSessionSeen = false;
+bool usbDetachPending = false;
+uint32_t usbDetachAt = 0;
 
 // Program Globals
 //////////////////////////////////////////////////////////////////////////////////////////////
@@ -307,20 +250,11 @@ struct ModeRuntimePolicy;
 
 // Main Loop Timing
 uint32_t      current_time;
-uint32_t      last_time                   = 0;
 uint32_t      sample_count                = 0;
-uint32_t      last_sample_count           = 0;
 uint32_t      last_blink_us               = 0;       // last LED blink time (microseconds)
 
 uint32_t last_button_change_us = 0;
 uint32_t button_pressed_us = 0;
-volatile uint32_t display_update_interval_us = DISPLAY_BATTERY_UPDATE_INTERVAL_US;
-volatile bool display_update_requested = false;
-
-// Battery gauge and display are served by their own task, a display refresh takes about 12 ms of I2C time
-// which the main loop can not spend while it empties the AFE FIFOs.
-volatile bool i2c_task_quit = false;   // ask the I2C task to end (before deep sleep)
-volatile bool i2c_task_done = true;
 
 // Heart rate from the latest R-to-R interval, for the display
 volatile float    hr_bpm     = NAN;
@@ -328,9 +262,6 @@ volatile uint32_t hr_last_ms = 0U;     // 0: no valid heart rate
 constexpr uint32_t HR_VALID_MS = 5000U;
 
 //
-float         sampling_rate               = 0.0f;    // measured sampling rate (Hz) for current mode
-uint8_t       serial_index                = 0;       // index of the current character in the serial input buffer
-bool          serial_command_complete     = false;   // true when a complete command line has been received
 uint32_t      last_ecg_data_ms            = 0;       // last ECG data received time (milliseconds)
 uint32_t      last_bioz_data_ms           = 0;       // last BIOZ data received time (milliseconds)
 uint32_t      mode_start_ms               = 0;       // time when the current mode was started (milliseconds)
@@ -339,15 +270,11 @@ uint8_t       active_bioz_fifo_threshold  = BIOZ_FIFO_INTERRUPT_THRESHOLD;
 bool          ecg_timeout_reported        = false;
 bool          bioz_timeout_reported       = false;
 bool          scan_timeout_reported       = false;
-int           saved_measurement_log_level = LOG_LEVEL; // saved log level before entering measurement mode
-bool          measurement_log_level_saved = false;    // true if log level was saved before entering measurement mode
 const uint8_t MAX_PENDING_RTOR            = 8U;       // maximum number of pending R-to-R intervals to store for reporting
 float         pending_rtor_ms[MAX_PENDING_RTOR];      // array to store pending R-to-R intervals in milliseconds
 uint8_t       pending_rtor_count          = 0U;       // number of pending R-to-R intervals stored in the array
 uint32_t      rtor_seen_count             = 0UL;      // total number of R-to-R intervals seen since program start
-uint32_t      rtor_printed_count          = 0UL;      // total number of R-to-R intervals printed to serial since program start
 uint32_t      rtor_dropped_count          = 0UL;      // total number of R-to-R intervals dropped due to buffer overflow since program start
-const char    waitmsg[] = {"Waiting for serial terminal (5 seconds, press Enter to skip)"};
 extern int    currentLogLevel;
 
 // LED
@@ -369,13 +296,207 @@ void IRAM_ATTR handleButtonPress() {
 //////////////////////////////////////////////////////////////////////////////////////////////
 //  output buffer for chunking
 //  input buffer for command line input
-RingBuffer<char, SERIAL_OUTPUT_BUFFER_SIZE> serial_output_buff;
-RingBuffer<char, SERIAL_OUTPUT_BUFFER_SIZE> ble_output_buff;
-char          serial_input_buff[128];                // buffer for incoming serial data
-// Temporary buffer for continous data line reporting,
-//   drains to serial and BLE output buffers
-char          serial_line_buff[SERIAL_OUTPUT_BUFFER_SIZE];
-size_t        serial_line_len = 0U;
+LinkOutput usbOutput;
+LinkOutput bleOutput;
+UsbDiagnostics usbDiagnostics(usbOutput);
+DisabledDiagnostics bleDiagnostics;
+ReplyText commandReply;
+Print* replyDestination = nullptr;
+int replyLevel = LOG_LEVEL_INFO;
+char serial_input_buff[128];
+char serial_line_buff[SERIAL_OUTPUT_BUFFER_SIZE];
+size_t serial_line_len = 0;
+bool serialLineOverflow = false;
+uint32_t formatterDrops = 0;
+uint32_t ecgSamples = 0, biozSamples = 0, spectrumBins = 0;
+uint32_t ecgFifoEvents = 0, biozFifoEvents = 0;
+uint32_t ecgServiceFlags = 0, biozServiceFlags = 0, rtorServiceFlags = 0;
+uint32_t maxAcquisitionUs = 0;
+char bootReport[520]{};
+
+void firmwareText(bool newline, const char* format, ...) {
+  va_list args;
+  va_start(args, format);
+  if (replyDestination) {
+    if (replyLevel < 0 || logGetLevel() <= replyLevel) {
+      if (newline) logVPrintlnTo(*replyDestination, format, args);
+      else logVPrintTo(*replyDestination, format, args);
+    }
+  } else if (logGetLevel() <= LOG_LEVEL_INFO) {
+    if (newline) logVPrintlnTo(usbDiagnostics, format, args);
+    else logVPrintTo(usbDiagnostics, format, args);
+  }
+  va_end(args);
+}
+
+void firmwareMessage(int level, const char* label, const char* format, ...) {
+  if (logGetLevel() > level) return;
+  va_list args;
+  va_start(args, format);
+  Print& output = replyDestination ? *replyDestination : usbDiagnostics;
+  if (replyDestination && replyLevel >= 0) commandReply.setPrefix(nullptr);
+  logVPrintLevellnTo(output, label, format, args);
+  if (replyDestination && replyLevel >= 0) commandReply.setPrefix("[INFO] ");
+  va_end(args);
+}
+
+#undef LOG
+#undef LOGln
+#undef LOGI
+#undef LOGW
+#undef LOGE
+#define LOG(...) firmwareText(false, __VA_ARGS__)
+#define LOGln(...) firmwareText(true, __VA_ARGS__)
+#define LOGI(...) firmwareMessage(LOG_LEVEL_INFO, "INFO", __VA_ARGS__)
+#define LOGW(...) firmwareMessage(LOG_LEVEL_WARN, "WARN", __VA_ARGS__)
+#define LOGE(...) firmwareMessage(LOG_LEVEL_ERROR, "ERROR", __VA_ARGS__)
+
+constexpr size_t BLE_NAME_MAX = 21;
+struct Settings {
+  OperationMode current_mode = MODE_IDLE;
+  bool autostart = false;
+  uint8_t ecg_speed = 1;
+  uint8_t ecg_gain = 2;
+  bool ecg_threeleads = true;
+  bool ecg_rtor = true;
+  uint8_t ecg_lpf = ECG_FILTER_AUTO;
+  uint8_t ecg_hpf = ECG_FILTER_AUTO;
+  uint8_t ecg_notch = 0U;
+  float ecg_notch_q = ECG_NOTCH_Q_DEFAULT;
+  uint8_t bioz_speed = 0;
+  uint8_t bioz_gain = 1;
+  uint8_t bioz_ahpf = 1;
+  uint8_t bioz_dlpf = 1;
+  uint8_t bioz_dhpf = 0;
+  uint32_t bioz_frequency = 8000;
+  uint32_t bioz_current = 8000;
+  float bioz_phase = 0.0f;
+  bool bioz_leadbias = true;
+  bool bioz_leadsoffdetect = false;
+  bool bioz_fourleads = false;
+  uint8_t scan_avg = 8;
+  bool scan_fast = false;
+  bool scan_fullrange = false;
+  bool scan_internal = false;
+  BIOZScanPhaseRange scan_phase_range = BIOZ_SCAN_PHASE_FULL;
+  BIOZScanAHPFMode scan_ahpf_mode = BIOZ_SCAN_AHPF_DYNAMIC;
+  uint8_t scan_fixed_ahpf = 1U;
+  uint8_t scan_internal_bist_ahpf = 255U;
+  uint8_t scan_settle_samples = 24U;
+  uint8_t scan_current_change_settle_samples = 24U;
+  int32_t scan_max_current_nA = 96000;
+  bool scan_autorange_enable = true;
+  bool scan_human_safe = false;
+  uint32_t cal_resistance = 1000;
+  uint8_t cal_modulation = 0;
+  uint8_t cal_mod_freq = 3;
+  bool ecg_cal_unipolar = true;
+  bool bioz_cal_unipolar = false;
+  bool bioz_scan_cal_enabled = false;
+  float bioz_scan_cal_global_k = BIOZ_SCAN_CAL_DEFAULT_GLOBAL_K;
+  bool ble_en = true;
+  uint8_t ble_mode = BLE_MODE_DEFAULT;
+  int8_t ble_pwr = BLE_PWR_AUTO;
+  uint8_t usbDecimation = 1;
+  uint8_t bleDecimation = 1;
+  uint32_t usbThroughput = 64000;
+  uint32_t bleThroughput = 12000;
+  uint32_t hostBaud = BAUDRATE;
+  uint32_t i2cClock = 100000;
+  uint8_t oledContrast = 0x8f;
+  char ble_name[BLE_NAME_MAX + 1] = "BLESerialDevice";
+};
+
+Settings settings;
+Settings appliedSettings;
+struct RadioRollback {
+  Settings requested;
+  Settings applied;
+  bool wasRunning = false;
+  bool wasOn = false;
+  bool restoreProfile = false;
+  bool pending = false;
+  uint8_t activeMode = BLE_MODE_DEFAULT;
+  int8_t activePower = BLE_PWR_AUTO;
+  char activeName[BLE_NAME_MAX + 1]{};
+
+};
+RadioRollback radioRollback;
+
+bool afeAvailable = false;
+bool afeInitialized = false;
+bool validEcgSample = false, validBiozSample = false;
+float latestEcg = NAN, latestBioz = NAN;
+const char* lastAfeFailure = "none";
+const char* lastAfeRecovery = "none";
+uint32_t configurationFailures = 0;
+uint32_t loopPasses = 0;
+uint32_t rateWindowMs = 0;
+uint32_t loopRate = 0;
+#ifdef ECG_CPU_RUNTIME_STATS
+float cpuBusy[configNUMBER_OF_CORES]{};
+bool cpuWindowReady = false;
+#endif
+uint32_t acquisitionFaults = 0;
+uint32_t maxAcquisitionGapUs = 0;
+uint32_t lastAcquisitionUs = 0;
+uint32_t lastEcgTotal = 0, lastBiozTotal = 0, lastLoopTotal = 0;
+float observedEcgRate = 0, observedBiozRate = 0;
+
+
+auto& current_mode = settings.current_mode;
+auto& ecg_speed = settings.ecg_speed;
+auto& ecg_gain = settings.ecg_gain;
+auto& ecg_threeleads = settings.ecg_threeleads;
+auto& ecg_rtor = settings.ecg_rtor;
+auto& ecg_lpf = settings.ecg_lpf;
+auto& ecg_hpf = settings.ecg_hpf;
+auto& ecg_notch = settings.ecg_notch;
+auto& ecg_notch_q = settings.ecg_notch_q;
+auto& bioz_speed = settings.bioz_speed;
+auto& bioz_gain = settings.bioz_gain;
+auto& bioz_ahpf = settings.bioz_ahpf;
+auto& bioz_dlpf = settings.bioz_dlpf;
+auto& bioz_dhpf = settings.bioz_dhpf;
+auto& bioz_frequency = settings.bioz_frequency;
+auto& bioz_current = settings.bioz_current;
+auto& bioz_phase = settings.bioz_phase;
+auto& bioz_leadbias = settings.bioz_leadbias;
+auto& bioz_leadsoffdetect = settings.bioz_leadsoffdetect;
+auto& bioz_fourleads = settings.bioz_fourleads;
+auto& scan_avg = settings.scan_avg;
+auto& scan_fast = settings.scan_fast;
+auto& scan_fullrange = settings.scan_fullrange;
+auto& scan_internal = settings.scan_internal;
+auto& scan_phase_range = settings.scan_phase_range;
+auto& scan_ahpf_mode = settings.scan_ahpf_mode;
+auto& scan_fixed_ahpf = settings.scan_fixed_ahpf;
+auto& scan_internal_bist_ahpf = settings.scan_internal_bist_ahpf;
+auto& scan_settle_samples = settings.scan_settle_samples;
+auto& scan_current_change_settle_samples = settings.scan_current_change_settle_samples;
+auto& scan_max_current_nA = settings.scan_max_current_nA;
+auto& scan_autorange_enable = settings.scan_autorange_enable;
+auto& scan_human_safe = settings.scan_human_safe;
+auto& cal_resistance = settings.cal_resistance;
+auto& cal_modulation = settings.cal_modulation;
+auto& cal_mod_freq = settings.cal_mod_freq;
+auto& ecg_cal_unipolar = settings.ecg_cal_unipolar;
+auto& bioz_cal_unipolar = settings.bioz_cal_unipolar;
+auto& bioz_scan_cal_enabled = settings.bioz_scan_cal_enabled;
+auto& bioz_scan_cal_global_k = settings.bioz_scan_cal_global_k;
+auto& ble_en = settings.ble_en;
+auto& ble_mode = settings.ble_mode;
+auto& ble_pwr = settings.ble_pwr;
+auto& ble_name = settings.ble_name;
+
+enum class ProfileState { Missing, Invalid, Legacy, Current };
+bool applyConfiguration(const Settings& proposed, bool resume);
+void applyPanelSettings();
+void requestI2cRecovery();
+void printPanelStatus();
+void printPowerStatus();
+void setDisplayEnabled(bool enable);
+bool bleReady();
 
 enum class CommandSource : uint8_t {
   UsbSerial,
@@ -384,17 +505,26 @@ enum class CommandSource : uint8_t {
 
 void processCommand(const char* input_buff, CommandSource source);
 
-// uint32_t serial_command_count = 0U;
-// uint32_t ble_command_count = 0U;
-// size_t serial_command_length = 0U;
-// size_t ble_command_length = 0U;
-// char serial_last_command[128] = "";
-// char ble_last_command[128] = "";
-CommandSource active_command_source = CommandSource::UsbSerial;
 
-// Instantiate the MAX30001G driver
-//////////////////////////////////////////////////////////////////////////////////////////////
-MAX30001G afe(AFE_CS_PIN, AFE_INT1_PIN, AFE_INT2_PIN);
+// Construct after setup has installed the background logger.
+MAX30001G& afeDriver() {
+  static MAX30001G driver(AFE_CS_PIN, AFE_INT1_PIN, AFE_INT2_PIN);
+  return driver;
+}
+#define afe (afeDriver())
+
+void installAfeCounters() {
+  afe.setInterruptAggregateCallback([](MAX30001G*, uint32_t flags, void*) {
+    if (flags & MAX30001_STATUS_EINT) ++ecgServiceFlags;
+    if (flags & MAX30001_STATUS_BINT) ++biozServiceFlags;
+    if (flags & MAX30001_STATUS_RRINT) ++rtorServiceFlags;
+    if (flags & MAX30001_STATUS_EOVF) ++ecgFifoEvents;
+    if (flags & MAX30001_STATUS_BOVF) ++biozFifoEvents;
+  }, nullptr, MAX30001_STATUS_EOVF | MAX30001_STATUS_BOVF |
+              MAX30001_STATUS_EINT | MAX30001_STATUS_BINT | MAX30001_STATUS_RRINT);
+}
+
+bool afeSpiHealthy() { return afe.healthCheck().spi_ok; }
 
 // Notchfilter
 //////////////////////////////////////////////////////////////////////////////////////////////
@@ -425,34 +555,25 @@ LineReader<128>         serial_lr;
 
 // Battery Indicator
 //////////////////////////////////////////////////////////////////////////////////////////////
-SFE_MAX1704X lipo(MAX1704X_MAX17048);
-bool battery_available = false;
-volatile float charge_rate_percent_per_hour = NAN;
-volatile float cell_percent = NAN;
-volatile float cell_voltage = NAN;
-
-// Display
-//////////////////////////////////////////////////////////////////////////////////////////////
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
-bool display_available = false;   // I2C is used by the I2C task once started, do not touch Wire from the main loop
-
-// Define different states for OLED
-enum DisplayMode {
-  DISPLAY_BATTERY,
-  DISPLAY_DATA
-};
-
-DisplayMode display_mode = DISPLAY_BATTERY;
+bool ignoreWakeRelease = false;
+RTC_DATA_ATTR bool lowBatteryWakeLock = false;
+RTC_DATA_ATTR uint32_t sleepReportTag = 0;
+RTC_DATA_ATTR uint32_t sleepGenReadback = 0;
+RTC_DATA_ATTR uint32_t sleepFaults = 0;
 
 /******************************************************************************************************/
 // Helper Functions
 /******************************************************************************************************/
 
 void dataToSerialBuff();
+void serviceAcquisition();
 void serialOutUpdate(size_t max_bytes = SERIAL_OUTPUT_CHUNK_BYTES);
 void serialOutFlush(uint32_t timeout_ms = 500U);
 void printDataOutputSettings();
-void queueMeasurementState();
+void bleStart();
+void bleStop();
+void printLinkStatus(bool bluetooth);
+void printHeaders();
 void requestStartMeasurement();
 void toggleMeasurement();
 bool serialBufferWriteChar(char c);
@@ -462,12 +583,7 @@ bool serialBufferWriteUInt(uint32_t value);
 bool serialBufferWriteLine();
 void printHzOrBypass(float hz, uint8_t decimals = 2U);
 void printBiozScanCalibrationSettings();
-void printPreferencesProfile();
-bool savePreferencesProfile();
-bool loadPreferencesProfile(bool report);
-bool clearPreferencesProfile();
 void applyHumanSafeScanPreset();
-uint32_t biozScanCalibrationKppm();
 uint8_t biozScanReliabilityScore(float frequency_hz, float corrected_magnitude_ohm, float phase_deg);
 void configureEcgNotchFilter();
 float applyEcgNotchFilter(float sample);
@@ -656,9 +772,7 @@ float applyEcgNotchFilter(float sample) {
 }
 
 uint8_t biozScanReliabilityScore(float frequency_hz, float corrected_magnitude_ohm, float phase_deg) {
-  if (scan_internal) {
-    return 0U;
-  }
+
   if (corrected_magnitude_ohm <= 0.0f || frequency_hz <= 0.0f) {
     return 0U;
   }
@@ -723,21 +837,11 @@ uint8_t biozScanReliabilityScore(float frequency_hz, float corrected_magnitude_o
 }
 
 void startMeasurement() {
-  applySettings();
-  LOGI("Measurement starting; runtime log level limited to ERROR during acquisition");
-
-  // enter Measurement LogMode
-  if (!measurement_log_level_saved) {
-    saved_measurement_log_level = currentLogLevel;
-    measurement_log_level_saved = true;
-  }
-  currentLogLevel = LOG_LEVEL_ERROR;
+  LOGI("Measurement starting");
 
   afe.start();
   measurement_running = true;
   sample_count = 0;
-  last_sample_count = 0;
-  last_time = millis();
 
   const ModeRuntimePolicy policy = getModeRuntimePolicy(current_mode);
   if (policy.warmup_update_before_settle) {
@@ -766,6 +870,8 @@ void startMeasurement() {
   last_ecg_data_ms = now;
   last_bioz_data_ms = now;
   mode_start_ms = now;
+  validEcgSample = validBiozSample = false;
+  lastAcquisitionUs = 0;
   ecg_timeout_reported = false;
   bioz_timeout_reported = false;
   scan_timeout_reported = false;
@@ -784,43 +890,27 @@ void startMeasurement() {
   } else {
     LOGI("%s PLL: OK (STATUS=0x%06lX)", "Startup active", static_cast<unsigned long>(status_word));
   }
-  queueMeasurementState();
 }
 
 void stopMeasurement() {
   afe.stop();
   measurement_running = false;
-  serialOutFlush();
-
-  // restore Measurement LogMode
-  if (measurement_log_level_saved) {
-    currentLogLevel = saved_measurement_log_level;
-    measurement_log_level_saved = false;
-  }
-
   ecg_timeout_reported = false;
   bioz_timeout_reported = false;
   scan_timeout_reported = false;
-  LOGI("Measurement stopped; runtime log level restored");
-  queueMeasurementState();
-}
-
-void queueMeasurementState() {
-  serialBufferWrite("Measurement state: ");
-  serialBufferWrite(measurement_running ? "RUNNING" : "STOPPED");
-  serialBufferWriteLine();
+  LOGI("Measurement stopped");
 }
 
 void requestStartMeasurement() {
   if (current_mode == MODE_IDLE) {
-    LOGln("Cannot start - set a mode first (m1-m8)");
+    LOGE("Cannot start - select m1 through m8 first");
     return;
   }
   if (measurement_running) {
     LOGln("Already running");
     return;
   }
-  startMeasurement();
+  applyConfiguration(settings, true);
 }
 
 void toggleMeasurement() {
@@ -836,9 +926,9 @@ void printDataOutputSettings() {
   LOG("Continuous data display: ");
   LOG("%s", data_reporting ? "ON" : "OFF");
   LOG(" | USB: ");
-  LOG("%s", (data_output_mask & DATA_OUT_SERIAL) ? "ON" : "OFF");
+  LOG("%s", (data_reporting && (data_output_mask & DATA_OUT_SERIAL)) ? "ON" : "OFF");
   LOG(" | BLE: ");
-  LOGln("%s", (data_output_mask & DATA_OUT_BLE) ? "ON" : "OFF");
+  LOGln("%s", (data_reporting && (data_output_mask & DATA_OUT_BLE)) ? "ON" : "OFF");
 }
 
 void checkDataTimeouts() {
@@ -850,6 +940,8 @@ void checkDataTimeouts() {
   const uint32_t now = millis();
 
   if (policy.expect_scan && !scan_timeout_reported && ((now - mode_start_ms) >= SCAN_TIMEOUT_MS)) {
+    ++acquisitionFaults;
+    lastAfeFailure = "BIOZ scan timeout";
     LOGE("BIOZ scan timed out before a spectrum was available.");
     reportErrorStatus("BIOZ scan timeout");
     scan_timeout_reported = true;
@@ -902,26 +994,15 @@ void checkDataTimeouts() {
   }
 
   if (report_failure) {
+    ++acquisitionFaults;
+    lastAfeFailure = "data timeout after direct FIFO retry";
     reportErrorStatus("Acquisition failure");
   }
 }
 
-// Boot helper - prints message and waits until timeout or user input
-void serialTrigger(const char* mess, int timeout) {
-  uint32_t startTime = millis();
-  LOGln("");
-  LOGln("%s", mess);
-  while (!Serial.available() && ((millis() - startTime) < timeout)) {
-    delay(500);
-  }
-  // Clear the serial input buffer
-  while (Serial.available()) { Serial.read(); }
-}
-
-// Print Mode Name
 const char* getModeName(OperationMode mode) {
   switch (mode) {
-    case MODE_IDLE:               return "IDLE";
+    case MODE_IDLE:               return "Off";
     case MODE_ECG:                return "ECG";
     case MODE_BIOZ:               return "BIOZ";
     case MODE_ECG_BIOZ:           return "ECG+BIOZ";
@@ -944,7 +1025,7 @@ const char* getDisplayModeName(OperationMode mode) {
     case MODE_BIOZ_CAL:           return "BIOZ Calibration";
     case MODE_BIOZ_INTERNAL_CAL:  return "BIOZ Internal Cal";
     case MODE_BIOZ_EXTERNAL_CAL:  return "BIOZ External Cal";
-    case MODE_IDLE:               return "Idle";
+    case MODE_IDLE:               return "Off";
     default:                      return "Unknown";
   }
 }
@@ -1242,140 +1323,126 @@ void applyHumanSafeScanPreset() {
   bioz_fourleads = true;
 }
 
-uint32_t biozScanCalibrationKppm() {
-  if (bioz_scan_cal_global_k <= 0.0f) {
-    return BIOZ_SCAN_CAL_DEFAULT_GLOBAL_K_PPM;
-  }
-  const float ppm = bioz_scan_cal_global_k * 1000000.0f;
-  if (ppm < 500000.0f) {
-    return 500000UL;
-  }
-  if (ppm > 2000000.0f) {
-    return 2000000UL;
-  }
-  return static_cast<uint32_t>(ppm + 0.5f);
+void printProfileSettings(const Settings& profile) {
+  LOGln("m%d", static_cast<int>(profile.current_mode));
+  LOGln("A%d", static_cast<int>(profile.autostart));
+  LOGln("Es%d", static_cast<int>(profile.ecg_speed));
+  LOGln("Eg%d", static_cast<int>(profile.ecg_gain));
+  LOGln("Ee%d", profile.ecg_threeleads ? 3 : 2);
+  LOGln("Er%d", static_cast<int>(profile.ecg_rtor));
+  LOGln("El%d", static_cast<int>(profile.ecg_lpf));
+  LOGln("Eh%d", static_cast<int>(profile.ecg_hpf));
+  LOGln("En%d", static_cast<int>(profile.ecg_notch));
+  LOGln("Eq%.0f", profile.ecg_notch_q);
+  LOGln("Bs%d", static_cast<int>(profile.bioz_speed));
+  LOGln("Bg%d", static_cast<int>(profile.bioz_gain));
+  LOGln("Ba%d", static_cast<int>(profile.bioz_ahpf));
+  LOGln("Bd%d", static_cast<int>(profile.bioz_dlpf));
+  LOGln("Bh%d", static_cast<int>(profile.bioz_dhpf));
+  LOGln("Bf%ld", static_cast<long>(profile.bioz_frequency));
+  LOGln("Bc%ld", static_cast<long>(profile.bioz_current));
+  LOGln("Bp%.0f", profile.bioz_phase);
+  LOGln("Bl%d", static_cast<int>(profile.bioz_leadbias));
+  LOGln("Bo%d", static_cast<int>(profile.bioz_leadsoffdetect));
+  LOGln("Bw%d", profile.bioz_fourleads ? 4 : 2);
+  LOGln("Sa%d", static_cast<int>(profile.scan_avg));
+  LOGln("Sf%d", static_cast<int>(profile.scan_fast));
+  LOGln("Sr%d", static_cast<int>(profile.scan_fullrange));
+  LOGln("Si%d", static_cast<int>(profile.scan_internal));
+  LOGln("Sp%d", static_cast<int>(profile.scan_phase_range));
+  LOGln("Sh%d", static_cast<int>(profile.scan_ahpf_mode));
+  LOGln("Sv%d", static_cast<int>(profile.scan_fixed_ahpf));
+  LOGln("Sx%d", static_cast<int>(profile.scan_internal_bist_ahpf));
+  LOGln("St%d", static_cast<int>(profile.scan_settle_samples));
+  LOGln("Sc%d", static_cast<int>(profile.scan_current_change_settle_samples));
+  LOGln("Sm%ld", static_cast<long>(profile.scan_max_current_nA));
+  LOGln("So%d", static_cast<int>(profile.scan_autorange_enable));
+  LOGln("Sy%d", static_cast<int>(profile.scan_human_safe));
+  LOGln("Cr%ld", static_cast<long>(profile.cal_resistance));
+  LOGln("Cm%d", static_cast<int>(profile.cal_modulation));
+  LOGln("Cf%d", static_cast<int>(profile.cal_mod_freq));
+  LOGln("Ce%d", static_cast<int>(profile.ecg_cal_unipolar));
+  LOGln("Cb%d", static_cast<int>(profile.bioz_cal_unipolar));
+  LOGln("Ke%d", static_cast<int>(profile.bioz_scan_cal_enabled));
+  LOGln("Lbm%d", static_cast<int>(profile.ble_mode));
+  LOGln("Lsa%d", static_cast<int>(profile.usbDecimation));
+  LOGln("Lba%d", static_cast<int>(profile.bleDecimation));
+  LOGln("Lsu%ld", static_cast<long>(profile.usbThroughput));
+  LOGln("Lbu%ld", static_cast<long>(profile.bleThroughput));
+  LOGln("Ls%ld", static_cast<long>(profile.hostBaud));
+  LOGln("Oc%d", static_cast<int>(profile.oledContrast));
+  LOGln("Kg%ld", static_cast<long>(lroundf(profile.bioz_scan_cal_global_k * 1000000.0f)));
+  LOGln("%s", profile.ble_en ? "LB" : "Lb");
+  LOGln("Lbn%s", profile.ble_name);
+  if (profile.ble_pwr == BLE_PWR_AUTO) LOGln("Lbpd");
+  else LOGln("Lbp%d", profile.ble_pwr);
+  LOGln("%s", profile.i2cClock == 400000 ? "LI" : "Li");
 }
 
-void printPreferencesProfile() {
-  LOGln("  Preferences profile:");
-  LOG("    Namespace: ");
-  LOGln("%s", BIOZ_PREF_NAMESPACE);
-  LOG("    Schema: ");
-  LOGln("%u", BIOZ_PREF_SCHEMA_VERSION);
-  LOG("    Calibration version: ");
-  LOGln("%u", BIOZ_SCAN_CAL_VERSION);
-  LOG("    Reliability map version: ");
-  LOGln("%u", BIOZ_RELIABILITY_MAP_VERSION);
-  LOG("    Correction enabled: ");
-  LOGln("%s", bioz_scan_cal_enabled ? "YES" : "NO");
-  LOG("    Global K ppm: ");
-  LOG("%lu", static_cast<unsigned long>(biozScanCalibrationKppm()));
-  LOG(" (");
-  LOG("%.6f", bioz_scan_cal_global_k);
-  LOGln(")");
-  LOG("    Scan: avg=");
-  LOG("%u", scan_avg);
-  LOG(", fast=");
-  LOG("%d", scan_fast ? 1 : 0);
-  LOG(", full=");
-  LOG("%d", scan_fullrange ? 1 : 0);
-  LOG(", internal=");
-  LOG("%d", scan_internal ? 1 : 0);
-  LOG(", phase=");
-  LOG("%d", (scan_phase_range == BIOZ_SCAN_PHASE_REDUCED) ? 1 : 0);
-  LOG(", ahpf-mode=");
-  LOG("%s", scanAhpfModeLabel(scan_ahpf_mode));
-  LOG(", fixed-ahpf=");
-  LOG("%s", scanAhpfOverrideLabel(scan_fixed_ahpf));
-  LOG(", int-ahpf=");
-  LOG("%u", scan_internal_bist_ahpf);
-  LOG(", settle=");
-  LOG("%u", scan_settle_samples);
-  LOG(", current-settle=");
-  LOG("%u", scan_current_change_settle_samples);
-  LOG(", max-current=");
-  LOG("%ld", static_cast<long>(scan_max_current_nA));
-  LOG(", autorange=");
-  LOG("%d", scan_autorange_enable ? 1 : 0);
-  LOG(", human-safe=");
-  LOGln("%d", scan_human_safe ? 1 : 0);
-  LOG("    BIOZ default: current=");
-  LOG("%lu", static_cast<unsigned long>(bioz_current));
-  LOG(" nA, wires=");
-  LOGln("%s", bioz_fourleads ? "4" : "2");
-}
-
-// AFE Preferences Profile Save/Load
-//////////////////////////////////////////////////////////////////////////////////////////////
-
-// Read the saved BLE name and BLE settings; independent of the settings schema so it can run before BLE starts
-void loadBleName() {
-  Preferences prefs;
-  if (!prefs.begin(BIOZ_PREF_NAMESPACE, true)) return;
-  if (prefs.isKey("ble_name")) {
-    char tmp[BLE_NAME_MAX + 1U];
-    if (prefs.getString("ble_name", tmp, sizeof(tmp)) > 0U) strlcpy(ble_name, tmp, sizeof(ble_name));
+bool validBleName(const char* name, size_t length) {
+  if (!length) return false;
+  for (size_t i = 0; i < length; ++i) {
+    if (name[i] < ' ' || name[i] > '~') return false;
   }
-  ble_en   = prefs.getBool("ble_en", ble_en);
-  ble_mode = prefs.getUChar("ble_mode", ble_mode);
-  ble_pwr  = prefs.getChar("ble_pwr", ble_pwr);
-  if (ble_mode > 3U) ble_mode = BLE_MODE_DEFAULT;
-  if (ble_pwr != BLE_PWR_AUTO && (ble_pwr < BLE_PWR_MIN || ble_pwr > BLE_PWR_MAX)) ble_pwr = BLE_PWR_AUTO;
-  prefs.end();
-}
-
-bool savePreferencesProfile() {
-  Preferences prefs;
-  if (!prefs.begin(BIOZ_PREF_NAMESPACE, false)) {
-    LOGW("Preferences save failed: namespace open failed");
-    return false;
-  }
-
-  prefs.putUShort("schema", BIOZ_PREF_SCHEMA_VERSION);
-  prefs.putString("ble_name", ble_name);
-  prefs.putBool("ble_en", ble_en); prefs.putUChar("ble_mode", ble_mode); prefs.putChar("ble_pwr", ble_pwr);
-  prefs.putUShort("cal_ver", BIOZ_SCAN_CAL_VERSION);
-  prefs.putUShort("rel_ver", BIOZ_RELIABILITY_MAP_VERSION);
-  prefs.putBool("cal_en", bioz_scan_cal_enabled);
-  prefs.putUInt("cal_k_ppm", biozScanCalibrationKppm());
-  prefs.putUChar("scan_avg", scan_avg);
-  prefs.putBool("scan_fast", scan_fast);
-  prefs.putBool("scan_full", scan_fullrange);
-  prefs.putBool("scan_int", scan_internal);
-  prefs.putUChar("scan_phase", (scan_phase_range == BIOZ_SCAN_PHASE_REDUCED) ? 1U : 0U);
-  prefs.putUChar("scan_ahpf_mode", static_cast<uint8_t>(scan_ahpf_mode));
-  prefs.putUChar("scan_fixed_ahpf", scan_fixed_ahpf);
-  prefs.putUChar("scan_ahpf", scan_internal_bist_ahpf);
-  prefs.putUChar("scan_settle", scan_settle_samples);
-  prefs.putUChar("scan_csettle", scan_current_change_settle_samples);
-  prefs.putUInt("scan_max_cur", static_cast<uint32_t>(scan_max_current_nA));
-  prefs.putBool("scan_auto", scan_autorange_enable);
-  prefs.putBool("scan_hsafe", scan_human_safe);
-  prefs.putUInt("bioz_current", bioz_current);
-  prefs.putBool("bioz_4wire", bioz_fourleads);
-  prefs.end();
-  LOGln("Preferences profile saved");
   return true;
 }
 
-bool loadPreferencesProfile(bool report) {
-  Preferences prefs;
-  if (!prefs.begin(BIOZ_PREF_NAMESPACE, true)) {
-    if (report) {
-      LOGW("Preferences load failed: namespace open failed");
-    }
-    return false;
-  }
+bool validSettings(const Settings& p) {
+  const size_t nameLength = strnlen(p.ble_name, sizeof(p.ble_name));
+  return p.current_mode >= MODE_IDLE && p.current_mode <= MODE_BIOZ_SCAN &&
+         p.ecg_speed <= 2 && p.ecg_gain <= 3 && (p.ecg_lpf <= 3 || p.ecg_lpf == ECG_FILTER_AUTO) &&
+         (p.ecg_hpf <= 1 || p.ecg_hpf == ECG_FILTER_AUTO) &&
+         (p.ecg_notch == 0 || p.ecg_notch == 50 || p.ecg_notch == 60) &&
+         p.ecg_notch_q >= 1 && p.ecg_notch_q <= 100 &&
+         p.bioz_speed <= 1 && p.bioz_gain <= 3 && p.bioz_ahpf <= 7 && p.bioz_dlpf <= 3 &&
+         p.bioz_dhpf <= 3 && p.bioz_frequency >= 125 && p.bioz_frequency <= 128000 &&
+         p.bioz_current <= 96000 && p.bioz_phase >= -360 && p.bioz_phase <= 360 &&
+         p.scan_avg >= 1 && p.scan_avg <= 8 &&
+         (p.scan_phase_range == BIOZ_SCAN_PHASE_FULL || p.scan_phase_range == BIOZ_SCAN_PHASE_REDUCED) &&
+         p.scan_ahpf_mode >= BIOZ_SCAN_AHPF_DYNAMIC && p.scan_ahpf_mode <= BIOZ_SCAN_AHPF_BYPASS &&
+         p.scan_fixed_ahpf <= 7 && (p.scan_internal_bist_ahpf <= 7 || p.scan_internal_bist_ahpf == 255) &&
+         p.scan_settle_samples >= 1 && p.scan_current_change_settle_samples >= p.scan_settle_samples &&
+         p.scan_current_change_settle_samples <= 64 &&
+         p.scan_max_current_nA >= 55 && p.scan_max_current_nA <= 96000 &&
+         (!p.scan_human_safe || (!p.scan_autorange_enable && p.scan_max_current_nA == 8000 && p.bioz_current <= 8000)) &&
+         p.cal_resistance >= 1 && p.cal_resistance <= 100000 && p.cal_modulation <= 3 && p.cal_mod_freq <= 4 &&
+         p.bioz_scan_cal_global_k >= 0.5f && p.bioz_scan_cal_global_k <= 2.0f &&
+         p.ble_mode <= 3 && (p.ble_pwr == BLE_PWR_AUTO || (p.ble_pwr >= BLE_PWR_MIN && p.ble_pwr <= BLE_PWR_MAX)) &&
+         nameLength <= BLE_NAME_MAX && validBleName(p.ble_name, nameLength) &&
+         p.usbDecimation && p.bleDecimation &&
+         p.usbThroughput >= 500 && p.usbThroughput <= 4000000 &&
+         p.bleThroughput >= 500 && p.bleThroughput <= 4000000 &&
+         p.hostBaud >= 9600 && p.hostBaud <= 2000000 &&
+         (p.i2cClock == 100000 || p.i2cClock == 400000);
+}
 
-  const uint16_t schema = prefs.getUShort("schema", 0U);
-  if (schema != BIOZ_PREF_SCHEMA_VERSION) {
-    prefs.end();
-    if (report) {
-      LOGW("No compatible preferences profile found");
-    }
-    return false;
-  }
+struct ProfileRecord {
+  uint32_t version = 2;
+  Settings values;
+  uint32_t checksum = 0;
+};
 
+uint32_t profileChecksum(const ProfileRecord& record) {
+  const auto* data = reinterpret_cast<const uint8_t*>(&record);
+  uint32_t hash = 2166136261UL;
+  for (size_t i = 0; i < offsetof(ProfileRecord, checksum); ++i) hash = (hash ^ data[i]) * 16777619UL;
+  return hash;
+}
+
+const char* profileSlot(uint8_t slot) { return slot == 0 ? "profile0" : "profile1"; }
+
+bool readProfileSlot(Preferences& prefs, uint8_t slot, ProfileRecord& record) {
+  const char* key = profileSlot(slot);
+  return prefs.getBytesLength(key) == sizeof(record) &&
+         prefs.getBytes(key, &record, sizeof(record)) == sizeof(record) &&
+         record.version == 2 && record.checksum == profileChecksum(record) && validSettings(record.values);
+}
+
+// Legacy decoding supplies defaults for the fields that the original
+// multi-key profile did not store.
+Settings migrateLegacyProfile(Preferences& prefs) {
+  const Settings live = settings;
+  settings = Settings{};
   const uint32_t k_ppm = prefs.getUInt("cal_k_ppm", BIOZ_SCAN_CAL_DEFAULT_GLOBAL_K_PPM);
   if (k_ppm >= 500000UL && k_ppm <= 2000000UL) {
     bioz_scan_cal_global_k = static_cast<float>(k_ppm) / 1000000.0f;
@@ -1436,25 +1503,58 @@ bool loadPreferencesProfile(bool report) {
     bioz_current = static_cast<uint32_t>(scan_max_current_nA);
   }
 
-  prefs.end();
-  loadBleName();
-  if (report) {
-    LOGln("Preferences profile loaded");
-    printPreferencesProfile();
+
+  const String savedName = prefs.getString("ble_name", "");
+  if (validBleName(savedName.c_str(), savedName.length())) strlcpy(ble_name, savedName.c_str(), sizeof(ble_name));
+  ble_en = prefs.getBool("ble_en", ble_en);
+  const uint8_t mode = prefs.getUChar("ble_mode", ble_mode);
+  if (mode <= 3) ble_mode = mode;
+  const int8_t power = prefs.getChar("ble_pwr", ble_pwr);
+  if (power >= BLE_PWR_MIN && power <= BLE_PWR_MAX) ble_pwr = power;
+  const Settings migrated = settings;
+  settings = live;
+  return migrated;
+}
+
+ProfileState readProfile(Settings& profile) {
+  Preferences prefs;
+  if (!prefs.begin(BIOZ_PREF_NAMESPACE, true)) return ProfileState::Missing;
+  if (prefs.isKey("active")) {
+    const uint8_t slot = prefs.getUChar("active", 255);
+    if (slot == 254) return ProfileState::Missing;
+    ProfileRecord record;
+    if (slot > 1 || !readProfileSlot(prefs, slot, record)) return ProfileState::Invalid;
+    profile = record.values;
+    return ProfileState::Current;
   }
-  return true;
+  if (!prefs.isKey("schema")) return ProfileState::Missing;
+  if (prefs.getUShort("schema") != BIOZ_PREF_SCHEMA_VERSION) return ProfileState::Invalid;
+  profile = migrateLegacyProfile(prefs);
+  return validSettings(profile) ? ProfileState::Legacy : ProfileState::Invalid;
+}
+
+bool savePreferencesProfile() {
+  Preferences prefs;
+  ProfileRecord record;
+  record.values = settings;
+  record.checksum = profileChecksum(record);
+  if (!validSettings(settings) || !prefs.begin(BIOZ_PREF_NAMESPACE, false)) return false;
+  const uint8_t candidate = prefs.getUChar("active", 254) == 0 ? 1 : 0;
+  ProfileRecord verified;
+  return prefs.putBytes(profileSlot(candidate), &record, sizeof(record)) == sizeof(record) &&
+         readProfileSlot(prefs, candidate, verified) &&
+         memcmp(&record, &verified, sizeof(record)) == 0 &&
+         prefs.putUChar("active", candidate) == sizeof(candidate);
 }
 
 bool clearPreferencesProfile() {
   Preferences prefs;
-  if (!prefs.begin(BIOZ_PREF_NAMESPACE, false)) {
-    LOGW("Preferences clear failed: namespace open failed");
-    return false;
-  }
-  const bool ok = prefs.clear();
-  prefs.end();
-  LOGln("%s", ok ? "Preferences profile cleared" : "Preferences clear failed");
-  return ok;
+  if (!prefs.begin(BIOZ_PREF_NAMESPACE, false) || prefs.putUChar("active", 254) != 1) return false;
+  // The selector prevents a partially erased legacy profile from reappearing.
+  if (prefs.isKey("schema")) prefs.remove("schema");
+  if (prefs.isKey("profile0")) prefs.remove("profile0");
+  if (prefs.isKey("profile1")) prefs.remove("profile1");
+  return true;
 }
 
 // Apply current settings to AFE (setup based on mode)
@@ -1464,7 +1564,6 @@ void applySettings() {
   if (measurement_running) {
     LOGln("Stopping measurement before applying new settings...");
     stopMeasurement();
-    delay(100);
   }
 
   LOGI("Applying settings for mode: %s", getModeName(current_mode));
@@ -1593,9 +1692,166 @@ void applySettings() {
       break;
 
     default:
-      LOGln("Unknown mode");
+      LOGE("Unknown mode");
       break;
   }
+}
+
+void applyLinkSettings() {
+  usbOutput.decimation = settings.usbDecimation;
+  bleOutput.decimation = settings.bleDecimation;
+  usbOutput.throughput = settings.usbThroughput;
+  bleOutput.throughput = settings.bleThroughput;
+  usbOutput.phase = bleOutput.phase = 0;
+}
+
+bool verifyAfeStart() {
+  const ModeRuntimePolicy policy = getModeRuntimePolicy(current_mode);
+  afe.readAllRegisters();
+  const uint32_t value = cnfg_gen.all & 0xffffff;
+  return value != 0xffffff &&
+         (!policy.expect_ecg || cnfg_gen.bit.en_ecg == 1) &&
+         (!policy.expect_bioz || cnfg_gen.bit.en_bioz == 1);
+}
+
+bool applyConfiguration(const Settings& requested, bool resume) {
+  const Settings candidate = requested; // requested may alias the live settings
+  if (!validSettings(candidate)) {
+    LOGE("Invalid profile settings");
+    return false;
+  }
+  if (candidate.current_mode == MODE_BIOZ_SCAN && candidate.scan_internal && candidate.cal_resistance > UINT16_MAX) {
+    LOGE("Internal scan resistor must be 1..65535 Ohm");
+    return false;
+  }
+  const Settings previous = settings;
+  const Settings previousApplied = appliedSettings;
+  const bool wasRunning = measurement_running;
+  if (candidate.current_mode != MODE_IDLE && !afeSpiHealthy()) {
+    ++configurationFailures;
+    lastAfeFailure = "SPI check before configure";
+    if (wasRunning) stopMeasurement();
+    afeAvailable = false;
+    lastAfeRecovery = "AFE unavailable before apply";
+    LOGE("MAX30001G SPI check failed before configuration");
+    return false;
+  }
+  if (wasRunning) stopMeasurement();
+  settings = candidate;
+  applySettings();
+  if (resume && current_mode != MODE_IDLE) startMeasurement();
+  if (current_mode != MODE_IDLE && (!afeSpiHealthy() || (measurement_running && !verifyAfeStart()))) {
+    ++configurationFailures;
+    lastAfeFailure = "configuration readback";
+    if (measurement_running) stopMeasurement();
+    settings = previousApplied;
+    applySettings();
+    if (wasRunning && settings.current_mode != MODE_IDLE) startMeasurement();
+    const bool rollbackOK = afeSpiHealthy() && (!measurement_running || verifyAfeStart());
+    if (!rollbackOK && measurement_running) stopMeasurement();
+    if (!rollbackOK) afe.stop();
+    afeAvailable = rollbackOK;
+    lastAfeRecovery = rollbackOK ? "previous AFE configuration restored" : "AFE rollback failed";
+    settings = previous;
+    LOGE("MAX30001G configuration failed; %s", lastAfeRecovery);
+    return false;
+  }
+  appliedSettings = settings;
+  if (current_mode != MODE_IDLE) afeAvailable = true;
+  return true;
+}
+
+void scheduleRadio(LifecycleAction action, const Settings& previous, const Settings& previousApplied,
+                   bool previousRunning, bool restoreProfile) {
+  radioRollback = {previous, previousApplied, previousRunning, ble_on, restoreProfile, true,
+                   activeBleMode, activeBlePower, {}};
+  strlcpy(radioRollback.activeName, activeBleName, sizeof(radioRollback.activeName));
+  lifecycleAction = action;
+}
+
+void requestLiveProfile(const Settings& candidate) {
+  const Settings previous = settings;
+  const Settings previousApplied = appliedSettings;
+  const bool running = measurement_running;
+  if (!applyConfiguration(candidate, running)) return;
+  applyLinkSettings();
+  applyPanelSettings();
+  LifecycleAction action = LifecycleAction::None;
+  if (ble_on && !ble_en) action = LifecycleAction::StopBle;
+  else if (!ble_on && ble_en) action = LifecycleAction::StartBle;
+  else if (ble_on && (activeBleMode != ble_mode || activeBlePower != ble_pwr ||
+                     strcmp(activeBleName, ble_name) != 0)) action = LifecycleAction::RestartBle;
+  if (action != LifecycleAction::None) {
+    scheduleRadio(action, previous, previousApplied, running, true);
+    LOGI("Settings applied; BLE transition pending");
+  } else LOGI("Profile applied");
+}
+
+void printHeaders() {
+  const ModeRuntimePolicy policy = getModeRuntimePolicy(current_mode);
+  if (policy.expect_scan) {
+    const Settings& output = measurement_running ? appliedSettings : settings;
+    LOGln("frequency_hz,magnitude_ohm,phase_deg%s",
+          output.bioz_scan_cal_enabled && !output.scan_internal ? ",reliability" : "");
+    return;
+  }
+  if (policy.expect_ecg) LOGln("%s grouped samples%s", policy.ecg_label,
+                              policy.expect_bioz ? " (optional when the BIOZ group arrives first)" : "");
+  if (policy.expect_bioz) LOGln("%s grouped samples", policy.bioz_label);
+  if (policy.expect_ecg && current_mode != MODE_ECG_CAL && (measurement_running ? appliedSettings.ecg_rtor : ecg_rtor))
+    LOGln("RR [ms], HR [bpm] (optional groups after sample groups)");
+  if (!policy.expect_ecg && !policy.expect_bioz) LOGln("Off mode defines no telemetry records.");
+}
+
+void printLinkStatus(bool bluetooth) {
+  const LinkOutput& link = bluetooth ? bleOutput : usbOutput;
+  LOGln("%s queued %u bytes, transport accepted %lu bytes; drops: record %lu, reply %lu, diagnostic %lu, spectrum %lu; session resets %lu",
+        bluetooth ? "BLE" : "USB", static_cast<unsigned>(link.queue.available()),
+        (unsigned long)link.accepted, (unsigned long)link.recordsDropped, (unsigned long)link.repliesDropped,
+        (unsigned long)link.diagnosticsDropped, (unsigned long)link.spectraLost, (unsigned long)link.resets);
+  if (bluetooth) {
+    LOGln("Radio %s, peer %s, notifications %s, submitted %lu bytes this start, stall recoveries %lu",
+          bleShutdownIncomplete ? "shutdown incomplete" : ble_on ? "on" : "off",
+          ble_on && ble.isConnected() ? "connected" : "absent", bleReady() ? "ready" : "unavailable",
+          (unsigned long)(ble_on ? ble.getBytesTx() : 0), (unsigned long)bleStallRecoveries);
+    LOGln("Active name %s; last BLE failure %s", ble_on ? activeBleName : "--", lastBleFailure);
+  } else {
+    LOGln("Bus %s, host %s", usbBusPresent ? "present" : "absent", Serial ? "ready" : "unavailable");
+  }
+}
+
+void printLinkRate(bool bluetooth) {
+  const auto policy = getModeRuntimePolicy(current_mode);
+  const auto& link = bluetooth ? bleOutput : usbOutput;
+  if (policy.expect_scan) {
+    LOGln("BIOZ scan exports all completed bins together, independent of decimation.");
+    return;
+  }
+  const float biozRate = measurement_running ? BIOZ_samplingRate : requestedBiozSamplingRateSps(bioz_speed);
+  const float ecgRate = measurement_running ? ECG_samplingRate : requestedEcgSamplingRateSps(ecg_speed);
+  const float rate = policy.expect_bioz ? biozRate / max(1, (int)active_bioz_fifo_threshold) :
+                     policy.expect_ecg ? ecgRate / max(1, (int)active_ecg_fifo_threshold) : 0;
+  LOGln("%s nominal grouped records %.2f/s after factor %u; FIFO batches can coalesce",
+        bluetooth ? "BLE" : "USB", rate / link.decimation, link.decimation);
+}
+
+void printRegisters(char command) {
+  if (command == 't') {
+    afe.readStatusRegisters();
+    LOGln("STATUS = 0x%06lx", (unsigned long)(status.all & 0xffffff));
+    return;
+  }
+  afe.readAllRegisters();
+  if (command == 'r') {
+    LOGln("STATUS = 0x%06lx, INFO = 0x%06lx", (unsigned long)status.all, (unsigned long)info.all);
+    LOGln("EN_INT1 = 0x%06lx, EN_INT2 = 0x%06lx", (unsigned long)en_int1.all, (unsigned long)en_int2.all);
+    LOGln("MNGR_INT = 0x%06lx, MNGR_DYN = 0x%06lx", (unsigned long)mngr_int.all, (unsigned long)mngr_dyn.all);
+  }
+  LOGln("CNFG_GEN = 0x%06lx, CNFG_CAL = 0x%06lx", (unsigned long)cnfg_gen.all, (unsigned long)cnfg_cal.all);
+  LOGln("CNFG_EMUX = 0x%06lx, CNFG_ECG = 0x%06lx", (unsigned long)cnfg_emux.all, (unsigned long)cnfg_ecg.all);
+  LOGln("CNFG_BMUX = 0x%06lx, CNFG_BIOZ = 0x%06lx", (unsigned long)cnfg_bmux.all, (unsigned long)cnfg_bioz.all);
+  LOGln("CNFG_BIOZ_LC = 0x%06lx, CNFG_RTOR1 = 0x%06lx, CNFG_RTOR2 = 0x%06lx",
+        (unsigned long)cnfg_bioz_lc.all, (unsigned long)cnfg_rtor1.all, (unsigned long)cnfg_rtor2.all);
 }
 
 // USER INTERFACE
@@ -1603,100 +1859,100 @@ void applySettings() {
 
 // Help Menu
 void helpMenu() {
-  LOGln("================================================================================");
-  LOGln("| MAX30001G ECG and Bio-Impedance Program                                      |");
-  LOGln("| 2026 Urs Utzinger & GPT                                                      |");
-  LOGln("================================================================================");
-  LOGln("| GENERAL COMMANDS                       | DATA COMMANDS                       |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| ?: help screen                         | z: toggle data reporting on/off     |");
-  LOGln("| s: show current settings               | z[s|b|a]: USB, BLE, both, off       |");
-  LOGln("| a: apply current settings (re-setup)   | z[S|B|A]: USB, BLE, both, on        |");
-  LOGln("| h: run health check                    |                                     |");
-  LOGln("| i: print device info                   | c: reset sample counter             |");
-  LOGln("| r: print all registers                 | f: FIFO reset                       |");
-  LOGln("| t: print status registers              |                                     |");
-  LOGln("| p: print config registers              |                                     |");
-  LOGln("| x: reboot                              |                                     |");
-  LOGln("================================================================================");
-  LOGln("| PERSISTENCE                            | RAM SNAPSHOT                        |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| Ps: save NVS preferences               | (: save volatile register snapshot  |");
-  LOGln("| Pl: load NVS preferences               | ): restore volatile register snap   |");
-  LOGln("| Pd: print NVS preferences              |                                     |");
-  LOGln("| Pc: clear NVS preferences              |                                     |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| OPERATION MODES (auto-stop previous)   | START/STOP                          |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| m1: ECG mode                           | .: toggle start/stop                |");
-  LOGln("| m2: BIOZ mode                          | >: start measurement                |");
-  LOGln("| m3: ECG + BIOZ mode                    | <: stop measurement                 |");
-  LOGln("| m4: ECG signal calibration             |                                     |");
-  LOGln("| m5: BIOZ signal calibration            |                                     |");
-  LOGln("| m6: BIOZ internal impedance            |                                     |");
-  LOGln("| m7: BIOZ external impedance            |                                     |");
-  LOGln("| m8: BIOZ impedance spectroscopy        |                                     |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| ECG SETTINGS                           | BIOZ SETTINGS                       |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| Es<n>: speed      (0-2)     Es1        | Bs<n>: speed      (0-1)     Bs0     |");
-  LOGln("| Eg<n>: gain       (0-3)     Eg2        | Bg<n>: gain       (0-3)     Bg1     |");
-  LOGln("| El<n>: dig LPF    (0-3,255) El255      | Ba<n>: analog HPF (0-7)     Ba1     |");
-  LOGln("| Eh<n>: dig HPF    (0-1,255) Eh255      | Bd<n>: digital LPF(0-3)     Bd1     |");
-  LOGln("| Ee<n>: leads      (2 or 3)  Ee3        | Bh<n>: digital HPF(0-3)     Bh0     |");
-  LOGln("| Er<n>: R-to-R     (0=off,1) Er1        |                                     |");
-  LOGln("| En<n>: notch  (0=off,50,60) En0        | Bf<n>: frequency Hz         Bf8000  |");
-  LOGln("| Eq<n>: notch Q    (1-100)   Eq20       | Bc<n>: current nA           Bc8000  |");
-  LOGln("|                                        | Bp<n>: phase deg            Bp0     |");
-  LOGln("|                                        | Bl<n>: lead bias  (0=off,1) Bl1     |");
-  LOGln("|                                        | Bo<n>: lead-off   (0=off,1) Bo0     |");
-  LOGln("|                                        | Bw<n>: wires      (2 or 4)  Bw2     |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| BIOZ SCAN SETTINGS                     | INTERNAL CALIBRATION SETTINGS       |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| Sa<n>: averages   (1-8)     Sa8        | Cr<n>: internal resistor    Cr1000  |");
-  LOGln("| Sf<n>: fast mode  (0=off,1) Sf0        | Cm<n>: cal modulation(0-3)  Cm0     |");
-  LOGln("| Sr<n>: full range (0=off,1) Sr0        | Cf<n>: mod frequency(0-4)   Cf3     |");
-  LOGln("| Si<n>: source     (0=ext,1=int) Si0    | Ce<n>: ECG sig mode(0/1)    Ce1     |");
-  LOGln("| Sp<n>: phase rng  (0=full,1) Sp0       | Cb<n>: BIOZ sig mode(0/1)   Cb0     |");
-  LOGln("| Sh<n>: AHPF mode  (0=dyn,1=fix,2=byp)  |-------------------------------------|");
-  LOGln("| Sv<n>: fixed AHPF (0-7)     Sv1        |                                     |");
-  LOGln("| Sx<n>: int AHPF   (255,0-7) Sx255      |                                     |");
-  LOGln("| St<n>: settle     (1-64)    St24       | Sm<n>: max current nA       Sm96000 |");
-  LOGln("| Sc<n>: cur settle (1-64)    Sc24       | So<n>: autorange  (0=off,1) So1     |");
-  LOGln("|                                        | Sy<n>: human-safe (0/1)     Sy0     |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| Kp:    print scan calibration          | Kr:  reset scan calibration default |");
-  LOGln("| Kg<n>: set global K ppm (1250650)      | Ke<n>: enable correction (0/1)      |");
-  LOGln("|========================================|=====================================|");
-  LOGln("| LOG LEVEL                              | SPECIAL                             |");
-  LOGln("|----------------------------------------|-------------------------------------|");
-  LOGln("| l0: debug (verbose)                    | w: AFE software reset               |");
-  LOGln("| l1: info (default)                     | y: AFE synchronize                  |");
-  LOGln("| l2: warnings                           | k: AFE clear latched status flags   |");
-  LOGln("| l3: errors only                        |                                     |");
-  LOGln("| l4: critical only                      |                                     |");
-  LOGln("| l5: none (silent)                      |                                     |");
-  LOGln("================================================================================");
-  LOGln("| ENGINEERING: BLUETOOTH SERIAL (on by default)                                |");
-  LOGln("|------------------------------------------------------------------------------|");
-  LOGln("| Lb / LB: BLE stop / start (Ps: boot)   | Lm<0-3>: BLE mode (BLE restarts)    |");
-  LOGln("| Ln<name>: BLE name (Ps, Lb, LB)        |   0 Fast      7.5 ms link  +9 dBm   |");
-  LOGln("| Lt<dBm>: BLE power, -24 to +9 dBm      |   1 LowPower  60-120 ms    -6 dBm   |");
-  LOGln("|   e.g. -12 -9 -6 -3 0 3 6 9            |   2 LongRange coded PHY    +9 dBm   |");
-  LOGln("| Lta: default power of the mode         |   3 Balanced  15-30 ms      0 dBm   |");
-  LOGln("| Lbs: BLE library status (to USB)       | Power shown is the link power;      |");
-  LOGln("| Default: on, mode 0, power auto        | advertising is lower in 1 and 3.    |");
-  LOGln("| A stuck BLE sender restarts BLE.       | Fast and LongRange use the most.    |");
-  LOGln("================================================================================");
-  LOGln("");
-  LOGln("Examples:");
-  LOGln("  m1       - Switch to ECG mode");
-  LOGln("  Eg3      - Set ECG gain to 160 V/V (level 3)");
-  LOGln("  Bf40000  - Set BIOZ frequency to 40 kHz");
-  LOGln("  .        - Start/stop measurement");
-  LOGln("  z        - Toggle continuous data display");
-  LOGln("");
+  constexpr char border[]  = "=====================================================================================";
+  constexpr char divide[]  = "|-----------------------------------------|-----------------------------------------|";
+  constexpr char ddivide[] = "|=========================================|=========================================|";
+  auto row = [](const char* left, const char* right) {
+    LOGln("| %-39s | %-39s |", left, right);
+  };
+  LOGln("%s", border);
+  char title[80];
+  snprintf(title, sizeof(title), "MediBrick ECG and BIOZ Firmware %s", FIRMWARE_VERSION);
+  LOGln("| %-81s |", title);
+  LOGln("%s", border);
+
+  row("GENERAL COMMANDS",                        "DATA AND START/STOP");
+  LOGln("%s", divide);
+  row("?: help; s: settings; i: boot/status",    "H: telemetry fields");
+  row("x: reboot",                               "z: toggle data reporting");
+  row("D9 button: tap to cycle pages",           "zS/zs: USB; zB/zb: BLE; zA/za: both");
+  row(" hold 2 s and release to sleep",         " uppercase enables, lowercase disables");
+  row("l / l0..5: logger level",                 ">: start; <: stop; .: toggle");
+  row(" 0 debug, 1 info (default), 2 warning",   "A / A0 / A1: show/off/on autostart");
+  row(" 3 error, 4 critical, 5 none",             " default A0; telemetry off at boot");
+  LOGln("%s", ddivide);
+
+  row("PERSISTENCE",                             "MEASUREMENT MODES");
+  LOGln("%s", divide);
+  row("Ps: save settings",                       "m: mode and run state; m0: Off");
+  row("Pl: load/apply settings",                 "m1: ECG; m2: BIOZ; m3: ECG + BIOZ");
+  row("Pc: clear saved settings",                "m4/m5: ECG/BIOZ signal calibration");
+  row("Pr: apply defaults in RAM",               "m6/m7: int/ext impedance calibration");
+  row("Pd: show saved settings",                 "m8: BIOZ spectroscopy");
+  LOGln("%s", ddivide);
+
+  row("AFE STATUS AND DATA",                     "AFE CONTROL");
+  LOGln("%s", divide);
+  row("h: health; r/t/p: all/status/cfg regs",   "a: apply; w: reset AFE; y: sync");
+  row("E/B: latest ECG/BIOZ sample",             "k: clear latched status flags");
+  row("c: reset session sample count",           "(: save register snapshot in RAM");
+  row("f: FIFO reset",                           "): restore register snapshot");
+  row("",                                        " a stops acquisition; > starts it");
+  LOGln("%s", ddivide);
+
+  row("ENGINEERING: ECG",                        "ENGINEERING: BIOZ");
+  LOGln("%s", divide);
+  row("Es: status; Es0..2: rate   (Es1)",        "Bs: status; Bs0..1: rate (Bs0)");
+  row("Eg0..3: gain               (Eg2)",        "Bg0..3: gain             (Bg1)");
+  row("Ee2/3: leads               (Ee3)",        "Ba0..7: analog HPF       (Ba1)");
+  row("Er0/1: R-to-R              (Er1)",        "Bd0..3: digital LPF      (Bd1)");
+  row("El0..3/255: LPF          (El255)",        "Bh0..3: digital HPF      (Bh0)");
+  row("Eh0..1/255: HPF          (Eh255)",        "Bf125..128000 Hz      (Bf8000)");
+  row("  255 selects the mode default",          "Bc0..96000 nA         (Bc8000)");
+  row("En0/50/60: notch off/Hz    (En0)",        "Bp-360..360 degrees      (Bp0)");
+  row("Eq1..100: notch Q         (Eq20)",        "Bw2/4: wires             (Bw2)");
+  row("",                                        "Bl0/1: lead bias off/on  (Bl1)");
+  row("",                                        "Bo0/1: lead-off detect   (Bo0)");
+  LOGln("%s", ddivide);
+
+  row("ENGINEERING: BIOZ SCAN",                  "ENGINEERING: CALIBRATION");
+  LOGln("%s", divide);
+  row("Sa1..8: averages           (Sa8)",        "Cr1..100000: resistor Ohm  (Cr1000)");
+  row("Sf0/1: fast                (Sf0)",        "Cm0..3: modulation            (Cm0)");
+  row("Sr0/1: reduced/full freq   (Sr0)",        "Cf0..4: modulation rate       (Cf3)");
+  row("Si0/1: external/internal   (Si0)",        "Ce0/1: ECG bipolar/unipolar   (Ce1)");
+  row("Sp0/1: full/reduced phase  (Sp0)",        "Cb0/1: BIOZ bipolar/unipolar  (Cb0)");
+  row("Sh0..2: AHPF dyn/fix/bypass (Sh0)",       "Kp: show scan correction");
+  row("Sv0..7: fixed AHPF         (Sv1)",        "Kr: reset scan correction");
+  row("Sx0..7/255: int AHPF     (Sx255)",        "Kg500000..2000000 ppm   (Kg1250650)");
+  row("St1..64: settle samples    (St24)",       "Ke0/1: scan correction off/on (Ke0)");
+  row("Sc1..64: current settle    (Sc24)",       " internal scan uses Cr1..65535");
+  row("Sm55..96000 nA: max     (Sm96000)",       "");
+  row("So0/1: autorange            (So1)",       "");
+  row("Sy0/1: fixed-current off/on (Sy0)",       "");
+  LOGln("%s", ddivide);
+
+  row("LINK: USB",                               "LINK: BLUETOOTH");
+  LOGln("%s", divide);
+  row("Lsa / Lsa1..255: decimation",             "Lba / Lba1..255: decimation");
+  row("Lsu / Lsu500..4000000 bytes/s estimate",  "Lbu / Lbu500..4000000 bytes/s estimate");
+  row("Lss: status; Lsr: nominal grouped rates", "Lbs: status; Lbr: nominal grouped rates");
+  row("Ls9600..2000000: UART baud, at boot",     "Lbn<name>: printable ASCII");
+  row(" native USB CDC ignores baud",           " 21-char cap, at next radio start");
+  row("",                                        "Lb / LB: stop / start BLE (default LB)");
+  row("",                                        "Lbm0..3: BLE mode (Lbm0)");
+  row("",                                        " 0 Fast, 1 LowPower, 2 LongRange");
+  row("",                                        " 3 Balanced; mode change restarts BLE");
+  row("",                                        "Lbp-24..9 dBm / Lbpd: default power");
+  LOGln("%s", ddivide);
+
+  row("ENGINEERING: OLED",                       "LINK: I2C");
+  LOGln("%s", divide);
+  row("O / o: OLED on/off, session only",        "Li / LI: 100 / 400 kHz; Lir: restart");
+  row("Oc / Oc0..255: contrast",                 "");
+  LOGln("%s", ddivide);
+  row("Ps saves settings for the next boot", "");
+  LOGln("%s", border);
 }
 
 // Show Current Settings
@@ -1711,13 +1967,11 @@ void showSettings() {
   LOG(" | Data Display: ");
   LOGln("%s", data_reporting ? "ON" : "OFF");
   LOG("Data Output: USB ");
-  LOG("%s", (data_output_mask & DATA_OUT_SERIAL) ? "ON" : "OFF");
+  LOG("%s", (data_reporting && (data_output_mask & DATA_OUT_SERIAL)) ? "ON" : "OFF");
   LOG(" | BLE ");
-  LOGln("%s", (data_output_mask & DATA_OUT_BLE) ? "ON" : "OFF");
-  LOGln("BLE: %s at boot (Lb), name %s (Ln), mode %s (Lm), power %s (Lt)", ble_en ? "ON" : "OFF", ble_name, bleModeName(ble_mode),
-        ble_pwr == BLE_PWR_AUTO ? "default of the mode" : (String(ble_pwr) + " dBm").c_str());
-  LOGln("BLE radio: %s%s, %lu bytes sent, %lu stall restarts", !ble_on ? "STOPPED" : ble.isConnected() ? "connected" : "ON (advertising)",
-        (ble_on && ble.isSubscribed()) ? ", subscribed" : "", (unsigned long)ble_bytes_sent, (unsigned long)ble_stall_restarts);
+  LOGln("%s", (data_reporting && (data_output_mask & DATA_OUT_BLE)) ? "ON" : "OFF");
+  printProfileSettings(settings);
+  printLinkStatus(true);
   LOG("FIFO Thresholds: ECG ");
   LOG("%u", active_ecg_fifo_threshold);
   LOG(" samples | BIOZ ");
@@ -1893,78 +2147,74 @@ void handleGeneralCommand(char cmd) {
       }
       break;
 
-    case 'i':  // Print device info
-      LOGln("==Device Info==");
-
-      LOGln("");
-      LOGln("AFE--");
-
-      afe.readInfo();
-      afe.printInfo();
-
-      if (battery_available) {
-        LOGln("");
-        LOGln("Battery--");
-        LOGln("  Charge state: %.2f%%, %.2f V", cell_percent, cell_voltage);
-        LOGln("  Charge rate: %.2f%%/hour", charge_rate_percent_per_hour);
-        LOGln("  Limits: low warning below %.0f %%, shutdown at %.0f %% or %.1f V after %lu s without USB host and without charging",
-              BATTERY_LOW_PERCENT, BATTERY_SHUTDOWN_PERCENT, BATTERY_SHUTDOWN_VOLT, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
-      } else {
-        LOGln("");
-        LOGln("Battery: not detected");
-      }
-
-      LOGln("");
-      LOGln("Routing--");
-      LOG("  Current command source/response destination: ");
-      LOGln("%s", active_command_source == CommandSource::Ble ? "BLE" : "USB Serial");
+    case 'i':
+      LOGln("== Boot and system ==");
+      LOGln("%s", bootReport);
+      LOGln("Uptime %lu s, loop %lu passes/s (latest %lu ms window)",
+            millis() / 1000UL, (unsigned long)loopRate, (unsigned long)rateWindowMs);
+      LOGln("8-bit heap free %u, minimum %u, largest block %u bytes",
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT),
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+#ifdef ECG_CPU_RUNTIME_STATS
+      if (cpuWindowReady) {
+        for (BaseType_t core = 0; core < configNUMBER_OF_CORES; ++core)
+          LOGln("Core %d estimated busy %.1f%% over the latest loop window", core, cpuBusy[core]);
+      } else LOGln("CPU observation window warming up");
+#else
+      LOGln("Per-core CPU idle runtime unavailable on this build");
+#endif
+      LOGln("== Acquisition ==");
+      LOGln("Mode m%d %s, %s, A%d; AFE %s", current_mode, getModeName(current_mode),
+            measurement_running ? "RUNNING" : "STOPPED", settings.autostart, afeAvailable ? "available" : "unavailable");
+      LOGln("Configuration failures %lu, acquisition timeouts %lu; last %s; recovery %s",
+            (unsigned long)configurationFailures, (unsigned long)acquisitionFaults, lastAfeFailure, lastAfeRecovery);
+      LOGln("ECG requested %.2f, driver %.2f; BIOZ requested %.2f, driver %.2f samples/s",
+            requestedEcgSamplingRateSps(ecg_speed), ECG_samplingRate,
+            requestedBiozSamplingRateSps(bioz_speed), BIOZ_samplingRate);
+      LOGln("Observed foreground drains ECG %.2f and BIOZ %.2f samples/s over %lu ms",
+            observedEcgRate, observedBiozRate, (unsigned long)rateWindowMs);
+      LOGln("Accepted ECG %lu, BIOZ %lu, RR %lu, spectrum bins %lu; FIFO flags ECG %lu, BIOZ %lu",
+            (unsigned long)ecgSamples, (unsigned long)biozSamples, (unsigned long)rtor_seen_count,
+            (unsigned long)spectrumBins, (unsigned long)ecgFifoEvents, (unsigned long)biozFifoEvents);
+      LOGln("Driver interrupt-service flags ECG %lu, BIOZ %lu, RR %lu",
+            (unsigned long)ecgServiceFlags, (unsigned long)biozServiceFlags, (unsigned long)rtorServiceFlags);
+      LOGln("Last drain age ECG %ld, BIOZ %ld ms (-1 unavailable); max AFE update %lu us",
+            ecgSamples ? (long)(millis() - last_ecg_data_ms) : -1L,
+            biozSamples ? (long)(millis() - last_bioz_data_ms) : -1L, (unsigned long)maxAcquisitionUs);
+      LOGln("Max AFE service gap %lu us. Exact FIFO sample loss, ISR edge count and sample timestamps unavailable",
+            (unsigned long)maxAcquisitionGapUs);
+      LOGln("Session ECG + BIOZ samples %lu (c resets); pending RR overflow %lu; formatter drops %lu",
+            (unsigned long)sample_count, (unsigned long)rtor_dropped_count, (unsigned long)formatterDrops);
+      LOGln("== Links ==");
       printDataOutputSettings();
-
-      LOGln("");
-      LOGln("USB Serial--");
-      LOG("  Connected: ");
-      LOGln("%s", static_cast<bool>(Serial) ? "YES" : "NO");
-      LOG("  Available for write: ");
-      LOGln("%d", Serial.availableForWrite());
-      // LOG("  Commands processed: ");
-      // LOGln("%lu", static_cast<unsigned long>(serial_command_count));
-      // LOG("  Most recent command (%u bytes): ", static_cast<unsigned>(serial_command_length));
-      // LOGln("%s", serial_last_command[0] != '\0' ? serial_last_command : "<none>");
-
-      LOGln("");
-      LOGln("BLE--");
-      LOG("  Connected: ");
-      LOGln("%s", (ble_on && ble.isConnected()) ? "YES" : "NO");
-      LOG("  Subscribed: ");
-      LOGln("%s", (ble_on && ble.isSubscribed()) ? "YES" : "NO");
-      LOG("  Pump mode: ");
-      LOGln("%s", ble.getPumpMode() == BLESerial::PumpMode::Task ? "Task" : "Polling");
-      LOG("  TX buffer free: ");
-      LOGln("%u", static_cast<unsigned>(ble.getTxFree()));
-      // LOG("  Commands processed: ");
-      // LOGln("%lu", static_cast<unsigned long>(ble_command_count));
-      // LOG("  Most recent command (%u bytes): ", static_cast<unsigned>(ble_command_length));
-      // LOGln("%s", ble_last_command[0] != '\0' ? ble_last_command : "<none>");
-      if (active_command_source == CommandSource::Ble) {
-        ble.printStats(ble);
-      } else {
-        ble.printStats(Serial);
-      }
-
+      printLinkStatus(false);
+      printLinkStatus(true);
+      LOGln("== I2C and power ==");
+      printPanelStatus();
+      printPowerStatus();
       break;
 
-    case 'r':  // Print all registers
-      afe.readAllRegisters();
-      afe.printAllRegisters();
+    case 'O': setDisplayEnabled(true); break;
+    case 'o': setDisplayEnabled(false); break;
+    case 'H': printHeaders(); break;
+    case 'E':
+    case 'B': {
+      const auto policy = getModeRuntimePolicy(current_mode);
+      const bool ecg = cmd == 'E';
+      const char* label = ecg ? policy.ecg_label : policy.bioz_label;
+      const bool valid = ecg ? validEcgSample && !ecg_timeout_reported : validBiozSample && !bioz_timeout_reported;
+      if (!measurement_running || !label || !valid) LOGln("%s fresh reading unavailable", ecg ? "ECG" : "BIOZ");
+      else LOGln("%s%.*f", label, ecg ? 3 : policy.bioz_raw ? 0 : 2, ecg ? latestEcg : latestBioz);
       break;
-
-    case 't':  // Print status
-      afe.readStatusRegisters();
-      afe.printStatus();
-      break;
-
-    case 'p':  // Print config registers
-      afe.printConfig();
+    }
+    case 'A': LOGln("A%d", settings.autostart); break;
+    case 'm': LOGln("m%d %s, %s", current_mode, getModeName(current_mode),
+                    measurement_running ? "RUNNING" : "STOPPED"); break;
+    case 'l': LOGln("l%d", logGetLevel()); break;
+    case 'r':
+    case 't':
+    case 'p':
+      printRegisters(cmd);
       break;
 
     case '(':  // Save config
@@ -1986,15 +2236,9 @@ void handleGeneralCommand(char cmd) {
       current_mode = MODE_IDLE;
       break;
 
-    case 'x':  // Reboot
-      LOGln("Rebooting...");
-      #ifdef ARDUINO_ARCH_ESP32
-          ESP.restart();
-      #elif defined(ARDUINO_ARCH_ESP8266)
-          ESP.restart();
-      #else
-        LOGln("Reboot not supported on this platform");
-      #endif
+    case 'x':
+      LOGI("Rebooting");
+      lifecycleAction = LifecycleAction::Reboot;
       break;
 
     case 'y':  // Synchronize
@@ -2015,8 +2259,6 @@ void handleGeneralCommand(char cmd) {
 
     case 'c':  // Reset sample counter
       sample_count = 0;
-      last_sample_count = 0;
-      last_time = millis();
       LOGln("Sample counter reset");
       break;
 
@@ -2029,7 +2271,7 @@ void handleGeneralCommand(char cmd) {
       break;
 
     case 'a':  // Apply settings
-      applySettings();
+      applyConfiguration(settings, false);
       break;
 
     case '.':  // Toggle start/stop
@@ -2049,7 +2291,7 @@ void handleGeneralCommand(char cmd) {
       break;
 
     default:
-      LOGln("Unknown command");
+      LOGE("Unknown command");
       break;
   }
 }
@@ -2060,74 +2302,118 @@ void handleParameterCommand(const char* command) {
   const char cmd2 = (command_len > 1U) ? command[1] : '\0';
   const char* numeric_text = (cmd1 == 'l') ? &command[1] : &command[2];
   char* numeric_end = nullptr;
+  errno = 0;
   const long value = strtol(numeric_text, &numeric_end, 10);
-  const bool numeric_valid =
-    numeric_text[0] != '\0' && numeric_end != numeric_text && *numeric_end == '\0';
+  const bool numeric_valid = numeric_text[0] != ' ' && numeric_text[0] != '\t' &&
+                             numeric_end != numeric_text && *numeric_end == '\0' && errno == 0;
 
-  // BLE device name, kept as typed; applied at next boot
-  if (cmd1 == 'L' && cmd2 == 'n') {
-    const char* name = &command[2];
-    while (*name == ' ' || *name == '\t') name++;
-    const size_t n = strlen(name);
-    bool ok = n > 0U && n <= BLE_NAME_MAX;
-    for (size_t i = 0; ok && i < n; i++) ok = (name[i] >= 0x20 && name[i] < 0x7F);
-    if (!ok) {
-      LOGln("Usage: Ln<name>, 1..%u printable ASCII characters", static_cast<unsigned>(BLE_NAME_MAX));
+  if (cmd1 == 'A' && command_len == 2 && (cmd2 == '0' || cmd2 == '1')) {
+    settings.autostart = cmd2 == '1';
+    LOGln("A%d", settings.autostart);
+    return;
+  }
+  if (strcmp(command, "Li") == 0 || strcmp(command, "LI") == 0 || strcmp(command, "Lir") == 0) {
+    if (command_len == 2) settings.i2cClock = cmd2 == 'I' ? 400000 : 100000;
+    requestI2cRecovery();
+    LOGln("I2C recovery requested at %lu Hz", (unsigned long)settings.i2cClock);
+    return;
+  }
+  if (strncmp(command, "Oc", 2) == 0) {
+    if (command_len == 2) LOGln("Oc%u", settings.oledContrast);
+    else if (numeric_valid && value >= 0 && value <= 255) {
+      settings.oledContrast = value;
+      applyPanelSettings();
+      LOGln("Oc%u", settings.oledContrast);
+    } else LOGE("Usage: Oc0..255");
+    return;
+  }
+
+  if (cmd1 == 'L' && ((cmd2 == 's' || cmd2 == 'b') && command_len >= 3)) {
+    const bool bluetooth = cmd2 == 'b';
+    const char op = command[2];
+    auto& link = bluetooth ? bleOutput : usbOutput;
+    if (op == 's' && command_len == 3) { printLinkStatus(bluetooth); return; }
+    if (op == 'r' && command_len == 3) { printLinkRate(bluetooth); return; }
+    if (op == 'a' || op == 'u') {
+      if (command_len > 3) {
+        errno = 0;
+        const long n = strtol(command + 3, &numeric_end, 10);
+        const long low = op == 'a' ? 1 : 500;
+        const long high = op == 'a' ? 255 : 4000000;
+        if (command[3] == ' ' || command[3] == '\t' || *numeric_end || errno || n < low || n > high) {
+          LOGE("L%c%c expects %ld..%ld", cmd2, op, low, high);
+          return;
+        }
+        if (op == 'a') {
+          (bluetooth ? settings.bleDecimation : settings.usbDecimation) = n;
+          link.decimation = n;
+          link.phase = 0;
+        } else {
+          (bluetooth ? settings.bleThroughput : settings.usbThroughput) = n;
+          link.throughput = n;
+        }
+      }
+      LOGln("L%c%c%lu", cmd2, op, op == 'a' ? (unsigned long)link.decimation : (unsigned long)link.throughput);
       return;
     }
-    strlcpy(ble_name, name, sizeof(ble_name));
-    LOGln("BLE name '%s', save with Ps; Lb then LB applies it now", ble_name);
-    return;
-  }
-
-  // BLE status of the library, printed on USB
-  if (cmd1 == 'L' && cmd2 == 'b' && command_len == 3U && command[2] == 's') {
-    if (ble_on) ble.printStats(Serial);
-    else        LOGln("BLE is stopped");
-    return;
-  }
-
-  // BLE stop / start now, the boot default is saved with Ps
-  if (cmd1 == 'L' && (cmd2 == 'b' || cmd2 == 'B') && command_len == 2U) {   // Lb: BLE stop, LB: BLE start now
-    ble_en = (cmd2 == 'B');
-    if (ble_en) {
-      bleStart();
-      LOGln(ble_on ? "BLE started as '%s', save with Ps to start it at boot" : "BLE start failed", ble_name);
-    } else {
-      LOGln("BLE stopped, save with Ps to keep it off after a reboot");   // before the stop: this may be the reply to a BLE command
-      bleStop();
-    }
-    return;
-  }
-
-  // BLE mode, BLE is restarted if it runs
-  if (cmd1 == 'L' && cmd2 == 'm') {
-    if (!numeric_valid || value < 0 || value > 3) { LOGln("Usage: Lm0 Fast, Lm1 LowPower, Lm2 LongRange, Lm3 Balanced"); return; }
-    ble_mode = static_cast<uint8_t>(value);
-    LOGln("BLE mode = %s, %s", bleModeName(ble_mode), ble_on ? "BLE restarts" : "save with Ps");   // before the restart: this may be the reply to a BLE command
-    if (ble_on) { bleStop(); bleStart(); }
-    return;
-  }
-
-  // BLE transmit power
-  if (cmd1 == 'L' && cmd2 == 't') {
-    const bool auto_pwr = (command_len == 3U && command[2] == 'a');
-    if (!auto_pwr && (!numeric_valid || value < BLE_PWR_MIN || value > BLE_PWR_MAX)) {
-      LOGln("Usage: Lt<%d..%d dBm>, Lta = default power of the BLE mode", BLE_PWR_MIN, BLE_PWR_MAX);
+    if (bluetooth && op == 'n') {
+      const char* name = &command[3];
+      const size_t length = strlen(name);
+      if (!validBleName(name, length)) { LOGE("Usage: Lbn<printable ASCII name>"); return; }
+      strlcpy(ble_name, name, sizeof(ble_name));
+      if (length > BLE_NAME_MAX) LOGW("BLE name shortened to '%s'", ble_name);
+      LOGln("Lbn%s (next radio start)", ble_name);
       return;
     }
-    ble_pwr = auto_pwr ? BLE_PWR_AUTO : static_cast<int8_t>(value);
-    if (auto_pwr) LOGln("BLE power = default of the mode, %s", ble_on ? "BLE restarts" : "save with Ps");
-    else          LOGln("BLE power = %d dBm, %s", ble_pwr, ble_on ? "applied now" : "save with Ps");
-    if (ble_on && auto_pwr) { bleStop(); bleStart(); }
-    else if (ble_on)        ble.setPower(ble_pwr, PWR_ALL);
+    if (bluetooth && (op == 'm' || op == 'p')) {
+      errno = 0;
+      const long n = strtol(command + 3, &numeric_end, 10);
+      const bool defaultPower = strcmp(command, "Lbpd") == 0;
+      if (!defaultPower && (command_len == 3 || command[3] == ' ' || command[3] == '\t' || *numeric_end || errno ||
+          (op == 'm' ? (n < 0 || n > 3) : (n < BLE_PWR_MIN || n > BLE_PWR_MAX)))) {
+        LOGE("Usage: Lbm0..3, Lbp%d..%d or Lbpd", BLE_PWR_MIN, BLE_PWR_MAX);
+        return;
+      }
+      if (op == 'm') {
+        if (ble_on && activeBleMode != n)
+          scheduleRadio(LifecycleAction::RestartBle, settings, appliedSettings, measurement_running, false);
+        ble_mode = n;
+        LOGln("Lbm%u (%s)%s", ble_mode, bleModeName(ble_mode),
+              lifecycleAction == LifecycleAction::RestartBle ? ", reconnect after restart" : "");
+      } else {
+        if (defaultPower) {
+          if (ble_on && activeBlePower != BLE_PWR_AUTO)
+            scheduleRadio(LifecycleAction::RestartBle, settings, appliedSettings, measurement_running, false);
+          ble_pwr = BLE_PWR_AUTO;
+          LOGln("Lbpd%s", lifecycleAction == LifecycleAction::RestartBle ? ", reconnect after restart" : "");
+        } else if (!ble_on || NimBLEDevice::setPower(n, PWR_ALL)) {
+          ble_pwr = n;
+          if (ble_on) activeBlePower = ble_pwr;
+          LOGln("Lbp%d", ble_pwr);
+        } else LOGE("BLE rejected power %ld dBm", n);
+      }
+      return;
+    }
+  }
+  if (cmd1 == 'L' && cmd2 == 's' && numeric_valid && value >= 9600 && value <= 2000000) {
+    settings.hostBaud = value;
+    LOGln("Ls%lu at next boot; native USB CDC ignores baud", (unsigned long)settings.hostBaud);
+    return;
+  }
+  if (strcmp(command, "LB") == 0 || strcmp(command, "Lb") == 0) {
+    const Settings previous = settings;
+    ble_en = cmd2 == 'B';
+    if (ble_en != ble_on)
+      scheduleRadio(ble_en ? LifecycleAction::StartBle : LifecycleAction::StopBle,
+                    previous, appliedSettings, measurement_running, false);
+    LOGln("BLE %s; Ps saves the boot setting", ble_en ? "start requested" : "stop requested");
     return;
   }
 
   // Data reporting output commands
   if (cmd1 == 'z') {
     if (command_len != 2U) {
-      LOGln("Data reporting commands must be exactly two characters");
+      LOGE("Data reporting commands must be exactly two characters");
       return;
     }
     switch (cmd2) {
@@ -2144,12 +2430,12 @@ void handleParameterCommand(const char* command) {
         break;
 
       case 'S':
-        data_output_mask |= DATA_OUT_SERIAL;
+        data_output_mask = (data_reporting ? data_output_mask : 0) | DATA_OUT_SERIAL;
         data_reporting = true;
         break;
 
       case 'B':
-        data_output_mask |= DATA_OUT_BLE;
+        data_output_mask = (data_reporting ? data_output_mask : 0) | DATA_OUT_BLE;
         data_reporting = true;
         break;
 
@@ -2159,7 +2445,7 @@ void handleParameterCommand(const char* command) {
         break;
 
       default:
-        LOGln("Unknown data reporting command");
+        LOGE("Unknown data reporting command");
         return;
     }
     if (data_output_mask == 0U) {
@@ -2172,17 +2458,11 @@ void handleParameterCommand(const char* command) {
   // Log level commands
   if (cmd1 == 'l') {
     if (!numeric_valid || value < LOG_LEVEL_DEBUG || value > LOG_LEVEL_NONE) {
-      LOGln("Log level must be 0-5 (debug, info, warn, error, critical, none)");
+      LOGE("Log level must be 0-5 (debug, info, warn, error, critical, none)");
       return;
     }
-    if (measurement_running && measurement_log_level_saved) {
-      saved_measurement_log_level = static_cast<int>(value);
-      LOG("Log level saved for after acquisition: ");
-    } else {
-      logSetLevel(static_cast<int>(value));
-      LOG("Log level set to: ");
-    }
-    LOGln("%ld", value);
+    logSetLevel(static_cast<int>(value));
+    LOGln("l%ld", value);
     return;
   }
 
@@ -2191,7 +2471,7 @@ void handleParameterCommand(const char* command) {
     switch (cmd2) {
       case 'p':  // Print scan calibration
         if (command_len != 2U) {
-          LOGln("Kp does not take an argument");
+          LOGE("Kp does not take an argument");
           break;
         }
         printBiozScanCalibrationSettings();
@@ -2200,7 +2480,7 @@ void handleParameterCommand(const char* command) {
 
       case 'e':  // Enable/disable correction
         if (!numeric_valid) {
-          LOGln("Ke requires an integer argument");
+          LOGE("Ke requires an integer argument");
           break;
         }
         if (value == 0 || value == 1) {
@@ -2208,13 +2488,13 @@ void handleParameterCommand(const char* command) {
           LOG("BIOZ scan correction: ");
           LOGln(bioz_scan_cal_enabled ? "ON" : "OFF");
         } else {
-          LOGln("BIOZ scan correction enable must be 0 or 1");
+          LOGE("BIOZ scan correction enable must be 0 or 1");
         }
         break;
 
       case 'g':  // Global K in ppm, e.g. Kg1250650 -> 1.25065
         if (!numeric_valid) {
-          LOGln("Kg requires an integer argument");
+          LOGE("Kg requires an integer argument");
           break;
         }
         if (value >= 500000 && value <= 2000000) {
@@ -2222,13 +2502,13 @@ void handleParameterCommand(const char* command) {
           LOG("BIOZ scan global K set to: ");
           LOGln("%.6f", bioz_scan_cal_global_k);
         } else {
-          LOGln("BIOZ scan global K ppm must be 500000-2000000");
+          LOGE("BIOZ scan global K ppm must be 500000-2000000");
         }
         break;
 
       case 'r':  // Reset runtime calibration defaults
         if (command_len != 2U) {
-          LOGln("Kr does not take an argument");
+          LOGE("Kr does not take an argument");
           break;
         }
         bioz_scan_cal_enabled = false;
@@ -2238,7 +2518,7 @@ void handleParameterCommand(const char* command) {
         break;
 
       default:
-        LOGln("Unknown BIOZ scan calibration command");
+        LOGE("Unknown BIOZ scan calibration command");
         break;
     }
     return;
@@ -2248,67 +2528,68 @@ void handleParameterCommand(const char* command) {
   // not raw AFE register snapshots.
   if (cmd1 == 'P') {
     if (command_len != 2U) {
-      LOGln("Preferences commands must be exactly two characters");
+      LOGE("Preferences commands must be exactly two characters");
       return;
     }
     switch (cmd2) {
-      case 's':  // Save preferences
-        savePreferencesProfile();
+      case 's':
+        if (savePreferencesProfile()) LOGln("Profile saved");
+        else LOGE("Profile save failed");
         break;
-
-      case 'l':  // Load preferences
-        loadPreferencesProfile(true);
+      case 'l':
+      case 'd': {
+        Settings saved;
+        const ProfileState state = readProfile(saved);
+        if (state == ProfileState::Current || state == ProfileState::Legacy) {
+          if (cmd2 == 'l') requestLiveProfile(saved);
+          else {
+            LOGln("Saved profile (%s)", state == ProfileState::Legacy ? "legacy" : "version 2");
+            printProfileSettings(saved);
+          }
+        } else if (cmd2 == 'd') {
+          LOGln("%s", state == ProfileState::Missing ? "No saved profile" : "Saved profile invalid or unsupported");
+        } else LOGE("%s", state == ProfileState::Missing ? "No saved profile" : "Saved profile invalid or unsupported");
         break;
-
-      case 'c':  // Clear preferences
-        clearPreferencesProfile();
+      }
+      case 'c':
+        if (clearPreferencesProfile()) LOGln("Saved profile cleared");
+        else LOGE("Profile clear failed");
         break;
-
-      case 'd':  // Display active preference profile
-        printPreferencesProfile();
-        break;
-
-      default:
-        LOGln("Unknown preferences command");
-        break;
+      case 'r': requestLiveProfile(Settings{}); break;
+      default: LOGE("Unknown preferences command"); break;
     }
     return;
   }
 
-  // Mode commands
   if (cmd1 == 'm') {
-    if (command_len != 2U) {
-      LOGln("Mode command must be m1-m8");
+    if (command_len != 2 || cmd2 < '0' || cmd2 > '8') {
+      LOGE("Usage: m0..8");
       return;
     }
-    if (measurement_running) {
-      stopMeasurement();
-      LOGln("Stopped previous measurement");
-    }
+    Settings candidate = settings;
+    candidate.current_mode = static_cast<OperationMode>(cmd2 - '0');
+    if (applyConfiguration(candidate, false)) LOGln("m%d %s", current_mode, getModeName(current_mode));
+    return;
+  }
 
-    switch (cmd2) {
-      case '1': current_mode = MODE_ECG; break;
-      case '2': current_mode = MODE_BIOZ; break;
-      case '3': current_mode = MODE_ECG_BIOZ; break;
-      case '4': current_mode = MODE_ECG_CAL; break;
-      case '5': current_mode = MODE_BIOZ_CAL; break;
-      case '6': current_mode = MODE_BIOZ_INTERNAL_CAL; break;
-      case '7': current_mode = MODE_BIOZ_EXTERNAL_CAL; break;
-      case '8': current_mode = MODE_BIOZ_SCAN; break;
-      default:
-        LOGln("Invalid mode number (1-8)");
-        return;
-    }
-    LOG("Mode changed to: ");
-    LOGln("%s", getModeName(current_mode));
-    applySettings();
+  if (strcmp(command, "Es") == 0) {
+    LOGln("Es%u Eg%u Ee%u Er%u El%u Eh%u En%u Eq%.0f", ecg_speed, ecg_gain, ecg_threeleads ? 3 : 2,
+          ecg_rtor, ecg_lpf, ecg_hpf, ecg_notch, ecg_notch_q);
+    printAppliedEcgSummary();
+    return;
+  }
+  if (strcmp(command, "Bs") == 0) {
+    LOGln("Bs%u Bg%u Ba%u Bd%u Bh%u Bf%lu Bc%lu Bp%.0f Bw%u Bl%u Bo%u", bioz_speed,
+          bioz_gain, bioz_ahpf, bioz_dlpf, bioz_dhpf, (unsigned long)bioz_frequency,
+          (unsigned long)bioz_current, bioz_phase, bioz_fourleads ? 4 : 2, bioz_leadbias, bioz_leadsoffdetect);
+    printAppliedBiozSummary();
     return;
   }
 
   // ECG commands
   if (cmd1 == 'E') {
     if (strchr("sglhernq", cmd2) != nullptr && !numeric_valid) {
-      LOGln("ECG setting requires an integer argument");
+      LOGE("ECG setting requires an integer argument");
       return;
     }
     switch (cmd2) {
@@ -2321,7 +2602,7 @@ void handleParameterCommand(const char* command) {
           LOG("%u", ecg_speed);
           LOGln(")");
         } else {
-          LOGln("ECG speed must be 0-2");
+          LOGE("ECG speed must be 0-2");
         }
         break;
 
@@ -2334,7 +2615,7 @@ void handleParameterCommand(const char* command) {
           LOG("%u", ecg_gain);
           LOGln(")");
         } else {
-          LOGln("ECG gain must be 0-3");
+          LOGE("ECG gain must be 0-3");
         }
         break;
 
@@ -2351,7 +2632,7 @@ void handleParameterCommand(const char* command) {
             LOGln("");
           }
         } else {
-          LOGln("ECG digital LPF must be 0-3 or 255 (auto)");
+          LOGE("ECG digital LPF must be 0-3 or 255 (auto)");
         }
         break;
 
@@ -2368,7 +2649,7 @@ void handleParameterCommand(const char* command) {
             LOGln("");
           }
         } else {
-          LOGln("ECG digital HPF must be 0-1 or 255 (auto)");
+          LOGE("ECG digital HPF must be 0-1 or 255 (auto)");
         }
         break;
 
@@ -2378,7 +2659,7 @@ void handleParameterCommand(const char* command) {
           LOG("ECG leads requested: ");
           LOGln("%s", ecg_threeleads ? "3-lead" : "2-lead");
         } else {
-          LOGln("ECG leads must be 2 or 3");
+          LOGE("ECG leads must be 2 or 3");
         }
         break;
 
@@ -2388,7 +2669,7 @@ void handleParameterCommand(const char* command) {
           LOG("ECG R-to-R requested: ");
           LOGln("%s", onOffLabel(ecg_rtor));
         } else {
-          LOGln("ECG R-to-R must be 0 or 1");
+          LOGE("ECG R-to-R must be 0 or 1");
         }
         break;
 
@@ -2398,7 +2679,7 @@ void handleParameterCommand(const char* command) {
           LOG("ECG notch requested: ");
           LOGln(ecgNotchLabel());
         } else {
-          LOGln("ECG notch must be 0, 50, or 60");
+          LOGE("ECG notch must be 0, 50, or 60");
         }
         break;
 
@@ -2408,12 +2689,12 @@ void handleParameterCommand(const char* command) {
           LOG("ECG notch Q requested: ");
           LOGln("%.1f", ecg_notch_q);
         } else {
-          LOGln("ECG notch Q must be 1-100");
+          LOGE("ECG notch Q must be 1-100");
         }
         break;
 
       default:
-        LOGln("Unknown ECG command");
+        LOGE("Unknown ECG command");
         break;
     }
     return;
@@ -2421,8 +2702,12 @@ void handleParameterCommand(const char* command) {
 
   // BIOZ commands
   if (cmd1 == 'B') {
+    if (cmd2 == 'c' && scan_human_safe && numeric_valid && value > scan_max_current_nA) {
+      LOGE("Current exceeds the active scan preset limit of %ld nA", (long)scan_max_current_nA);
+      return;
+    }
     if (strchr("sgadhfcplow", cmd2) != nullptr && !numeric_valid) {
-      LOGln("BIOZ setting requires an integer argument");
+      LOGE("BIOZ setting requires an integer argument");
       return;
     }
     switch (cmd2) {
@@ -2435,7 +2720,7 @@ void handleParameterCommand(const char* command) {
           LOG("%u", bioz_speed);
           LOGln(")");
         } else {
-          LOGln("BIOZ speed must be 0-1");
+          LOGE("BIOZ speed must be 0-1");
         }
         break;
 
@@ -2448,7 +2733,7 @@ void handleParameterCommand(const char* command) {
           LOG("%u", bioz_gain);
           LOGln(")");
         } else {
-          LOGln("BIOZ gain must be 0-3");
+          LOGE("BIOZ gain must be 0-3");
         }
         break;
 
@@ -2465,7 +2750,7 @@ void handleParameterCommand(const char* command) {
           LOG("%u", bioz_ahpf);
           LOGln(")");
         } else {
-          LOGln("BIOZ analog HPF must be 0-7");
+          LOGE("BIOZ analog HPF must be 0-7");
         }
         break;
 
@@ -2482,7 +2767,7 @@ void handleParameterCommand(const char* command) {
           LOG("%u", bioz_dlpf);
           LOGln(")");
         } else {
-          LOGln("BIOZ digital LPF must be 0-3");
+          LOGE("BIOZ digital LPF must be 0-3");
         }
         break;
 
@@ -2499,7 +2784,7 @@ void handleParameterCommand(const char* command) {
           LOG("%u", bioz_dhpf);
           LOGln(")");
         } else {
-          LOGln("BIOZ digital HPF must be 0-3");
+          LOGE("BIOZ digital HPF must be 0-3");
         }
         break;
 
@@ -2510,7 +2795,7 @@ void handleParameterCommand(const char* command) {
           LOG("%ld", value);
           LOGln(" Hz");
         } else {
-          LOGln("BIOZ frequency must be 125-128000 Hz");
+          LOGE("BIOZ frequency must be 125-128000 Hz");
         }
         break;
 
@@ -2521,11 +2806,12 @@ void handleParameterCommand(const char* command) {
           LOG("%ld", value);
           LOGln(" nA");
         } else {
-          LOGln("BIOZ current must be 0-96000 nA");
+          LOGE("BIOZ current must be 0-96000 nA");
         }
         break;
 
       case 'p':  // BIOZ phase
+        if (value < -360 || value > 360) { LOGE("BIOZ phase must be -360..360 degrees"); break; }
         bioz_phase = value;
         LOG("BIOZ phase requested: ");
         LOG("%ld", value);
@@ -2538,7 +2824,7 @@ void handleParameterCommand(const char* command) {
           LOG("BIOZ lead bias requested: ");
           LOGln("%s", onOffLabel(bioz_leadbias));
         } else {
-          LOGln("BIOZ lead bias must be 0 or 1");
+          LOGE("BIOZ lead bias must be 0 or 1");
         }
         break;
 
@@ -2548,7 +2834,7 @@ void handleParameterCommand(const char* command) {
           LOG("BIOZ lead-off detect requested: ");
           LOGln("%s", onOffLabel(bioz_leadsoffdetect));
         } else {
-          LOGln("BIOZ lead-off must be 0 or 1");
+          LOGE("BIOZ lead-off must be 0 or 1");
         }
         break;
 
@@ -2558,12 +2844,12 @@ void handleParameterCommand(const char* command) {
           LOG("BIOZ wiring requested: ");
           LOGln("%s", bioz_fourleads ? "4-wire" : "2-wire");
         } else {
-          LOGln("BIOZ wires must be 2 or 4");
+          LOGE("BIOZ wires must be 2 or 4");
         }
         break;
 
       default:
-        LOGln("Unknown BIOZ command");
+        LOGE("Unknown BIOZ command");
         break;
     }
     return;
@@ -2572,7 +2858,7 @@ void handleParameterCommand(const char* command) {
   // Scan commands
   if (cmd1 == 'S') {
     if (strchr("afriphvxtcmoy", cmd2) != nullptr && !numeric_valid) {
-      LOGln("Scan setting requires an integer argument");
+      LOGE("Scan setting requires an integer argument");
       return;
     }
     switch (cmd2) {
@@ -2582,7 +2868,7 @@ void handleParameterCommand(const char* command) {
           LOG("Scan averages requested: ");
           LOGln("%ld", value);
         } else {
-          LOGln("Scan averages must be 1-8");
+          LOGE("Scan averages must be 1-8");
         }
         break;
 
@@ -2592,7 +2878,7 @@ void handleParameterCommand(const char* command) {
           LOG("Scan speed requested: ");
           LOGln("%s", scan_fast ? "~64 sps BIOZ" : "~32 sps BIOZ");
         } else {
-          LOGln("Scan fast mode must be 0 or 1");
+          LOGE("Scan fast mode must be 0 or 1");
         }
         break;
 
@@ -2602,7 +2888,7 @@ void handleParameterCommand(const char* command) {
           LOG("Scan range requested: ");
           LOGln("%s", scan_fullrange ? "128 kHz down to 125 Hz" : "128 kHz down to 1 kHz");
         } else {
-          LOGln("Scan full range must be 0 or 1");
+          LOGE("Scan full range must be 0 or 1");
         }
         break;
 
@@ -2612,7 +2898,7 @@ void handleParameterCommand(const char* command) {
           LOG("Scan source requested: ");
           LOGln("%s", scan_internal ? "INTERNAL RESISTOR" : "EXTERNAL ELECTRODES");
         } else {
-          LOGln("Scan source must be 0 or 1");
+          LOGE("Scan source must be 0 or 1");
         }
         break;
 
@@ -2622,7 +2908,7 @@ void handleParameterCommand(const char* command) {
           LOG("Scan phase range requested: ");
           LOGln("%s", scanPhaseRangeLabel(scan_phase_range));
         } else {
-          LOGln("Scan phase range must be 0 (full) or 1 (reduced)");
+          LOGE("Scan phase range must be 0 (full) or 1 (reduced)");
         }
         break;
 
@@ -2635,7 +2921,7 @@ void handleParameterCommand(const char* command) {
           LOG("Scan AHPF mode requested: ");
           LOGln("%s", scanAhpfModeLabel(scan_ahpf_mode));
         } else {
-          LOGln("Scan AHPF mode must be 0 (dynamic), 1 (fixed), or 2 (bypass)");
+          LOGE("Scan AHPF mode must be 0 (dynamic), 1 (fixed), or 2 (bypass)");
         }
         break;
 
@@ -2648,7 +2934,7 @@ void handleParameterCommand(const char* command) {
           LOG("Scan fixed AHPF requested: ");
           LOGln("%s", scanAhpfOverrideLabel(scan_fixed_ahpf));
         } else {
-          LOGln("Scan fixed AHPF must be 0-7");
+          LOGE("Scan fixed AHPF must be 0-7");
         }
         break;
 
@@ -2658,7 +2944,7 @@ void handleParameterCommand(const char* command) {
           LOG("Scan internal AHPF requested: ");
           LOGln("%s", scanAhpfOverrideLabel(scan_internal_bist_ahpf));
         } else {
-          LOGln("Scan internal AHPF must be 255 (dynamic) or 0-7");
+          LOGE("Scan internal AHPF must be 255 (dynamic) or 0-7");
         }
         break;
 
@@ -2672,7 +2958,7 @@ void handleParameterCommand(const char* command) {
           LOG("%u", scan_settle_samples);
           LOGln(" samples");
         } else {
-          LOGln("Scan settle must be 1-64 samples");
+          LOGE("Scan settle must be 1-64 samples");
         }
         break;
 
@@ -2686,7 +2972,7 @@ void handleParameterCommand(const char* command) {
           LOG("%u", scan_current_change_settle_samples);
           LOGln(" samples");
         } else {
-          LOGln("Scan current-change settle must be 1-64 samples");
+          LOGE("Scan current-change settle must be 1-64 samples");
         }
         break;
 
@@ -2703,7 +2989,7 @@ void handleParameterCommand(const char* command) {
           LOG("%ld", static_cast<long>(scan_max_current_nA));
           LOGln(" nA");
         } else {
-          LOGln("Scan max current must be 55-96000 nA");
+          LOGE("Scan max current must be 55-96000 nA");
         }
         break;
 
@@ -2716,7 +3002,7 @@ void handleParameterCommand(const char* command) {
           LOG("Scan autorange requested: ");
           LOGln("%s", scan_autorange_enable ? "ON" : "OFF");
         } else {
-          LOGln("Scan autorange must be 0 or 1");
+          LOGE("Scan autorange must be 0 or 1");
         }
         break;
 
@@ -2732,12 +3018,12 @@ void handleParameterCommand(const char* command) {
             LOGln("Human-safe BIOZ scan preset OFF: scan max current 96000 nA, autorange ON");
           }
         } else {
-          LOGln("Human-safe scan preset must be 0 or 1");
+          LOGE("Human-safe scan preset must be 0 or 1");
         }
         break;
 
       default:
-        LOGln("Unknown Scan command");
+        LOGE("Unknown Scan command");
         break;
     }
     return;
@@ -2746,7 +3032,7 @@ void handleParameterCommand(const char* command) {
   // Calibration commands
   if (cmd1 == 'C') {
     if (strchr("rmfeb", cmd2) != nullptr && !numeric_valid) {
-      LOGln("Calibration setting requires an integer argument");
+      LOGE("Calibration setting requires an integer argument");
       return;
     }
     switch (cmd2) {
@@ -2757,7 +3043,7 @@ void handleParameterCommand(const char* command) {
           LOG("%ld", value);
           LOGln(" Ohm");
         } else {
-          LOGln("Calibration resistor must be 1-100000 Ohm");
+          LOGE("Calibration resistor must be 1-100000 Ohm");
         }
         break;
 
@@ -2774,7 +3060,7 @@ void handleParameterCommand(const char* command) {
             LOGln(")");
           }
         } else {
-          LOGln("Calibration modulation must be 0-3");
+          LOGE("Calibration modulation must be 0-3");
         }
         break;
 
@@ -2787,7 +3073,7 @@ void handleParameterCommand(const char* command) {
           LOG("%u", cal_mod_freq);
           LOGln(")");
         } else {
-          LOGln("Calibration mod frequency must be 0-4");
+          LOGE("Calibration mod frequency must be 0-4");
         }
         break;
 
@@ -2797,7 +3083,7 @@ void handleParameterCommand(const char* command) {
           LOG("ECG signal calibration mode requested: ");
           LOGln("%s", calSignalModeLabel(ecg_cal_unipolar));
         } else {
-          LOGln("ECG signal calibration mode must be 0 (bipolar) or 1 (unipolar)");
+          LOGE("ECG signal calibration mode must be 0 (bipolar) or 1 (unipolar)");
         }
         break;
 
@@ -2807,18 +3093,18 @@ void handleParameterCommand(const char* command) {
           LOG("BIOZ signal calibration mode requested: ");
           LOGln("%s", calSignalModeLabel(bioz_cal_unipolar));
         } else {
-          LOGln("BIOZ signal calibration mode must be 0 (bipolar) or 1 (unipolar)");
+          LOGE("BIOZ signal calibration mode must be 0 (bipolar) or 1 (unipolar)");
         }
         break;
 
       default:
-        LOGln("Unknown Calibration command");
+        LOGE("Unknown Calibration command");
         break;
     }
     return;
   }
 
-  LOGln("Unknown command");
+  LOGE("Unknown command");
 }
 
 void processCommand(const char* input_buff, CommandSource source) {
@@ -2838,24 +3124,36 @@ void processCommand(const char* input_buff, CommandSource source) {
 
   if (len == 0U) return;  // Empty command
 
-  active_command_source = source;
-  // if (source == CommandSource::Ble) {
-    // ++ble_command_count;
-    // ble_command_length = len;
-    // me`mcpy(ble_last_command, command_buff, len + 1U);
-  // } else {
-    // ++serial_command_count;
-    // serial_command_length = len;
-    // memcpy(serial_last_command, command_buff, len + 1U);
-  // }
+  const bool query = (len == 1 && strchr("?simlHAhrtpEB", command_buff[0])) ||
+                     strcmp(command_buff, "Pd") == 0 || strcmp(command_buff, "Kp") == 0 ||
+                     strcmp(command_buff, "Oc") == 0 || strcmp(command_buff, "Es") == 0 ||
+                     strcmp(command_buff, "Bs") == 0 ||
+                     (len == 3 && command_buff[0] == 'L' && strchr("sb", command_buff[1]) &&
+                      strchr("srau", command_buff[2]));
+  // Driver log output stays on its USB diagnostic sink. Command replies use
+  // their own Print destination and are admitted to the queue as one block.
+  commandReply.reset(query ? "[#] " : "[INFO] ");
+  replyDestination = &commandReply;
+  replyLevel = query ? -1 : LOG_LEVEL_INFO;
+  if (len == 1) handleGeneralCommand(command_buff[0]);
+  else handleParameterCommand(command_buff);
+  replyDestination = nullptr;
 
-  // Single-character commands
-  if (len == 1U) {
-    handleGeneralCommand(command_buff[0]);
+  commandReply.finish();
+  auto& link = source == CommandSource::Ble ? bleOutput : usbOutput;
+  if (commandReply.overflow ||
+      !link.add(commandReply.bytes, commandReply.length, link.queue.capacity())) {
+    ++link.repliesDropped;
   }
-  // Parameter commands
-  else {
-    handleParameterCommand(command_buff);
+}
+
+void serviceCommands(Stream& stream, LineReader<128>& reader, char* line, CommandSource source, LinkOutput& link) {
+  if (link.availableRoom() < kReplyCapacity) return;
+  const auto result = reader.pollResult(stream, line, 128, 64);
+  if (result == LineReader<128>::Result::Line) processCommand(line, source);
+  if (result == LineReader<128>::Result::Rejected && logGetLevel() <= LOG_LEVEL_ERROR) {
+    constexpr char error[] = "[ERROR] Invalid or oversized command\r\n";
+    if (!link.add(error, sizeof(error) - 1, link.queue.capacity())) ++link.repliesDropped;
   }
 }
 
@@ -2863,29 +3161,53 @@ void processCommand(const char* input_buff, CommandSource source) {
 //////////////////////////////////////////////////////////////////////////////////////////////
 
 void printSpectrum(const ImpedanceSpectrum& spectrum) {
-  if (bioz_scan_cal_enabled && !scan_internal) {
-    LOGln("frequency_hz,magnitude_ohm,phase_deg,reliability");
-  } else {
-    LOGln("frequency_hz,magnitude_ohm,phase_deg");
-  }
+  unsigned acceptedBins = 0;
   for (uint8_t i = 0; i < MAX30001_BIOZ_NUM_FREQUENCIES; ++i) {
-    if (spectrum.frequency[i] <= 0.0f) {
-      continue;
+    if (spectrum.frequency[i] > 0 && (isfinite(spectrum.magnitude[i]) || isfinite(spectrum.phase[i]))) ++acceptedBins;
+  }
+  spectrumBins += acceptedBins;
+  if (!data_reporting) return;
+  char exportText[2048];
+  size_t length = 0;
+  unsigned bins = 0;
+  const bool corrected = appliedSettings.bioz_scan_cal_enabled && !appliedSettings.scan_internal;
+  for (uint8_t i = 0; i < MAX30001_BIOZ_NUM_FREQUENCIES; ++i) {
+    if (spectrum.frequency[i] <= 0.0f || (!isfinite(spectrum.magnitude[i]) && !isfinite(spectrum.phase[i]))) continue;
+    const float magnitude = corrected && appliedSettings.bioz_scan_cal_global_k > 0.0f
+                              ? spectrum.magnitude[i] * appliedSettings.bioz_scan_cal_global_k : spectrum.magnitude[i];
+    const int n = corrected
+      ? snprintf(exportText + length, sizeof(exportText) - length, "%.1f,%.3f,%.3f,%u\r\n",
+                 spectrum.frequency[i], magnitude, spectrum.phase[i],
+                 biozScanReliabilityScore(spectrum.frequency[i], magnitude, spectrum.phase[i]))
+      : snprintf(exportText + length, sizeof(exportText) - length, "%.1f,%.3f,%.3f\r\n",
+                 spectrum.frequency[i], magnitude, spectrum.phase[i]);
+    if (n < 0 || static_cast<size_t>(n) >= sizeof(exportText) - length) {
+      length = sizeof(exportText);
+      break;
     }
-
-    const float output_magnitude = (bioz_scan_cal_enabled && !scan_internal && bioz_scan_cal_global_k > 0.0f)
-      ? spectrum.magnitude[i] * bioz_scan_cal_global_k
-      : spectrum.magnitude[i];
-    LOG("%.1f", spectrum.frequency[i]);
-    LOG(",");
-    LOG("%.3f", output_magnitude);
-    LOG(",");
-    LOG("%.3f", spectrum.phase[i]);
-    if (bioz_scan_cal_enabled && !scan_internal) {
-      LOG(",");
-      LOG("%u", biozScanReliabilityScore(spectrum.frequency[i], output_magnitude, spectrum.phase[i]));
+    length += n;
+    ++bins;
+  }
+  constexpr char complete[] = "[#] BIOZ scan complete\r\n";
+  const bool valid = bins && length + sizeof(complete) <= sizeof(exportText);
+  if (valid) {
+    memcpy(exportText + length, complete, sizeof(complete) - 1);
+    length += sizeof(complete) - 1;
+  } else {
+    ++formatterDrops;
+  }
+  for (auto* link : {&usbOutput, &bleOutput}) {
+    const bool bluetooth = link == &bleOutput;
+    if (!(data_output_mask & (bluetooth ? DATA_OUT_BLE : DATA_OUT_SERIAL))) continue;
+    const bool ready = bluetooth ? (ble_on && ble.isSubscribed() && !bleClosingPeer) : usbSessionSeen;
+    if (!valid || !ready || link->spectrumPending || link->spectrumInLibrary ||
+        !link->add(exportText, length, kTelemetryBacklog)) {
+      ++link->spectraLost;
+      link->recordsDropped += acceptedBins;
+    } else {
+      link->spectrumEnd = link->accepted + link->queue.available();
+      link->spectrumPending = true;
     }
-    LOGln("");
   }
 }
 
@@ -2896,6 +3218,7 @@ void printSpectrum(const ImpedanceSpectrum& spectrum) {
 
 bool serialBufferWriteChar(char c) {
   if (serial_line_len >= sizeof(serial_line_buff)) {
+    serialLineOverflow = true;
     return false;
   }
   serial_line_buff[serial_line_len++] = c;
@@ -2915,7 +3238,11 @@ bool serialBufferWrite(const char* text) {
 
 bool serialBufferWriteFloat(float value, uint8_t decimals) {
   char text[24];
-  dtostrf(value, 0, decimals, text);
+  const int length = snprintf(text, sizeof(text), "%.*f", decimals, value);
+  if (length < 0 || static_cast<size_t>(length) >= sizeof(text)) {
+    serialLineOverflow = true;
+    return false;
+  }
   return serialBufferWrite(text);
 }
 
@@ -2926,17 +3253,19 @@ bool serialBufferWriteUInt(uint32_t value) {
 }
 
 bool serialBufferWriteLine() {
-  bool ok = serialBufferWriteChar('\r');
-  ok = serialBufferWriteChar('\n') && ok;
-  if ((data_output_mask & DATA_OUT_SERIAL) != 0U) {
-    ok = (serial_output_buff.push(serial_line_buff, serial_line_len) == serial_line_len) && ok;
+  serialBufferWriteChar('\r');
+  serialBufferWriteChar('\n');
+  if (serialLineOverflow) ++formatterDrops;
+  for (auto* link : {&usbOutput, &bleOutput}) {
+    const bool bluetooth = link == &bleOutput;
+    if (!(data_output_mask & (bluetooth ? DATA_OUT_BLE : DATA_OUT_SERIAL)) || !link->eligible()) continue;
+    if (serialLineOverflow) ++link->recordsDropped;
+    else if ((bluetooth ? (ble_on && ble.isSubscribed() && !bleClosingPeer) : usbSessionSeen) &&
+             !link->add(serial_line_buff, serial_line_len, kTelemetryBacklog)) ++link->recordsDropped;
   }
-  // Copy data to the BLE output buffer only when a client is subscribed.
-  // drainBleDataOutput() handles writeReady() flow control.
-  if ((data_output_mask & DATA_OUT_BLE) != 0U && ble_on && ble.isSubscribed()) {
-    ok = (ble_output_buff.push(serial_line_buff, serial_line_len) == serial_line_len) && ok;
-  }
-  serial_line_len = 0U;
+  serial_line_len = 0;
+  const bool ok = !serialLineOverflow;
+  serialLineOverflow = false;
   return ok;
 }
 
@@ -2979,58 +3308,106 @@ bool appendPendingRtorToSerialLine() {
     }
   }
 
-  rtor_printed_count += pending_rtor_count;
   pending_rtor_count = 0U;
   wrote = true;
   return wrote;
 }
 
-size_t drainSerialDataOutput(size_t max_bytes) {
-  size_t sent = 0U;
-  while (sent < max_bytes && serial_output_buff.available() > 0) {
-    if (Serial.availableForWrite() <= 0) {
-      break;
-    }
+void resetUsbOutput() {
+  usbOutput.reset();
+  usbDiagnostics.reset();
+  serial_lr.reset();
+}
 
-    char c = '\0';
-    if (serial_output_buff.peek(c) != 1U) {
-      break;
-    }
-    if (Serial.write(static_cast<uint8_t>(c)) != 1U) {
-      break;
-    }
-    serial_output_buff.consume();
-    sent++;
+void serviceLinkSessions() {
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE == 1
+  usbBusPresent = static_cast<bool>(Serial) || Serial.isPlugged();
+#elif ARDUINO_USB_CDC_ON_BOOT
+  usbBusPresent = static_cast<bool>(USB) || static_cast<bool>(Serial);
+  const uint32_t mount = usbMountGeneration.load();
+  if (mount != handledUsbMount) {
+    if (handledUsbMount || usbSessionSeen) resetUsbOutput();
+    handledUsbMount = mount;
   }
+#else
+  usbBusPresent = true;
+#endif
+  if (usbBusPresent) {
+    usbDetachPending = false;
+    usbSessionSeen = true;
+  } else if (usbSessionSeen) {
+    if (!usbDetachPending) {
+      usbDetachPending = true;
+      usbDetachAt = millis();
+    } else if (millis() - usbDetachAt >= 100) {
+      resetUsbOutput();
+      usbSessionSeen = false;
+    }
+  }
+
+  const uint32_t session = bleSessionChanges.load();
+  if (session != handledBleSession) {
+    handledBleSession = session;
+    ble_lr.reset();
+    bleOutput.reset();
+    // Discard the prefix present at the callback boundary. A command sent
+    // after the next subscription may already follow it in the RX ring.
+    size_t oldBytes = bleOldRxBytes.exchange(0);
+    uint8_t discarded[128];
+    while (oldBytes) {
+      const int n = ble.read(discarded, min(oldBytes, sizeof(discarded)));
+      if (n <= 0) break;
+      oldBytes -= n;
+    }
+    if (ble_on && bleUnsubscribed.exchange(false)) {
+      ble.discardPendingTx();
+      if (ble.isConnected() && !bleClosingPeer) {
+        bleClosingPeer = true;
+        blePeerCloseMs = millis();
+        bleCloseReported = false;
+        if (!ble.disconnectClient()) lastBleFailure = "peer disconnect request";
+      }
+    }
+  }
+  if (bleClosingPeer) {
+    if (!ble_on || !ble.isConnected()) bleClosingPeer = false;
+    else if (!bleCloseReported && millis() - blePeerCloseMs >= 250) {
+      bleCloseReported = true;
+      lastBleFailure = "peer disconnect timed out";
+      LOGW("BLE peer has not disconnected; output paused");
+    }
+  }
+}
+
+size_t drainSerialDataOutput(size_t max_bytes) {
+  if (!usbSessionSeen || !Serial) return 0;
+  const int room = Serial.availableForWrite();
+  if (room <= 0) return 0;
+  char chunk[SERIAL_OUTPUT_CHUNK_BYTES];
+  const size_t pending = usbOutput.queue.peek(chunk, min(min(max_bytes, sizeof(chunk)), static_cast<size_t>(room)));
+  if (pending == 0) return 0;
+  const size_t sent = Serial.write(reinterpret_cast<const uint8_t*>(chunk), pending);
+  usbOutput.retire(sent);
   return sent;
 }
 
+bool bleReady() {
+  return ble_on && !bleClosingPeer && ble.isSubscribed() && handledBleSession == bleSessionChanges.load();
+}
+
 size_t drainBleDataOutput(size_t max_bytes) {
-  if (!ble_on || !ble.isSubscribed()) {
-    ble_output_buff.clear();
-    return 0U;
+  if (!bleReady() || !ble.writeReady()) return 0;
+  char chunk[SERIAL_OUTPUT_CHUNK_BYTES];
+  const size_t pending = bleOutput.queue.peek(chunk, min(min(max_bytes, sizeof(chunk)), ble.writeAvailable()));
+  if (pending == 0) return 0;
+  const size_t sent = ble.writeNonBlocking(reinterpret_cast<const uint8_t*>(chunk), pending);
+  const bool wasPending = bleOutput.spectrumPending;
+  bleOutput.retire(sent);
+  if (wasPending && !bleOutput.spectrumPending) {
+    bleOutput.spectrumInLibrary = true;
+    bleOutput.spectrumNotificationEnd = ble.getBytesTx() + ble.getTxUsed() -
+                                        (bleOutput.accepted - bleOutput.spectrumEnd);
   }
-  if (!ble.writeReady()) {
-    return 0U;
-  }
-
-  size_t sent = 0U;
-  while (sent < max_bytes && ble_output_buff.available() > 0) {
-    if (!ble.writeReady()) {
-      break;
-    }
-
-    char c = '\0';
-    if (ble_output_buff.peek(c) != 1U) {
-      break;
-    }
-    if (ble.write(static_cast<uint8_t>(c)) != 1U) {
-      break;
-    }
-    ble_output_buff.consume();
-    sent++;
-  }
-  ble_bytes_sent += static_cast<uint32_t>(sent);
   return sent;
 }
 
@@ -3042,46 +3419,161 @@ const char* bleModeName(int mode) {
 // Starts the BLE serial link: advertising and the command and data service. ble_on tells if it runs.
 void bleStart() {
   if (ble_on) return;
-  ble.setPumpMode(useTaskPump ? BLESerial::PumpMode::Task : BLESerial::PumpMode::Polling);
+  if (bleShutdownIncomplete) { LOGE("BLE shutdown incomplete; reboot before restarting"); return; }
+  ble.setPumpMode(BLESerial::PumpMode::Polling);
+  ble.setDiagnosticOutput(bleDiagnostics);
+  ble.setOnClientDisconnect([](const std::string&, uint16_t) {
+    bleUnsubscribed.store(false);
+    bleOldRxBytes.store(ble.readAvailable());
+    ++bleSessionChanges;
+  });
+  ble.setOnSubscribeChanged([](bool subscribed) {
+    if (!subscribed) {
+      bleUnsubscribed.store(true);
+      bleOldRxBytes.store(ble.readAvailable());
+      ++bleSessionChanges;
+    }
+  });
   static const BLESerial::Mode modes[4] = {BLESerial::Mode::Fast, BLESerial::Mode::LowPower, BLESerial::Mode::LongRange, BLESerial::Mode::Balanced};
   ble_on = ble.begin(modes[ble_mode], ble_name, BLESerial::Security::None);
-  if (!ble_on) { LOGE("BLESerial begin() failed"); return; }   // USB keeps working
-  ble.setLogLevel(LOG_LEVEL);
-  if (ble_pwr != BLE_PWR_AUTO) ble.setPower(ble_pwr, PWR_ALL);   // instead of the default power of the mode
+  if (!ble_on) {
+    bleShutdownIncomplete = NimBLEDevice::isInitialized();
+    lastBleFailure = "begin";
+    LOGE("BLESerial begin() failed");
+    return;
+  }
+  activeBleMode = ble_mode;
+  strlcpy(activeBleName, ble_name, sizeof(activeBleName));
+  activeBlePower = BLE_PWR_AUTO;
+  if (ble_pwr != BLE_PWR_AUTO) {
+    if (NimBLEDevice::setPower(ble_pwr, PWR_ALL)) activeBlePower = ble_pwr;
+    else {
+      lastBleFailure = "power";
+      LOGE("BLE rejected %d dBm; using mode default", ble_pwr);
+    }
+  }
 }
 
 // Stops the BLE serial link completely: a connected client is disconnected and the radio is switched off.
 void bleStop() {
   if (!ble_on) return;
-  ble.flush();                                     // let a reply to a command received over BLE go out
+  if (ble.isConnected()) {
+    ble.disconnectClient();
+    const uint32_t start = millis();
+    while (ble.isConnected() && millis() - start < 150) {
+      serviceAcquisition();
+      ble.update();
+      drainSerialDataOutput(SERIAL_OUTPUT_CHUNK_BYTES);
+      delay(1);
+    }
+  }
   ble.end();
+  bleShutdownIncomplete = NimBLEDevice::isInitialized();
   ble_on = false;
-  ble_output_buff.clear();
+  bleClosingPeer = false;
+  bleUnsubscribed.store(false);
+  bleOldRxBytes.store(0);
+  bleOutput.reset();
   ble_lr.reset();
+  handledBleSession = bleSessionChanges.load();
+  if (bleShutdownIncomplete) {
+    lastBleFailure = "shutdown";
+    LOGE("BLE shutdown incomplete");
+  }
 }
 
-// Write buffered data to enabled outputs in chunks.
 void serialOutUpdate(size_t max_bytes) {
-  if ((data_output_mask & DATA_OUT_SERIAL) != 0U) {
-    drainSerialDataOutput(max_bytes);
-  } else if (serial_output_buff.available() > 0) {
-    serial_output_buff.clear();
+  serviceLinkSessions();
+  drainSerialDataOutput(max_bytes);
+  if (ble_on) {
+    ble.update();
+    if (bleOutput.spectrumInLibrary &&
+        static_cast<int32_t>(ble.getBytesTx() - bleOutput.spectrumNotificationEnd) >= 0)
+      bleOutput.spectrumInLibrary = false;
   }
-
-  if ((data_output_mask & DATA_OUT_BLE) != 0U) {
-    drainBleDataOutput(max_bytes);
-  } else if (ble_output_buff.available() > 0) {
-    ble_output_buff.clear();
-  }
+  drainBleDataOutput(max_bytes);
 }
 
 void serialOutFlush(uint32_t timeout_ms) {
-  const uint32_t start_ms = millis();
-  while ((serial_output_buff.available() > 0 || ble_output_buff.available() > 0) &&
-         ((millis() - start_ms) < timeout_ms)) {
-    serialOutUpdate(SERIAL_OUTPUT_CHUNK_BYTES);
+  const uint32_t start = millis();
+  while (millis() - start < timeout_ms) {
+    if ((!Serial || usbOutput.queue.available() == 0) &&
+        (!bleReady() || (bleOutput.queue.available() == 0 && ble.getTxUsed() == 0))) break;
+    serialOutUpdate();
     delay(1);
   }
+}
+
+void serviceLifecycle() {
+  static uint32_t started = 0;
+  static LifecycleAction previous = LifecycleAction::None;
+  if (lifecycleAction == LifecycleAction::None) { previous = lifecycleAction; return; }
+  if (previous != lifecycleAction) {
+    started = millis();
+    previous = lifecycleAction;
+  }
+  const bool usbPending = Serial && usbOutput.queue.available();
+  const bool blePending = bleReady() && (bleOutput.queue.available() || ble.getTxUsed());
+  if ((usbPending || blePending) && millis() - started < 250) return;
+  const auto action = lifecycleAction;
+  lifecycleAction = LifecycleAction::None;
+  previous = lifecycleAction;
+  if (action == LifecycleAction::Reboot && measurement_running) stopMeasurement();
+  if (action != LifecycleAction::StartBle) bleStop();
+  if (action == LifecycleAction::RestartBle || action == LifecycleAction::StartBle) bleStart();
+  if (action == LifecycleAction::Reboot) {
+    afe.end();
+    if (EcgPanel::stopI2cTask()) EcgPanel::shutDownBus();
+    ESP.restart();
+  }
+  const bool radioOK = !bleShutdownIncomplete &&
+                       (action == LifecycleAction::StopBle || (ble_on && activeBlePower == ble_pwr));
+  if (!radioOK && radioRollback.pending) {
+    LOGE("BLE transition failed; restoring previous settings");
+    if (ble_on) bleStop();
+    if (radioRollback.restoreProfile) {
+      applyConfiguration(radioRollback.applied, radioRollback.wasRunning);
+      settings = radioRollback.requested;
+      applyLinkSettings();
+      applyPanelSettings();
+    } else {
+      settings = radioRollback.requested;
+    }
+    if (radioRollback.wasOn && !bleShutdownIncomplete) {
+      const Settings requested = settings;
+      ble_mode = radioRollback.activeMode;
+      ble_pwr = radioRollback.activePower;
+      strlcpy(ble_name, radioRollback.activeName, sizeof(ble_name));
+      bleStart();
+      settings = requested;
+    }
+  }
+  radioRollback.pending = false;
+}
+
+void serviceBleWatchdog(uint32_t now) {
+  static uint32_t lastProgress = 0;
+  static uint32_t lastSubmitted = 0;
+  const uint32_t submitted = ble_on ? ble.getBytesTx() : 0;
+  if (!bleReady() || (!bleOutput.queue.available() && !ble.getTxUsed()) || submitted != lastSubmitted) {
+    lastSubmitted = submitted;
+    lastProgress = now;
+    return;
+  }
+  if (now - lastProgress < BLE_STALL_MS) return;
+  ++bleStallRecoveries;
+  LOGW("BLE transmit stalled; closing peer");
+  bleClosingPeer = true;
+  blePeerCloseMs = now;
+  bleCloseReported = false;
+  bleOutput.reset();
+  ble_lr.reset();
+  ble.discardPendingTx();
+  if (!ble.disconnectClient()) {
+    lastBleFailure = "peer disconnect request";
+    LOGE("BLE peer disconnect request failed");
+  }
+  lastProgress = now;
 }
 
 // Write all available data to serial output buffer
@@ -3098,7 +3590,9 @@ void dataToSerialBuff() {
     // ECG
     while (ECG_data.available() > 0) {
       ECG_data.pop(value);
-      applyEcgNotchFilter(value);
+      latestEcg = applyEcgNotchFilter(value);
+      ++ecgSamples;
+      validEcgSample = true;
       last_ecg_data_ms = millis();
       ecg_timeout_reported = false;
       sample_count++;
@@ -3108,6 +3602,9 @@ void dataToSerialBuff() {
     if (!policy.expect_scan) {
       while (BIOZ_data.available() > 0) {
         BIOZ_data.pop(value);
+        latestBioz = value;
+        ++biozSamples;
+        validBiozSample = true;
         last_bioz_data_ms = millis();
         bioz_timeout_reported = false;
         sample_count++;
@@ -3135,7 +3632,7 @@ void dataToSerialBuff() {
     const bool bioz_ready = policy.expect_bioz  && (BIOZ_data.available() > 0) && !policy.expect_scan;
 
     if (RTOR_data.available() > 0) {
-      drainRtorToPending(policy.expect_ecg && ecg_rtor);
+      drainRtorToPending(policy.expect_ecg && appliedSettings.ecg_rtor);
     }
 
     const bool trigger_print =
@@ -3153,8 +3650,11 @@ void dataToSerialBuff() {
         while (ECG_data.available() > 0) {
           ECG_data.pop(value);
           const float ecg_output = applyEcgNotchFilter(value);
+          latestEcg = ecg_output;
           serialBufferWriteFloat(ecg_output, 3U);
           serialBufferWriteChar(' ');
+          ++ecgSamples;
+          validEcgSample = true;
           last_ecg_data_ms = millis();
           ecg_timeout_reported = false;
           sample_count++;
@@ -3168,12 +3668,15 @@ void dataToSerialBuff() {
         serialBufferWrite(policy.bioz_label != nullptr ? policy.bioz_label : "BIOZ [Ohm]: ");
         while (BIOZ_data.available() > 0) {
           BIOZ_data.pop(value);
+          latestBioz = value;
           if (policy.bioz_raw) {
             serialBufferWriteFloat(value, 0U);
           } else {
             serialBufferWriteFloat(value, 2U);
           }
           serialBufferWriteChar(' ');
+          ++biozSamples;
+          validBiozSample = true;
           last_bioz_data_ms = millis();
           bioz_timeout_reported = false;
           sample_count++;
@@ -3187,7 +3690,7 @@ void dataToSerialBuff() {
         if (appendPendingRtorToSerialLine()) {
           printed_data = true;
         }
-      } else if (!policy.expect_ecg || !ecg_rtor) {
+      } else if (!policy.expect_ecg || !appliedSettings.ecg_rtor) {
         if (pending_rtor_count > 0U) {
           rtor_dropped_count += pending_rtor_count;
           pending_rtor_count = 0U;
@@ -3195,24 +3698,6 @@ void dataToSerialBuff() {
         printed_data = true;
       }
     }
-
-    // // Periodic sampling rate display (every 5 seconds)
-    //   current_time = millis();
-    //   if (current_time - last_time >= 5000) {
-    //     uint32_t sample_delta = sample_count - last_sample_count;
-    //     uint32_t time_delta = current_time - last_time;
-    //     sampling_rate = (sample_delta * 1000.0f) / time_delta;
-
-    //     // if (data_reporting) {
-    //     //   LOG("Sampling rate [1/s]: ");
-    //     //   LOG(sampling_rate, 1);
-    //     //   LOG(" Samples: ");
-    //     //   LOG(sample_count);
-    //     // }
-
-    //     last_sample_count = sample_count;
-    //     last_time = current_time;
-    //   }
 
     if (printed_data) { serialBufferWriteLine(); }
 
@@ -3223,8 +3708,8 @@ void dataToSerialBuff() {
     if (BIOZ_spectrum.pop(spectrum) != 1U) {
       break;
     }
-    LOGI("BIOZ scan complete");
     printSpectrum(spectrum);
+    LOGI("BIOZ scan acquisition complete");
     stopMeasurement();
   }
 }
@@ -3232,226 +3717,202 @@ void dataToSerialBuff() {
 // Display
 //////////////////////////////////////////////////////////////////////////////////////////////
 
-void drawBatteryIndicator(int x, int y, float percent) {
-  display.drawBitmap(x, y, BATTERY_BITMAP, BAT_W, BAT_H, SSD1306_WHITE);
-  float pct = isfinite(percent) ? percent : 0.0f;
-  if (pct < 0.0f) pct = 0.0f;
-  if (pct > 100.0f) pct = 100.0f;
-  int width = (int)roundf((pct / 100.0f) * BAT_FULL);
-  display.fillRect(x + 3, y + 3, width, BAT_THICK, SSD1306_WHITE); // Draw the filled rectangle
+void applyPanelSettings() { EcgPanel::applySettings(settings.i2cClock, settings.oledContrast); }
+void requestI2cRecovery() { EcgPanel::requestRecovery(settings.i2cClock); }
+
+void setDisplayEnabled(bool enable) {
+  EcgPanel::enable(enable);
+  LOGln("OLED %s", enable ? "enabled" : "disabled");
 }
 
-void drawChargingIndicator(int x, int y, int width, int height, float percent_per_hour,
-                           float max_percent = 100.0f) {
-  // Draw the outline rectangles with one pixel separation
-  display.drawRect(x, y, width, height, SSD1306_WHITE); // Left rectangle
-  display.drawRect(x + width + 1, y, width, height, SSD1306_WHITE); // Right rectangle
-
-  // Calculate the width of the inner bar, scaled to -max_percent .. +max_percent.
-  const float rate = isfinite(percent_per_hour) ? percent_per_hour : 0.0f;
-  const float scale_max = (max_percent > 0.0f) ? max_percent : 100.0f;
-  int innerWidth = (int)roundf((width - 2) * (fabsf(rate) / scale_max));
-  if (innerWidth < 0) innerWidth = 0;
-  if (innerWidth > (width - 2)) innerWidth = (width - 2);
-
-  // Show at least a 1-pixel bar for any non-zero rate so small values
-  // (e.g. idle discharge / trickle charge) are still visible.
-  if (innerWidth == 0 && fabsf(rate) > 0.05f) {
-    innerWidth = 1;
-  }
-
-  // Draw the inner filled rectangle based on charge rate
-  if (rate < 0.0f) {
-    // Discharging (left rectangle)
-    display.fillRect(x + width - innerWidth, y + 2, innerWidth, height - 4, SSD1306_WHITE);
-  } else {
-    // Charging (right rectangle)
-    display.fillRect(x + width + 2, y + 2, innerWidth, height - 4, SSD1306_WHITE);
-  }
-}
-
-void drawMeasurementModeDisplay(OperationMode mode, bool running) {
-  display.clearDisplay();
-  display.setTextSize(1);
-  display.setCursor(0, 0);
-  display.print(running ? "Measuring" : "Selected");
-  const uint32_t hr_ms = hr_last_ms;
-  if (running && hr_ms != 0U && (millis() - hr_ms) < HR_VALID_MS && isfinite(hr_bpm)) {
-    display.setCursor(74, 0);
-    display.print("HR ");
-    display.print((int)roundf(hr_bpm));
-  }
-  if (battery_available && isfinite(cell_percent) && cell_percent < BATTERY_LOW_PERCENT) {
-    display.setCursor(110, 0);
-    display.print("LOW");
-  }
-
-  const char* mode_name = getDisplayModeName(mode);
-  display.setCursor(0, 14);
-  if (mode == MODE_BIOZ_SCAN ||
-      mode == MODE_ECG_CAL ||
-      mode == MODE_BIOZ_CAL ||
-      mode == MODE_BIOZ_INTERNAL_CAL ||
-      mode == MODE_BIOZ_EXTERNAL_CAL) {
-    display.setTextSize(1);
-  } else {
-    display.setTextSize(2);
-  }
-  display.print(mode_name);
-  display.setTextSize(1);
-}
-
-// Owns the I2C bus after setup: reads the battery gauge and refreshes the display
-void i2cTask(void*) {
-  uint32_t last_battery_us = 0U;
-  uint32_t last_display_us = 0U;
-  while (!i2c_task_quit) {
-    const uint32_t now = micros();
-    if (battery_available && (now - last_battery_us) >= BATTERY_UPDATE_INTERVAL_US) {
-      last_battery_us = now;
-      const float rate = lipo.getChangeRate();
-      const float pct  = lipo.getSOC();
-      const float volt = lipo.getVoltage();
-      if (isfinite(rate)) charge_rate_percent_per_hour = rate;
-      if (isfinite(pct))  cell_percent = pct;
-      if (isfinite(volt)) cell_voltage = volt;
-    }
-    if (display_available && (display_update_requested || (now - last_display_us) >= display_update_interval_us)) {
-      last_display_us = now;
-      display_update_requested = false;
-      if (display_mode == DISPLAY_DATA) {
-        drawMeasurementModeDisplay(current_mode, measurement_running);
-        display.display();
-      } else {
-        display.clearDisplay();
-        drawBatteryIndicator(BAT_X, BAT_Y, cell_percent);
-        drawChargingIndicator(CHRG_X, CHRG_Y, BAT_W / 2, BAT_H - 2,
-                              charge_rate_percent_per_hour, 10.0f);
-        display.setCursor(BAT_X + BAT_W + 4, CHRG_Y + 3);
-        if (isfinite(charge_rate_percent_per_hour)) {
-          display.print(charge_rate_percent_per_hour, 1);
-          display.print("%/hr");
-        } else {
-          display.print("rate n/a");
-        }
-        display.setCursor(BAT_X + BAT_W + 4, BAT_Y + 4);
-        if (isfinite(cell_percent)) {
-          display.print(cell_percent, 0);
-          display.print("%");
-        } else {
-          display.print("bat n/a");
-        }
-        display.display();
-      }
-    }
-    vTaskDelay(pdMS_TO_TICKS(20));
-  }
-  i2c_task_done = true;
-  vTaskDelete(NULL);
-}
-
-// Stop the I2C task and wait until it has ended
-void stopI2cTask() {
-  i2c_task_quit = true;
-  const uint32_t start = millis();
-  while (!i2c_task_done && (millis() - start) < 500UL) delay(5);
-}
-
-void enterDeepSleep(const char* reason) {
-  LOGln("%s, entering deep sleep, press the button to wake up", reason);
-
-  // Resetting after end() clears calibration, lead-detection, and channel-enable
-  // bits. With EN_ECG, EN_BIOZ, and EN_ULP_LON clear, the MAX30001G enters
-  // its shutdown state.
-  afe.end();
-  afe.swReset();
-  measurement_running = false;
-
-  stopI2cTask();
-  if (display_available) {                          // the I2C task has ended, the display belongs to this thread now
-    display.clearDisplay();
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.print("Sleeping...");
-    display.setCursor(0, 8);
-    display.print(reason);
-    display.display();
-    delay(800);
-    display.clearDisplay();
-    display.display();
-    display.ssd1306_command(SSD1306_DISPLAYOFF);
-  }
-
-  if (battery_available) {
-    lipo.sleep();
-  }
-
-  Serial.flush();
-  bleStop();
-  detachInterrupt(digitalPinToInterrupt(BUTTON_PIN));
-
-  digitalWrite(LED_PIN, LOW);
-  led_state = false;
-
-  #ifdef NEOPIXEL_POWER
-    pinMode(NEOPIXEL_POWER, OUTPUT);
-    digitalWrite(NEOPIXEL_POWER, LOW);
-  #endif
-
-  #if defined(ARDUINO_ARCH_ESP32)
-    // Configure the released button as an active-high deep-sleep wake source.
-    rtc_gpio_init(BUTTON_PIN_GPIO);
-    rtc_gpio_set_direction(BUTTON_PIN_GPIO, RTC_GPIO_MODE_INPUT_ONLY);
-    rtc_gpio_pullup_dis(BUTTON_PIN_GPIO);
-    rtc_gpio_pulldown_en(BUTTON_PIN_GPIO);
-    esp_sleep_enable_ext0_wakeup(BUTTON_PIN_GPIO, 1);
-
-    if (rtc_gpio_is_valid_gpio((gpio_num_t)LED_PIN)) {
-      gpio_hold_dis((gpio_num_t)LED_PIN);
-      gpio_hold_en((gpio_num_t)LED_PIN);
-      gpio_deep_sleep_hold_en();
-    }
-  #endif
-
-  #ifdef I2C_POWER
-    digitalWrite(I2C_POWER, LOW);
-  #endif
-
-  delay(20);
-  #if defined(ARDUINO_ARCH_ESP32)
-    esp_deep_sleep_start();
-  #else
-    LOGE("Deep sleep is only implemented for ESP32 targets");
-  #endif
-}
-
-// Low battery warning and shutdown. Called from the main loop (the I2C task reads the battery gauge; the sleep has to
-// stop that task, so it can not be started from there). Shutdown at or below BATTERY_SHUTDOWN_PERCENT or
-// BATTERY_SHUTDOWN_VOLT when it lasted BATTERY_SHUTDOWN_HOLD_MS, without a USB host plugged in (Serial.isPlugged(), a
-// power-only charger has no host) and while the battery is not charging. A voltage below 2.5 V is a gauge without battery.
-void serviceBatteryShutdown(uint32_t now_ms) {
-  if (!battery_available) return;
-  const float pct = cell_percent, volt = cell_voltage, rate = charge_rate_percent_per_hour;
-  static bool low_logged = false;
-  const bool low = isfinite(pct) && pct < BATTERY_LOW_PERCENT;
-  if (low && !low_logged) LOGW("Low battery: %.0f %%", pct);
-  low_logged = low;
-#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE == 1
-  const bool usb_host = Serial.isPlugged();
-#else
-  const bool usb_host = false;                      // can not tell with this USB mode or board, only the charge rate is used
+bool externalPower(const EcgPanel::BatterySample& battery, uint32_t now) {
+  if constexpr (kVbusPin >= 0) return digitalRead(kVbusPin) == HIGH;
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE == 1
+  if (Serial.isPlugged()) return true;
+#elif ARDUINO_USB_CDC_ON_BOOT
+  if (USB) return true;
 #endif
-  const bool charging = isfinite(rate) && rate > 0.0f;
-  const bool empty = (isfinite(pct) && pct <= BATTERY_SHUTDOWN_PERCENT) || (isfinite(volt) && volt > 2.5f && volt <= BATTERY_SHUTDOWN_VOLT);
-  static uint32_t empty_since_ms = 0;
-  if (!empty || usb_host || charging) {
-    empty_since_ms = 0;
-  } else if (empty_since_ms == 0) {
-    empty_since_ms = now_ms | 1UL;                  // |1: never 0, 0 means "not empty"
-    LOGW("Battery empty (%.0f %%, %.2f V), shutting down in %lu s unless USB or a charger is connected", pct, volt, BATTERY_SHUTDOWN_HOLD_MS / 1000UL);
-  } else if (now_ms - empty_since_ms >= BATTERY_SHUTDOWN_HOLD_MS) {
-    enterDeepSleep("Battery empty");
+  // Without a VBUS input the charge-rate reading is only a fallback indication
+  // for a power-only charger. It does not depend on a terminal being open.
+  return EcgPanel::freshBattery(battery, now) && battery.rate > 0.0f;
+}
+
+void printPanelStatus() {
+  const auto panel = EcgPanel::panelSnapshot();
+  LOGln("I2C %lu Hz (%s), controller restarts %lu; OLED %s, gauge %s",
+        (unsigned long)panel.clock, panel.controllerReady ? "open" : "failed", (unsigned long)panel.recoveries,
+        !EcgPanel::enabled() ? "disabled" : panel.oledReady ? "ready" : "unavailable",
+        panel.gaugeReady ? "ready" : "unavailable");
+  LOGln("OLED frame bytes %lu, longest I2C service step %lu us",
+        (unsigned long)panel.frameBytes, (unsigned long)panel.maxStepUs);
+  LOGln("OLED failures %lu, last status %d; MAX17048 failures %lu, last status %d",
+        (unsigned long)panel.oledErrors, panel.oledError, (unsigned long)panel.gaugeErrors, panel.gaugeError);
+}
+
+void printPowerStatus() {
+  const auto panel = EcgPanel::panelSnapshot();
+  const uint32_t now = millis();
+  const char* missing = EcgPanel::batteryAvailability(panel, now);
+  if (missing) LOGln("%s", missing);
+  else LOGln("Battery %.2f V, %.0f %%, %+.1f %%/h, sample age %lu ms",
+             panel.battery.voltage, panel.battery.percent, panel.battery.rate,
+             (unsigned long)(now - panel.battery.at));
+  LOGln("Cutoff %.2f V / %lu s, low-voltage wake %.2f V; external power %s (%s)",
+        BATTERY_SHUTDOWN_VOLT, BATTERY_SHUTDOWN_HOLD_MS / 1000UL, BATTERY_RESTART_VOLT,
+        externalPower(panel.battery, now) ? "indicated" : "not indicated",
+        kVbusPin >= 0 ? "VBUS input" : "USB bus or gauge charging");
+  if (sleepReportTag == 0x45434732) {
+    LOGln("Last sleep: AFE GEN 0x%06lx, failures 0x%02lx (AFE/OLED/gauge/worker/BLE/rails/wake, bits 0..6)",
+          (unsigned long)sleepGenReadback, (unsigned long)sleepFaults);
   }
+}
+
+void updatePanelModel() {
+  static uint32_t updated = 0;
+  const uint32_t now = millis();
+  if (now - updated < 100 && updated != 0) return;
+  updated = now;
+  const auto panel = EcgPanel::panelSnapshot();
+  const auto policy = getModeRuntimePolicy(current_mode);
+  const bool stale = ecg_timeout_reported || bioz_timeout_reported;
+  const bool valid = (policy.expect_ecg && validEcgSample) || (policy.expect_bioz && validBiozSample);
+  const bool freshHr = hr_last_ms && now - hr_last_ms < HR_VALID_MS && isfinite(hr_bpm);
+  const char* state = current_mode == MODE_IDLE ? "OFF" : !afeAvailable ? "ERR" :
+                      !measurement_running ? "PAUSE" : stale ? "STALE" : valid ? "RUN" : "WAIT";
+  char lines[4][22]{};
+  MediBrickPanel::statusHeader(lines[0], getDisplayModeName(current_mode), state,
+                               EcgPanel::batteryAvailability(panel, now) == nullptr, panel.battery.percent);
+  MediBrickPanel::statusLinks(lines[1], static_cast<bool>(Serial),
+                              bleReady() ? "RDY" : ble_on && ble.isConnected() ? "LINK" : ble_on ? "ADV" : "OFF");
+  snprintf(lines[2], sizeof(lines[2]), "%s", !afeAvailable ? "AFE unavailable" :
+           policy.expect_scan && measurement_running ? "BIOZ scan active" : stale ? "AFE data stale" : "MAX30001G ready");
+  if (EcgPanel::freshBattery(panel.battery, now) && panel.battery.voltage >= 2.5f && panel.battery.percent < BATTERY_LOW_PERCENT)
+    snprintf(lines[3], sizeof(lines[3]), "LOW BAT");
+  else if (measurement_running && freshHr) snprintf(lines[3], sizeof(lines[3]), "HR %.0f bpm", hr_bpm);
+  else if (measurement_running && policy.expect_bioz) snprintf(lines[3], sizeof(lines[3]), "BIOZ %.0f Hz", (float)appliedSettings.bioz_frequency);
+  char details[4][22]{};
+  memcpy(details[0], lines[0], sizeof(details[0]));
+  if (policy.expect_scan) {
+    snprintf(details[1], sizeof(details[1]), "%s scan", appliedSettings.scan_internal ? "Internal" : "External");
+    snprintf(details[2], sizeof(details[2]), "%u averages", appliedSettings.scan_avg);
+  } else {
+    if (policy.expect_ecg) snprintf(details[1], sizeof(details[1]), "ECG %.0f sps", ECG_samplingRate);
+    if (policy.expect_bioz) snprintf(details[2], sizeof(details[2]), "BIOZ %.0f sps", BIOZ_samplingRate);
+  }
+  memcpy(details[3], lines[3], sizeof(details[3]));
+  EcgPanel::publishDisplay(lines, details);
+}
+
+bool holdOff(gpio_num_t pin) {
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, LOW);
+  return gpio_hold_en(pin) == ESP_OK;
+}
+
+void enterDeepSleep(const char* reason, bool lowBattery) {
+  if (!lowBattery && digitalRead(BUTTON_PIN) == HIGH) return;
+  LOGI("%s, preparing deep sleep", reason);
+  sleepFaults = 0;
+  const bool workerWasRunning = EcgPanel::workerRunning();
+  const bool workerStopped = EcgPanel::stopI2cTask();
+  if (!workerStopped) sleepFaults |= 1U << 3;
+  if (!workerStopped && !lowBattery) {
+    EcgPanel::cancelWorkerStop();
+    LOGE("Sleep canceled: I2C worker did not stop");
+    return;
+  }
+  if (lowBattery && workerStopped) {
+    const auto recheck = EcgPanel::readBatteryForPowerCheck();
+    const bool measured = recheck.valid;
+    const float threshold = lowBatteryWakeLock ? BATTERY_RESTART_VOLT : BATTERY_SHUTDOWN_VOLT;
+    if (externalPower(recheck, millis()) || (measured && recheck.voltage > threshold) ||
+        (!measured && !lowBatteryWakeLock)) {
+      if (workerWasRunning) EcgPanel::startI2cTask();
+      return;
+    }
+  }
+
+  const bool wasRunning = measurement_running;
+  if (measurement_running) stopMeasurement();
+  serialOutFlush(200);
+  bleStop();
+  if (bleShutdownIncomplete) sleepFaults |= 1U << 4;
+  if (afeInitialized) {
+    afe.end();
+    afe.swReset();
+    afe.readAllRegisters();
+    sleepGenReadback = cnfg_gen.all & 0xffffff;
+    const uint32_t interrupt1 = en_int1.all;
+    const uint32_t interrupt2 = en_int2.all;
+    max30001_cnfg_gen_reg_t power{};
+    power.all = sleepGenReadback;
+    if (sleepGenReadback == 0xffffff || power.bit.en_ecg || power.bit.en_bioz || power.bit.en_ulp_lon ||
+        (interrupt1 & 0xffff00) || (interrupt2 & 0xffff00)) sleepFaults |= 1U;
+  } else sleepGenReadback = 0;
+  if (workerStopped) sleepFaults |= EcgPanel::shutDownBus();
+
+  // A new press during shutdown belongs to the active session. Restore the
+  // buses and devices before resuming it.
+  const auto battery = EcgPanel::panelSnapshot().battery;
+  const bool powerRestored = lowBattery && externalPower(battery, millis());
+  if (powerRestored || (!lowBattery && digitalRead(BUTTON_PIN) == HIGH)) {
+    EcgPanel::reopenBus(settings.i2cClock);
+    if (workerWasRunning) EcgPanel::startI2cTask();
+    if (afeInitialized) {
+      afe.begin();
+      installAfeCounters();
+      applyConfiguration(appliedSettings, wasRunning);
+    }
+    if (ble_en && !bleShutdownIncomplete) bleStart();
+    ignoreWakeRelease = digitalRead(BUTTON_PIN) == HIGH;
+    LOGW("Sleep canceled: %s", powerRestored ? "external power returned" : "wake button pressed");
+    return;
+  }
+
+  lowBatteryWakeLock = lowBattery;
+  sleepReportTag = 0x45434732;
+  detachInterrupt(digitalPinToInterrupt(BUTTON_PIN));
+  digitalWrite(LED_PIN, LOW);
+#ifdef NEOPIXEL_POWER
+  if (!holdOff(static_cast<gpio_num_t>(NEOPIXEL_POWER))) sleepFaults |= 1U << 5;
+#endif
+#ifdef PIN_I2C_POWER
+  if (workerStopped && !holdOff(static_cast<gpio_num_t>(PIN_I2C_POWER))) sleepFaults |= 1U << 5;
+#endif
+  gpio_deep_sleep_hold_en();
+  const bool wakeHeld = digitalRead(BUTTON_PIN) == HIGH;
+  rtc_gpio_init(BUTTON_PIN_GPIO);
+  rtc_gpio_set_direction(BUTTON_PIN_GPIO, RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pullup_dis(BUTTON_PIN_GPIO);
+  rtc_gpio_pulldown_en(BUTTON_PIN_GPIO);
+  if (wakeHeld || esp_sleep_enable_ext0_wakeup(BUTTON_PIN_GPIO, 1) != ESP_OK) {
+    sleepFaults |= 1U << 6;
+    esp_sleep_enable_timer_wakeup(1000000ULL);
+  }
+  esp_deep_sleep_start();
+}
+
+void serviceBatteryShutdown(uint32_t now) {
+  static uint32_t lastSample = 0;
+  static uint32_t lowSince = 0;
+  static bool confirming = false;
+  static bool warning = false;
+  const auto sample = EcgPanel::panelSnapshot().battery;
+  const bool fresh = EcgPanel::freshBattery(sample, now) && sample.voltage >= 2.5f;
+  const bool low = fresh && sample.percent < BATTERY_LOW_PERCENT;
+  if (low && !warning) LOGW("Low battery %.0f %%", sample.percent);
+  warning = low;
+  if (!fresh || externalPower(sample, now) || sample.voltage > BATTERY_SHUTDOWN_VOLT) {
+    confirming = false;
+    return;
+  }
+  if (sample.at == lastSample) return;
+  if (!confirming || sample.at - lastSample > EcgPanel::kBatteryFreshMs) {
+    lowSince = sample.at;
+    confirming = true;
+  }
+  lastSample = sample.at;
+  if (sample.at - lowSince >= BATTERY_SHUTDOWN_HOLD_MS) enterDeepSleep("Low battery", true);
 }
 
 /******************************************************************************************************/
@@ -3464,14 +3925,32 @@ void setup() {
     // Release any previous deep-sleep holds so we can drive pins normally
     gpio_deep_sleep_hold_dis();
     gpio_hold_dis((gpio_num_t)LED_PIN);
+    rtc_gpio_deinit(BUTTON_PIN_GPIO);
+#ifdef NEOPIXEL_POWER
+    gpio_hold_dis(static_cast<gpio_num_t>(NEOPIXEL_POWER));
+#endif
+#ifdef PIN_I2C_POWER
+    gpio_hold_dis(static_cast<gpio_num_t>(PIN_I2C_POWER));
+#endif
   #endif
 
   currentLogLevel = LOG_LEVEL;
 
   // Serial Setup
-  Serial.begin(BAUDRATE);
-  Serial.setTimeout(1000);
-  serialTrigger(waitmsg, 5000);
+  Settings saved;
+  const ProfileState bootProfile = readProfile(saved);
+  if (bootProfile == ProfileState::Legacy || bootProfile == ProfileState::Current) settings = saved;
+  Serial.begin(settings.hostBaud);
+#if ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0);
+#if ARDUINO_USB_MODE == 0
+  USB.onEvent(ARDUINO_USB_STARTED_EVENT, [](void*, esp_event_base_t, int32_t, void*) {
+    ++usbMountGeneration;
+  });
+#endif
+#endif
+  applyLinkSettings();
+  logSetOutput(usbDiagnostics);
 
   printWakeupReason();
 
@@ -3483,15 +3962,24 @@ void setup() {
   button_raw_state = digitalRead(BUTTON_PIN);
   button_state = button_raw_state;
   last_button_change_us = micros();
-  if (button_state == HIGH) {
-    button_pressed_us = last_button_change_us;
-  }
-  #ifdef I2C_POWER
-    pinMode(I2C_POWER, OUTPUT);
-    digitalWrite(I2C_POWER, HIGH); // Turn on power to QWIIC connector
-  #endif
+  ignoreWakeRelease = button_state == HIGH;
+  if constexpr (kVbusPin >= 0) pinMode(kVbusPin, INPUT);
+#ifdef PIN_I2C_POWER
+  pinMode(PIN_I2C_POWER, OUTPUT);
+  digitalWrite(PIN_I2C_POWER, HIGH);
+#endif
   delay(10);
-  Wire.begin();
+  applyPanelSettings();
+  EcgPanel::startI2cController(settings.i2cClock);
+  const auto initial = EcgPanel::readBatteryForPowerCheck();
+  const bool initialBattery = initial.valid;
+  if (!externalPower(initial, millis()) &&
+      ((lowBatteryWakeLock && (!initialBattery || initial.voltage < BATTERY_RESTART_VOLT)) ||
+       (initialBattery && initial.voltage >= 2.5f && initial.voltage <= BATTERY_SHUTDOWN_VOLT))) {
+    lowBatteryWakeLock = true;
+    enterDeepSleep("Low battery at boot", true);
+  }
+  lowBatteryWakeLock = false;
 
   // Initialize PSRAM (optional check)
   #ifdef ARDUINO_ARCH_ESP32
@@ -3507,49 +3995,10 @@ void setup() {
 
   attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), handleButtonPress, CHANGE);
 
-  loadBleName();  // saved BLE name is needed before BLE starts
-  if (ble_en) bleStart();
-  else        LOGI("BLE is off (LB starts it)");
-
-  // LIPO Battery
-  // -------------
-  battery_available = lipo.begin();
-  if (battery_available) {
-    cell_percent = lipo.getSOC();
-    cell_voltage = lipo.getVoltage();
-    charge_rate_percent_per_hour = lipo.getChangeRate();
-    LOGI("MAX17048 initialized");
-  } else {
-    LOGW("MAX17048 not detected; battery monitoring disabled");
-  }
-
-  // OLED Display
-  // -------------
-   // SSD1306_SWITCHCAPVCC = generate display voltage from 3.3V internally
-  Wire.beginTransmission(SCREEN_ADDRESS);
-  const bool display_detected = (Wire.endTransmission() == 0U);
-  display_available = display_detected &&
-                      display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS, true, false);
-  if (display_available) {
-    display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.print("Display Starting...");
-    display.display();
-  } else {
-    LOGW("SSD1306 not detected or buffer allocation failed; display disabled");
-  }
-
-  if (battery_available || display_available) {
-    i2c_task_quit = false;
-    i2c_task_done = false;
-    // core 0 (the main loop runs on core 1), low priority
-    xTaskCreatePinnedToCore(i2cTask, "i2c", 4096, nullptr, 1, nullptr, 0);
-  }
-
   // AFE Initialization
   afe.begin();
+  afeInitialized = true;
+  installAfeCounters();
   LOGI("MAX30001G initialized");
 
   // Read device info
@@ -3567,13 +4016,59 @@ void setup() {
     LOGE("Health check: FAIL");
   }
 
-  loadPreferencesProfile(false);
+  afeAvailable = result.spi_ok;
+  if (ble_en) {
+    bleStart();
+    if (!ble_on && !bleShutdownIncomplete) {
+      ble_mode = BLE_MODE_DEFAULT;
+      ble_pwr = BLE_PWR_AUTO;
+      strlcpy(ble_name, Settings{}.ble_name, sizeof(ble_name));
+      bleStart();
+    }
+  }
+  if (!applyConfiguration(settings, settings.autostart)) {
+    const Settings bootSettings = settings;
+    Settings defaults;
+    defaults.ble_en = bootSettings.ble_en;
+    defaults.ble_mode = bootSettings.ble_mode;
+    defaults.ble_pwr = bootSettings.ble_pwr;
+    strlcpy(defaults.ble_name, bootSettings.ble_name, sizeof(defaults.ble_name));
+    defaults.usbDecimation = bootSettings.usbDecimation;
+    defaults.bleDecimation = bootSettings.bleDecimation;
+    defaults.usbThroughput = bootSettings.usbThroughput;
+    defaults.bleThroughput = bootSettings.bleThroughput;
+    defaults.hostBaud = bootSettings.hostBaud;
+    defaults.i2cClock = bootSettings.i2cClock;
+    defaults.oledContrast = bootSettings.oledContrast;
+    applyConfiguration(defaults, false);
+    lastAfeRecovery = "boot AFE defaults (Off)";
+  }
+  snprintf(bootReport, sizeof(bootReport),
+           "MAX30001G %s, %s; wake reason %d; %s profile; initial SPI %s, AFE %s, OLED %s, gauge %s, BLE %s",
+           FIRMWARE_VERSION, ARDUINO_BOARD, static_cast<int>(esp_sleep_get_wakeup_cause()),
+           bootProfile == ProfileState::Current ? "saved" : bootProfile == ProfileState::Legacy ? "legacy" :
+           bootProfile == ProfileState::Invalid ? "invalid (defaults)" : "factory",
+           result.spi_ok ? "ready" : "failed", afeAvailable ? "ready" : "unavailable",
+           "worker checking", EcgPanel::panelSnapshot().gaugeReady ? "ready" : "unavailable",
+           ble_on ? "on" : "off");
 
-  LOGln("");
-  LOGln("MAX30001G Interactive Program Starting");
-  LOGln("======================================");
-  LOGln("Ready for commands. Type '?' for help.");
-  LOGln("");
+  updatePanelModel();
+  if (!EcgPanel::startI2cTask()) LOGE("I2C worker could not start");
+  LOGI("Type ? for MAX30001G firmware %s help", FIRMWARE_VERSION);
+}
+
+void serviceAcquisition() {
+  // Service the FIFO before accepting commands that can change its interpretation.
+  if (measurement_running) {
+    const uint32_t started = micros();
+    if (lastAcquisitionUs) maxAcquisitionGapUs = max(maxAcquisitionGapUs, started - lastAcquisitionUs);
+    lastAcquisitionUs = started;
+    afe.update(current_mode == MODE_BIOZ_CAL);
+    const uint32_t elapsed = micros() - started;
+    maxAcquisitionUs = max(maxAcquisitionUs, elapsed);
+    dataToSerialBuff();
+    checkDataTimeouts();
+  }
 }
 
 /******************************************************************************************************/
@@ -3582,6 +4077,38 @@ void setup() {
 
 void loop() {
   current_time = micros();
+  ++loopPasses;
+  static uint32_t lastWorkerRetry = 0;
+  if (EcgPanel::workerNeedsRestart() && millis() - lastWorkerRetry >= 2000) {
+    lastWorkerRetry = millis();
+    if (!EcgPanel::startI2cTask()) LOGE("I2C worker could not start");
+  }
+  static uint32_t rateStart = 0;
+  const uint32_t rateNow = millis();
+  if (rateNow - rateStart >= 5000) {
+    rateWindowMs = rateNow - rateStart;
+#ifdef ECG_CPU_RUNTIME_STATS
+    static configRUN_TIME_COUNTER_TYPE previousIdle[configNUMBER_OF_CORES]{};
+    static int64_t previousTime = 0;
+    const int64_t nowUs = esp_timer_get_time();
+    const int64_t elapsedUs = nowUs - previousTime;
+    for (BaseType_t core = 0; core < configNUMBER_OF_CORES; ++core) {
+      const auto idle = ulTaskGetIdleRunTimeCounterForCore(core);
+      const auto delta = idle - previousIdle[core];
+      cpuBusy[core] = 100.0f * (1.0f - min(1.0f, static_cast<float>(delta) / elapsedUs));
+      previousIdle[core] = idle;
+    }
+    cpuWindowReady = previousTime != 0;
+    previousTime = nowUs;
+#endif
+    observedEcgRate = (ecgSamples - lastEcgTotal) * 1000.0f / rateWindowMs;
+    observedBiozRate = (biozSamples - lastBiozTotal) * 1000.0f / rateWindowMs;
+    loopRate = (loopPasses - lastLoopTotal) * 1000.0f / rateWindowMs;
+    lastEcgTotal = ecgSamples;
+    lastBiozTotal = biozSamples;
+    lastLoopTotal = loopPasses;
+    rateStart = rateNow;
+  }
 
   // Button Update
   // =======================================================
@@ -3610,68 +4137,32 @@ void loop() {
       digitalWrite(LED_PIN, LOW);
       led_state = false;
 
-      if (press_duration_us >= BUTTON_LONG_PRESS_US) {
-        enterDeepSleep("Long press");
+      if (ignoreWakeRelease) {
+        ignoreWakeRelease = false;
+      } else if (press_duration_us >= BUTTON_LONG_PRESS_US) {
+        enterDeepSleep("Long press", false);
       } else {
-        LOGI("Short press; toggling display state");
-        display_mode = (display_mode == DISPLAY_BATTERY) ? DISPLAY_DATA : DISPLAY_BATTERY;
-        display_update_interval_us = (display_mode == DISPLAY_DATA)
-                                       ? DISPLAY_DATA_UPDATE_INTERVAL_US
-                                       : DISPLAY_BATTERY_UPDATE_INTERVAL_US;
-        display_update_requested = true;
+        EcgPanel::nextPage();
       }
     }
   }
 
-  // BLE Serial Update
-  // =======================================================
-  if (!useTaskPump && ble_on) {
-    ble.update(); // polling pump
-  }
+  serviceAcquisition();
 
-  // Command Receiver (String)
-  // =======================================================
-
-
-  if (ble_on && ble_lr.poll(ble, ble_input_buff, sizeof(ble_input_buff))) {
-    logSetOutput(ble);
-    processCommand(ble_input_buff, CommandSource::Ble);
-  }
-
-  if (serial_lr.poll(Serial, serial_input_buff, sizeof(serial_input_buff))) {
-    logSetOutput(Serial);
-    processCommand(serial_input_buff, CommandSource::UsbSerial);
-  }
-
-  // Update AFE and display data if running
-  if (measurement_running) {
-    afe.update(current_mode == MODE_BIOZ_CAL);
-    dataToSerialBuff();
-    checkDataTimeouts();
-  }
-
-  // Send data in chunks over serial to avoid blocking
-  // =======================================================
   serialOutUpdate();
-
-  // BLE watchdog: a client is subscribed, the BLE output buffer is at least half full and no byte went out for BLE_STALL_MS.
-  // The BLE sender is stuck (e.g. after an overload), restart BLE; the client has to connect again.
-  static uint32_t ble_progress_ms = 0, ble_last_bytes = 0;
-  const uint32_t now_ms = millis();
-  if (!ble_on || !ble.isSubscribed() || ble_bytes_sent != ble_last_bytes || ble_output_buff.available() < SERIAL_OUTPUT_BUFFER_SIZE / 2U) {
-    ble_last_bytes = ble_bytes_sent;
-    ble_progress_ms = now_ms;
-  } else if (now_ms - ble_progress_ms > BLE_STALL_MS) {
-    LOGW("BLE transmit stalled, restarting BLE (connect the client again)");
-    bleStop();
-    bleStart();
-    ble_stall_restarts++;
-    ble_last_bytes = ble_bytes_sent;
-    ble_progress_ms = now_ms;
+  if (lifecycleAction == LifecycleAction::None) {
+    if (bleReady()) serviceCommands(ble, ble_lr, ble_input_buff, CommandSource::Ble, bleOutput);
+    if (lifecycleAction == LifecycleAction::None && usbSessionSeen && Serial) {
+      serviceCommands(Serial, serial_lr, serial_input_buff, CommandSource::UsbSerial, usbOutput);
+    }
   }
+  serviceLifecycle();
+  const uint32_t now_ms = millis();
+  if (lifecycleAction == LifecycleAction::None) serviceBleWatchdog(now_ms);
 
   // Battery: low warning and shutdown
   serviceBatteryShutdown(now_ms);
+  updatePanelModel();
 
   // Blink LED
   // =========
@@ -3687,7 +4178,9 @@ void loop() {
   // Small delay, to maintain loop timing and prevent overwhelming the system
   // ===========
   const uint32_t elapsed_us = micros() - current_time;
-  if (elapsed_us < LOOP_INTERVAL_US) {
+  if (!measurement_running && !Serial.available() && (!ble_on || !ble.available())) {
+    vTaskDelay(1);
+  } else if (elapsed_us < LOOP_INTERVAL_US) {
     delayMicroseconds(static_cast<unsigned int>(LOOP_INTERVAL_US - elapsed_us));
   }
 }
